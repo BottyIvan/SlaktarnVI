@@ -1,0 +1,39 @@
+# Stops a pull request that touches files able to run code at build time or to change these
+# checks, until the owner has read it and put the label "reviewed" on it. A new push needs the
+# label again. Never checks out or runs the pull request's code: it only reads the list of files.
+# (pull_request_target: the version of this file on main decides, not the pull request's.)
+name: Safety
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  safety:
+    name: 3 Safety
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Files that need the owner's look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)' > files.txt
+          # The list GitHub gives ends at 3000 files: a longer one cannot be read whole.
+          [ "$CHANGED" -lt 3000 ] || { echo "::error::too many files to check"; exit 1; }
+          risky='^(\.github/|\.cargo/|\.githooks/|xtask/|scripts/|linux/)|(^|/)(build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?)$|\.(sh|ps1|cmd|bat|py|patch|exe|dll|so|bin|zip|7z|lnk|js|vbs)$'
+          grep -iE "$risky" files.txt > risky.txt || true
+          if [ ! -s risky.txt ]; then echo "nothing that runs at build time"; exit 0; fi
+          echo "These files need the owner's look:"; cat risky.txt
+          if [ "$ACTION" = labeled ] && [ "$LABEL" = reviewed ]; then echo "label: reviewed"; exit 0; fi
+          echo "::error::touches files that can run code; the owner adds the label 'reviewed' after reading them"
+          exit 1
