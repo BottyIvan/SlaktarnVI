@@ -682,6 +682,7 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    crate::host::rec::ours(std::slice::from_ref(&barrier));
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
@@ -778,6 +779,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
+            crate::host::rec::dispatched();
             uav_barrier(l);
         };
         match role {

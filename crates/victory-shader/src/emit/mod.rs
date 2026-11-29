@@ -91,6 +91,8 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+#[cfg(all(test, windows))]
+mod memory_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -129,8 +131,8 @@ pub use lower::{
 pub use bitcode::opt as passes;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    MEMORY_COUNTERS, MEMORY_FAULTS, MEMORY_NOTES, MEMORY_SWITCHES, SWITCH_COPY_PEEL, SWITCH_FLAT_COPY, SWITCH_HALVES_LOOK, SWITCH_NODE_B128, SWITCH_WALKS_RUN_ON, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_HEAP_START, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -190,6 +192,44 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+/// Whether a lane whose structure walk meets the node of two tests before,
+/// [`lower::WALK_REPEATS`] tests in a row and at least that many turns into
+/// the loop around its node test, leaves that loop as at its iteration limit
+/// (`VICTORY_WALK_CYCLES=0`: it runs on to the limit). Such a walk goes round
+/// one or two nodes for good (the title's walks do when their parent pointers
+/// lead back, runs t18i-t18l: 1-5% of the lanes, a third of the walks' time
+/// at the limit) and the lane leaves with what it had found, as at the limit;
+/// a walk that ends meets the node of two tests before at most once in a row
+/// (coming back up to a parent). Part of the translation: the shader cache
+/// keys on it when off.
+pub fn walk_cycles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WALK_CYCLES").is_none_or(|v| v != "0"))
+}
+
+/// Whether translations have the 16-byte node loads of the host's
+/// [`SWITCH_NODE_B128`] (`VICTORY_NODE_B128=1`; unset or `0`, the default:
+/// not, and the host's bit does nothing). In the shader lab the title's
+/// walks read their copies a dword a load all the same: the copies' views
+/// are not read-only to the driver, and only read-only views were read 16
+/// bytes at once there.
+/// Part of the translation: the shader cache keys on it.
+pub fn node_b128() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NODE_B128").is_some_and(|v| v != "0"))
+}
+
+/// Whether translations have the loads of title memory by address through
+/// the loop over the lanes' copies of the host's [`SWITCH_FLAT_COPY`]
+/// (`VICTORY_FLAT_COPY=1`; unset or `0`, the default: not, and the host's
+/// bit does nothing). In the shader lab the title's walks took 24 VGPRs more
+/// with them (120 to 144, 12 waves to 10), even with no other way in the
+/// translation. Part of the translation: the shader cache keys on it.
+pub fn flat_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLAT_COPY").is_some_and(|v| v != "0"))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -1624,8 +1664,30 @@ mod tests {
         assert_eq!(lowered(&without, true), lowered(&without, false), "raw loads without a barrier");
     }
 
+    /// VCC read where only a skipped branch writes it: no launch sets VCC, so
+    /// such a read holds what the last wave left and translates as zero, as
+    /// other registers the launch leaves do. In a 32-lane program `vcc_hi` is a
+    /// plain scalar the console's compiler allocates; 49 of the run-time compute
+    /// programs read it (or VCC in a loop's first trip) so, and stopped ("a
+    /// hardware SGPR input").
+    #[test]
+    fn vcc_read_before_any_write_on_a_path_is_zero() {
+        let body = [
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0001, // s_cbranch_scc0 1 (past the write)
+            0xBEEB_0385, // s_mov_b32 vcc_hi, 5
+            0x7E02_026B, // v_mov_b32 v1, vcc_hi
+        ];
+        stores_v1_dxil_wave(&body, false).unwrap();
+    }
+
     /// [`stores_v1`]'s translation.
     fn stores_v1_dxil(body: &[u32]) -> Result<Vec<u8>, ShaderError> {
+        stores_v1_dxil_wave(body, true)
+    }
+
+    /// [`stores_v1_dxil`] in a 64-lane or a 32-lane program.
+    fn stores_v1_dxil_wave(body: &[u32], wave64: bool) -> Result<Vec<u8>, ShaderError> {
         use crate::native::RootParam;
         use crate::{ResourceType, RootType, UsedResource};
         // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0
@@ -1636,7 +1698,7 @@ mod tests {
         words.extend_from_slice(&[0x3406_0082, 0xE070_1000, 0x8002_0103, 0xBF81_0000]);
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: true,
+            wave64,
             vgprs: 4,
             layout: vec![RootParam {
                 root: RootType::Table,
@@ -1658,7 +1720,7 @@ mod tests {
             }],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 2,
-                threads: [64, 1, 1],
+                threads: [if wave64 { 64 } else { 32 }, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };

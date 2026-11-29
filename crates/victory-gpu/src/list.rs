@@ -217,6 +217,13 @@ impl Detached {
             self._state.tables_done();
         }
     }
+
+    /// Tests: a host list of ours sent as a title's would be, with nothing
+    /// else held.
+    #[cfg(test)]
+    pub(crate) fn of(host: crate::host::HostList) -> Detached {
+        Detached { host, _uploads: Vec::new(), _state: Default::default() }
+    }
 }
 
 /// [`Detached::release_tables`]'s switch (on unless `VICTORY_EARLY_TABLES=0`).
@@ -262,6 +269,26 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+#[cfg(windows)]
+fn pool_on_create() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_CREATE_POOL") { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_CREATE_POOL").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+#[track_caller]
+fn new_host_list() -> Option<crate::host::HostList> {
+    match crate::host::host()?.new_list() {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(error = %e, "no host command list");
+            None
+        }
+    }
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -276,7 +303,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => new_host_list(),
     }
 }
 
@@ -620,13 +647,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        // Thin replay materialization also creates this box. Taking a list
+        // already reset after GPU completion preserves its private budget
+        // and allocators instead of bypassing the idle pool every replay.
+        host: if thin { None } else if pool_on_create() { fresh_list() } else { new_host_list() },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -825,7 +849,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.barriers(host) };
+            unsafe { list.list.title_barriers(host) };
         }
     }
     0
@@ -1620,7 +1644,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
+            unsafe { list.list.title_barriers(&[barrier]) };
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2252,7 +2276,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.barriers(&[barrier]) };
+        unsafe { list.list.title_barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -2574,6 +2598,9 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+#[cfg(all(test, windows))]
+mod factory_pool_tests;
 
 #[cfg(test)]
 mod tests {

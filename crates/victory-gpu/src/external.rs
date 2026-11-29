@@ -22,6 +22,20 @@ pub(crate) fn host_fidelityfx_enabled() -> bool {
     HOST_FIDELITYFX.load(Ordering::Acquire)
 }
 
+/// The host upscaler's provider name ("4.1.1 *" and the like), for the panel.
+static UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The host made an upscaler context with this provider.
+pub fn note_upscaler(provider: &str) {
+    *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(provider.to_owned());
+}
+
+/// The host upscaler's provider name, once one was made.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn upscaler() -> Option<String> {
+    UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())

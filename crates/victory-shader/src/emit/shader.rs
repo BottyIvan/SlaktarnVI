@@ -61,7 +61,8 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 ///   reads zeros and drops writes;
 /// - the root UAV `u<SLOT_FAULTS>` takes the page numbers of accesses that
 ///   found no copy ([`MEMORY_FAULTS`] dwords, dword 0 a sink), which the
-///   host reads afterwards to make those copies for the frames to come.
+///   host reads afterwards to make those copies for the frames to come;
+///   none below 4 GiB, where the host makes none.
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
@@ -72,6 +73,50 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// Dwords after the [`MEMORY_FAULTS`] of the [`SLOT_FAULTS`] buffer for
+/// counters of diagnostic translations, four a program adds to (a count,
+/// the lanes that counted, the lanes, the most one lane counted); a root UAV
+/// has no bounds, so the host's buffer has them whether used or not.
+pub const MEMORY_COUNTERS: u32 = 128;
+/// Dwords after the [`MEMORY_COUNTERS`] for notes of diagnostic
+/// translations: dword 0 counts the notes written (a translation adds 1 to
+/// take a place), then [`MEMORY_NOTES`] / 16 - 1 notes of 16 dwords; the host
+/// logs each note once.
+pub const MEMORY_NOTES: u32 = 1024;
+/// The dword of the [`SLOT_FAULTS`] buffer (the notes' last, which no note
+/// reaches) with the host's switches of translated programs, a frame at a
+/// time (in-run A/B with `VICTORY_AB`); a bit that is 0, as zeroed, is the
+/// way from before it:
+/// - [`SWITCH_WALKS_RUN_ON`]: structure walks that go round run on to the
+///   loop limit (`VICTORY_WALK_CYCLES=0`; [`super::walk_cycles`]);
+/// - [`SWITCH_HALVES_LOOK`]: a box node's second half has a look in the
+///   directory of its own in the page of its first half too
+///   (`VICTORY_NODE_HALVES=0`);
+/// - [`SWITCH_NODE_B128`]: a node's pieces are read 16 bytes a load where the
+///   node's place in its copy is on 16 bytes (`VICTORY_NODE_B128=1`, in the
+///   translations only then: [`super::node_b128`]);
+/// - [`SWITCH_COPY_PEEL`]: a wave whose lanes all read a box node's second
+///   half in one copy reads it without the loop over the lanes' copies
+///   (`VICTORY_COPY_PEEL=0`: in the loop);
+/// - [`SWITCH_FLAT_COPY`]: title-memory loads by address of two to four
+///   dwords go through the loop over the lanes' copies, one turn a copy for
+///   all of a load's dwords, and not through a view per lane, the host's
+///   loop for each dword (`VICTORY_FLAT_COPY=1`, in the translations only
+///   then: [`super::flat_copy`]).
+///
+/// A program without the faults' buffer has none of them: the ways from
+/// before.
+pub const MEMORY_SWITCHES: u32 = MEMORY_FAULTS + MEMORY_COUNTERS + MEMORY_NOTES - 1;
+/// See [`MEMORY_SWITCHES`].
+pub const SWITCH_WALKS_RUN_ON: u32 = 1;
+/// See [`MEMORY_SWITCHES`].
+pub const SWITCH_HALVES_LOOK: u32 = 2;
+/// See [`MEMORY_SWITCHES`].
+pub const SWITCH_NODE_B128: u32 = 4;
+/// See [`MEMORY_SWITCHES`].
+pub const SWITCH_COPY_PEEL: u32 = 8;
+/// See [`MEMORY_SWITCHES`].
+pub const SWITCH_FLAT_COPY: u32 = 16;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -103,6 +148,14 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets: the low 32
+/// bits of the title address of the first descriptor of the bound
+/// shader-visible view heap (`slot` 0) or sampler heap (`slot` 1). A
+/// program that reads descriptors through a table whose address is one of
+/// its root constants (the title's tables "by address": the constant holds
+/// the table's address in the heap, not a root table) finds the heap slot by
+/// it, as a root table's user data is its byte in the heap.
+pub const USER_HEAP_START: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -559,7 +612,18 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finished(true).expect("a module whose values are defined before their uses")
+    }
+
+    /// [`Self::finish`], or `Err` naming what the lowering got wrong where
+    /// the module uses a value before its definition (a program refused by
+    /// name, not a panic in the middle of a translation).
+    pub fn try_finish(self) -> Result<Vec<u8>, &'static str> {
+        self.finished(false)
+    }
+
+    fn finished(mut self, strict: bool) -> Result<Vec<u8>, &'static str> {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -915,7 +979,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let bitcode = self.m.write();
+        let bitcode = if strict { self.m.write() } else { self.m.write_checked()? };
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -991,7 +1055,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        Ok(container::build(&parts))
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

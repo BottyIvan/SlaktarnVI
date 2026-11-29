@@ -67,6 +67,15 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let before = self.note_pages(page, parts, now);
+        // After the note is in, and with its part still held: a look that
+        // read the number before this saw the note, or looks again.
+        dirtied(page, page + 1);
+        before
+    }
+
+    /// [`Shard::note`], but for its telling.
+    fn note_pages(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -502,6 +511,15 @@ const P7_PART_WAITS: usize = 9;
 
 fn port7_count(what: usize, n: u64) {
     PORT7[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    PORT7_IN_TEST.with(|counts| counts[what].set(counts[what].get() + n));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread added to [`PORT7`]: the tests run side by side, and
+    /// the counts are everybody's.
+    static PORT7_IN_TEST: [std::cell::Cell<u64>; 12] = const { [const { std::cell::Cell::new(0) }; 12] };
 }
 
 /// A wait of kind `what` (a count, its nanoseconds next) that began then.
@@ -710,6 +728,122 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    // Memory the card reads and writes in place ([`title_memory_unguarded`]) is
+    // never asked: a reset watches its pages anew, and the card's driver then takes
+    // them in again before its next submission, which writes them (an asking over
+    // renderer port 1's booked cells cost 63 ms a frame against 8.5, run late3).
+    // Its pages are told written whole instead, as the guards tell them.
+    let held = unguarded_within(first, last);
+    if !held.is_empty() {
+        let mut pages = Vec::new();
+        let mut at = first;
+        for (a, b) in held {
+            if at < a {
+                pages.extend(kernel_written(at, a)?);
+            }
+            pages.extend((a..b).map(|p| (p, WHOLE)));
+            at = b;
+        }
+        if at < last {
+            pages.extend(kernel_written(at, last)?);
+        }
+        return Some(pages);
+    }
+    let mut pages = if ask_cut() && last - first > CUT { kernel_cut(first, last, CUT)? } else { kernel_once(first, last)? };
+    if full_watch() {
+        with_other_views(first, last, &mut pages);
+        given_back(first, last, &mut pages);
+    }
+    Some(pages)
+}
+
+/// The most pages one kernel call asks about with [`ask_cut`]: 256 MiB.
+const CUT: usize = (256 << 20) / PAGE;
+
+/// Whether a kernel asking of more than 256 MiB of one reservation is made
+/// in calls of 256 MiB at most, one after the other (`VICTORY_ASK_CUT=1`;
+/// off by default, A/B-able in-run).
+///
+/// The kernel holds the lock of all memory (the virtual mutex) through a
+/// whole call: the walk of the pages and the reset of those found written.
+/// Meanwhile every other thread that maps, unmaps, protects or asks waits,
+/// the title's fault handlers among them (askings of a millisecond and
+/// more: 3.8-4.4 a frame, 7.5 ms, run t18u). In pieces the same pages are
+/// asked and the same answer comes back ([`kernel_cut`]); the others get
+/// the lock between the pieces. Each piece is one more call (30-70
+/// microseconds where it resets pages), so the cost is the A/B's to say.
+fn ask_cut() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_CUT") {
+        return on;
+    }
+    // Read here: askings of more than 256 MiB cut.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_CUT"))
+}
+
+/// Since the last frame line, of [`ask_cut`]: askings cut, their pieces,
+/// askings left whole (more than one reservation), and askings whose
+/// reservation changed between two pieces.
+pub(crate) static CUTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`kernel_once`] of `[first, last)` in pieces of `most` pages at most, in
+/// order, where the range lies in one reservation ([`one_view`]); else whole.
+///
+/// The same answer: a page lies in one piece, the pieces come in order, and
+/// each tells its pages in order. Whether a call fails is the same for every
+/// piece of one reservation (it is write-watched or not), so a first piece
+/// that fails means the whole would have, and nothing was reset. Across
+/// reservations a piece may fail where the whole would not (the kernel
+/// answers for watched views with holes between them, not for a piece of
+/// holes alone), so such a range is asked whole, as before.
+fn kernel_cut(first: usize, last: usize, most: usize) -> Option<Vec<(usize, u16)>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !one_view(first * PAGE, last * PAGE) {
+        CUTS[2].fetch_add(1, Relaxed);
+        return kernel_once(first, last);
+    }
+    let mut pages = kernel_once(first, (first + most).min(last))?;
+    CUTS[0].fetch_add(1, Relaxed);
+    CUTS[1].fetch_add(1, Relaxed);
+    let mut at = first + most;
+    while at < last {
+        let end = (at + most).min(last);
+        CUTS[1].fetch_add(1, Relaxed);
+        let Some(more) = kernel_once(at, end) else {
+            // The reservation changed since it was looked at (freed or
+            // mapped anew meanwhile), and what the pieces before found is
+            // reset: the rest is told written whole, which copies more and
+            // loses nothing.
+            CUTS[3].fetch_add(1, Relaxed);
+            pages.extend((at..last).map(|p| (p, WHOLE)));
+            break;
+        };
+        pages.extend(more);
+        at = end;
+    }
+    Some(pages)
+}
+
+/// Whether `[start, end)` lies in one reservation: its first and last byte
+/// are in memory that is not free, of one allocation. (A reservation is one
+/// stretch; another begins at another address.)
+fn one_view(start: usize, end: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let base = |at: usize| {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let told = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0;
+        (told && info.State != MEM_FREE && !info.AllocationBase.is_null()).then_some(info.AllocationBase as usize)
+    };
+    start < end && base(start).is_some_and(|a| base(end - 1) == Some(a))
+}
+
+/// One kernel call: the pages of `[first, last)` written since the last
+/// asking, in order, each once, with their written parts, and reset; `None`
+/// if the kernel refuses the range.
+fn kernel_once(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -735,8 +869,13 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         } != 0;
         #[cfg(feature = "diagnostics")]
         {
+            let ns = started.elapsed().as_nanos() as u64;
             tally(10, u64::from(failed));
-            tally(11, started.elapsed().as_nanos() as u64);
+            tally(11, ns);
+            // (What the refused ones cost: what `VICTORY_VIEWS_KNOWN` saves.)
+            if failed {
+                tally(13, ns);
+            }
         }
         if failed {
             // (On the timeline: how many askings the kernel refuses.)
@@ -763,11 +902,6 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 Some((last, parts)) if *last == page => *parts |= part,
                 _ => pages.push((page, part)),
             }
-        }
-        drop(found);
-        if full_watch() {
-            with_other_views(first, last, &mut pages);
-            given_back(first, last, &mut pages);
         }
         Some(pages)
     })
@@ -910,6 +1044,12 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`. (Asked first: the look at the ranges below
+    // was for nothing then.)
+    if journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -921,11 +1061,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
@@ -987,17 +1122,20 @@ fn note_shared(written: &[(usize, u16)]) -> u64 {
 }
 
 /// Whether the kernel would refuse to ask about `[start, end)` for its view
-/// memory (renderer port #6): read-only by our hand, or known a view
-/// ([`VIEWS`]). Such a range is left to [`writes`], which goes to the guards
-/// at once; asked with others it failed their asking too, which was then
-/// asked again by halves.
+/// memory (renderer port #6, or [`views_known`]): read-only by our hand, or
+/// known a view ([`VIEWS`]). Such a range is left to [`writes`], which goes
+/// to the guards at once; asked with others it failed their asking too,
+/// which was then asked again by halves.
 fn refused_as_view(start: usize, end: usize) -> bool {
-    if !port_guard() || !light() {
+    let port6 = port_guard();
+    if !(port6 || views_known()) || !light() {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let refused = PROTECTED.any(first, last) || VIEWS.any(first, last);
-    if refused {
+    // (On the port's own line with the port only: that line is said
+    // whenever one of its counts is not 0.)
+    if refused && port6 {
         port6_count(P6_NOT_ASKED, 1);
     }
     refused
@@ -1148,6 +1286,12 @@ pub(crate) fn ask_ahead_done() {
             port7_count(P7_SKIPPED, 1);
             return;
         }
+    } else if journal().kept {
+        // The submission's one asking stands: nothing to change, seen
+        // shared. (Only the submission makes and ends it, on this thread,
+        // under the submission's lock: it would still stand when the journal
+        // is taken alone below.)
+        return;
     }
     let mut j = journal_mut();
     if !j.kept {
@@ -1430,10 +1574,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
         return Some(fresh());
     }
-    // Renderer port #6: view memory, which the kernel would refuse, and the
-    // caller does not ask the guards (textures, which then guard by a way of
-    // their own): no kernel call, ~300 a frame (run guard-2).
+    // Renderer port #6 or `VICTORY_VIEWS_KNOWN`: view memory, which the
+    // kernel would refuse, and the caller does not ask the guards (textures,
+    // which then guard by a way of their own): no kernel call, ~300 a frame
+    // (run guard-2).
     if !guarded && refused_as_view(start, end) {
+        #[cfg(feature = "diagnostics")]
+        tally(14, 1);
         return None;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
@@ -1444,11 +1591,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
-    // renderer port #6 also view memory known as such, [`VIEWS`].)
+    // renderer port #6 or `VICTORY_VIEWS_KNOWN` also view memory known as
+    // such, [`VIEWS`].)
     let protected = guarded && light() && PROTECTED.any(first, last);
     let viewed = guarded && !protected && known_views(first, last);
     if viewed {
-        port6_count(P6_NOT_ASKED, 1);
+        // (On the port's line with the port only, as in `refused_as_view`.)
+        if port_guard() {
+            port6_count(P6_NOT_ASKED, 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        tally(14, 1);
     }
     let refused = protected || viewed;
     let pages = match if refused { None } else { kernel_written(first, last) } {
@@ -1514,6 +1667,71 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// With `VICTORY_REFRESH_DIRTY` ([`crate::shadow::refresh_dirty`]): per
+/// slot of 64 KiB pages, the number of the last change told of a page in
+/// it ([`dirtied`]). A page's slot is its number modulo the slots: a range
+/// up to 4 GiB long has a slot for each of its pages; pages 4 GiB apart
+/// share one, which only makes a look at either look again.
+const DIRTY_SLOTS: usize = 1 << 16;
+static DIRTIED: [std::sync::atomic::AtomicU64; DIRTY_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; DIRTY_SLOTS];
+
+/// The number of the last change told ([`dirtied`]).
+static DIRTIED_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pages `[first, last)` changed, or may have: a note in the journal (every
+/// answer of an asking or of the guards, our copies into title memory while
+/// the submission's asking stands, landings beside the guards), a mapping,
+/// a file read in, a write the guards do not see. Told after the change.
+/// (In the tests always: a test may turn the switch on at any time.)
+fn dirtied(first: usize, last: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !cfg!(test) && !crate::shadow::refresh_dirty() || first >= last {
+        return;
+    }
+    let n = DIRTIED_LAST.fetch_add(1, SeqCst) + 1;
+    if last - first >= DIRTY_SLOTS {
+        DIRTIED.iter().for_each(|slot| _ = slot.fetch_max(n, SeqCst));
+        return;
+    }
+    for page in first..last {
+        DIRTIED[page % DIRTY_SLOTS].fetch_max(n, SeqCst);
+    }
+}
+
+/// [`dirtied`] of the pages that hold `[at, at + len)`.
+fn dirtied_at(at: usize, len: usize) {
+    dirtied(at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+}
+
+/// The number of the last change told ([`dirtied`]), to give
+/// [`dirtied_since`] later. Read before a look: a change told after it
+/// has a higher number; one told before was in by then.
+pub(crate) fn dirtied_now() -> u64 {
+    DIRTIED_LAST.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a change of a page of `[start, end)` was told after `since`
+/// ([`dirtied_now`]); `None` for a range of too many pages to look at one by
+/// one.
+pub(crate) fn dirtied_since(start: usize, end: usize, since: u64) -> Option<bool> {
+    // (A 25 MB copy is 400 pages.)
+    const MOST: usize = 1024;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if last.saturating_sub(first) > MOST {
+        return None;
+    }
+    Some((first..last).any(|page| DIRTIED[page % DIRTY_SLOTS].load(std::sync::atomic::Ordering::SeqCst) > since))
+}
+
+/// Whether what was written of `[start, end)` is known without asking: the
+/// submission's asking holds it, or its blocks are known by their bits.
+pub(crate) fn known(start: usize, end: usize) -> bool {
+    if published(start, end) {
+        return true;
+    }
+    journal().ahead.holds(start / PAGE, end.div_ceil(PAGE))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -1688,6 +1906,8 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`views_known`], for what this thread does.
+    pub(crate) static VIEWS_KNOWN_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -1768,6 +1988,15 @@ const P6_HOT: usize = 7;
 
 fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    PORT6_IN_TEST.with(|counts| counts[what].set(counts[what].get() + n));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread added to [`PORT6`]: the tests run side by side, and
+    /// the counts are everybody's.
+    static PORT6_IN_TEST: [std::cell::Cell<u64>; 8] = const { [const { std::cell::Cell::new(0) }; 8] };
 }
 
 /// Renderer port #6's line of the frame lines, per frame.
@@ -1791,18 +2020,52 @@ pub(crate) fn port_guard_line(frames: f64) {
     );
 }
 
-/// The blocks known to be view memory (renderer port #6): guarded by us
-/// once, or found a view by [`guard`]. The kernel refuses to ask about them
-/// (its write watch is not kept for views), and with the switch such a
-/// range goes to the guards at once. Forgotten when the memory is unmapped
-/// or freed; a block wrongly here is only looked at by the guards, which
-/// find it no view ([`is_view`]) and say the range is not watched.
+/// The blocks known to be view memory (renderer port #6, or
+/// [`views_known`]): guarded by us once, or found a view by [`guard`]. The
+/// kernel refuses to ask about them (its write watch is not kept for views),
+/// and such a range goes to the guards at once. Forgotten when the memory is
+/// unmapped or freed; a block wrongly here is only looked at by the guards,
+/// which find it no view ([`is_view`]) and say the range is not watched.
 static VIEWS: Bits = Bits::new();
 
 /// Whether a block of `[first, last)` is known view memory and the kernel
 /// need not be asked ([`VIEWS`]).
 fn known_views(first: usize, last: usize) -> bool {
-    port_guard() && light() && VIEWS.any(first, last)
+    (port_guard() || views_known()) && light() && VIEWS.any(first, last)
+}
+
+/// Whether view memory is known for what it is without renderer port #6
+/// (on by default; `VICTORY_VIEWS_KNOWN=0`: not, as before; A/B-able in one
+/// run by that name): [`guard`] notes in [`VIEWS`] the blocks of each range
+/// it finds to be a view, and [`writes`] and the askings ahead leave such
+/// ranges to the guards with no kernel call, as the port does.
+///
+/// Without the port each of those was a kernel call, which the kernel
+/// refused (a median of 404 a frame, run t18q): view memory is not
+/// write-watched. What the guards answer is the same as before, since they
+/// answered after the refusal too. A block wrongly known for a view is
+/// looked at by the guards, which find it no view, and the kernel is asked
+/// after all (`writes` with the guards); asked without them it is told not
+/// watched, and the caller asks with the guards. Memory unmapped or freed
+/// is forgotten ([`forget_views`]), whatever the switch.
+///
+/// In-run A/Bs: frames 10-32 ms faster with it in each pair of phases of
+/// run t18t (median -19.5 ms), median -12.8 in t18s; refused askings 430
+/// to 21 a frame. (Tests keep it off unless they turn it on.)
+fn views_known() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_VIEWS_KNOWN") {
+        return on;
+    }
+    #[cfg(test)]
+    {
+        VIEWS_KNOWN_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_KNOWN").is_none_or(|v| v != "0"))
+    }
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -2375,6 +2638,29 @@ pub fn title_memory_unguarded(at: usize, len: usize, on: bool) {
 /// [`title_memory_unguarded`]'s ranges, in blocks.
 static UNGUARDED: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// [`title_memory_unguarded`]'s blocks within `[first, last)` (in blocks), in
+/// order, clipped to it.
+fn unguarded_within(first: usize, last: usize) -> Vec<(usize, usize)> {
+    let list = UNGUARDED.read().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, usize)> = list
+        .iter()
+        .filter(|&&(a, b)| a < last && first < b)
+        .map(|&(a, b)| (a.max(first), b.min(last)))
+        .collect();
+    out.sort_unstable();
+    out.dedup_by(|b, a| {
+        let joined = b.0 <= a.1;
+        if joined {
+            a.1 = a.1.max(b.1);
+        }
+        joined
+    });
+    out
+}
+
 /// Whether `block` is never to be made read-only ([`title_memory_unguarded`]).
 fn unguarded(block: usize) -> bool {
     let list = UNGUARDED.read().unwrap_or_else(|e| e.into_inner());
@@ -2456,18 +2742,29 @@ fn published(start: usize, end: usize) -> bool {
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
-/// 4 KiB pages they found written.
+/// 4 KiB pages they found written; nanoseconds in the askings refused; askings
+/// not put to the kernel at all, the memory known for a view
+/// ([`refused_as_view`], [`known_views`]).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    ASKS_IN_TEST.with(|counts| counts[what].set(counts[what].get() + n));
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    /// What this thread added to [`ASKS`]: the tests run side by side, and
+    /// the counts are everybody's.
+    static ASKS_IN_TEST: [std::cell::Cell<u64>; 15] = const { [const { std::cell::Cell::new(0) }; 15] };
 }
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 15] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -3068,11 +3365,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
-    if port_guard() {
-        // (Renderer port #6: known for a view from now on.)
+    let port6 = port_guard();
+    if port6 || views_known() {
+        // (Renderer port #6, or `VICTORY_VIEWS_KNOWN`: known for a view from
+        // now on.)
         if !VIEWS.all(first, last) {
             (first..last).for_each(|block| VIEWS.set(block));
         }
+    }
+    if port6 {
         return Some(guard_shared(first, last, &came, rest));
     }
     let mut g = guards_timed();
@@ -3596,6 +3897,9 @@ impl Drop for KernelWrite {
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
         }
+        drop(g);
+        // The kernel's bytes are in (blocks are pages).
+        dirtied(self.0, self.1);
     }
 }
 
@@ -3671,6 +3975,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             open(&g, at, end);
         }
     }
+    dirtied_at(at, len);
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
 }
@@ -3944,6 +4249,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    dirtied_at(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -3953,6 +4259,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::memory::title_let_go(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3977,6 +4284,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::memory::title_let_go(at, len);
     if len != 0 {
         let last = at.saturating_add(len).div_ceil(BLOCK);
         forget_views(at / BLOCK, last);
@@ -4347,10 +4655,119 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memory in place is never asked of the kernel: an asking over it is cut
+    /// around it, its blocks told written whole.
+    #[test]
+    fn unguarded_ranges_are_clipped_joined_and_left_out_of_askings() {
+        // (blocks far above anything else the tests use)
+        let base = 0x7000_0000usize;
+        title_memory_unguarded(base * BLOCK, 4 * BLOCK, true);
+        title_memory_unguarded((base + 3) * BLOCK, 3 * BLOCK, true);
+        assert_eq!(unguarded_within(base - 2, base + 10), vec![(base, base + 6)], "joined");
+        assert_eq!(unguarded_within(base + 1, base + 2), vec![(base + 1, base + 2)], "clipped");
+        assert!(unguarded_within(base + 6, base + 9).is_empty());
+        title_memory_unguarded(base * BLOCK, 4 * BLOCK, false);
+        title_memory_unguarded((base + 3) * BLOCK, 3 * BLOCK, false);
+        assert!(unguarded_within(base - 2, base + 10).is_empty());
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// An asking cut into pieces ([`kernel_cut`]) answers what one call
+    /// answers, over random ranges, pieces and writes (some outside the
+    /// range, which both leave for the next asking); both reset all of the
+    /// range. Where the kernel refuses the range, both refuse it, and reset
+    /// nothing: a range into memory that is not watched (another
+    /// reservation, asked whole) and one inside it (cut, its first piece
+    /// refused).
+    #[test]
+    fn an_asking_in_pieces_answers_what_one_asking_answers() {
+        const PAGES: usize = 48;
+        const OTHER: usize = 16;
+        // Watched memory and, right behind it, memory that is not: the
+        // whole is reserved first so that nothing else is put there.
+        let (p, other) = (0..8)
+            .find_map(|_| {
+                // SAFETY: a fresh reservation, given back at once for the two below.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), (PAGES + OTHER) * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+                assert_ne!(at, 0);
+                // SAFETY: ours.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+                // SAFETY: fresh allocations at an address just free; freed at the end.
+                let p = unsafe { VirtualAlloc(at as *const _, PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+                let other = unsafe { VirtualAlloc((at + PAGES * PAGE) as *const _, OTHER * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+                if p == at && other == at + PAGES * PAGE {
+                    return Some((p, other));
+                }
+                // (Another test took some of it meanwhile.)
+                for made in [p, other].into_iter().filter(|&m| m != 0) {
+                    // SAFETY: ours.
+                    unsafe { VirtualFree(made as *mut _, 0, MEM_RELEASE) };
+                }
+                None
+            })
+            .expect("no room for the memory");
+        let first = p / PAGE;
+        // Whatever the allocation left written.
+        let _ = kernel_once(first, first + PAGES);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..300 {
+            let a = next(PAGES);
+            let b = a + 1 + next(PAGES - a);
+            let most = 1 + next(8);
+            // 4 KiB pieces of the whole memory, in and out of the range.
+            let writes: Vec<usize> = (0..next(40)).map(|_| next(PAGES * PAGE / KERNEL_PAGE)).collect();
+            let write = || {
+                for &w in &writes {
+                    // SAFETY: committed memory of ours.
+                    unsafe { ((p + w * KERNEL_PAGE + 8) as *mut u8).write_volatile(round as u8) };
+                }
+            };
+            let mut told: Vec<(usize, u16)> = Vec::new();
+            let mut wrote: Vec<usize> = writes.iter().filter(|&&w| (a..b).contains(&(w * KERNEL_PAGE / PAGE))).copied().collect();
+            wrote.sort_unstable();
+            for w in wrote {
+                let (page, part) = (first + w * KERNEL_PAGE / PAGE, 1u16 << (w % (PAGE / KERNEL_PAGE)));
+                match told.last_mut() {
+                    Some(last) if last.0 == page => last.1 |= part,
+                    _ => told.push((page, part)),
+                }
+            }
+            write();
+            let whole = kernel_once(first + a, first + b);
+            assert_eq!(whole.as_ref(), Some(&told), "round {round}: one asking of {a}..{b}");
+            assert_eq!(kernel_once(first + a, first + b), Some(vec![]), "round {round}: reset");
+            write();
+            let cut = kernel_cut(first + a, first + b, most);
+            assert_eq!(cut, whole, "round {round}: {a}..{b} in pieces of {most}");
+            assert_eq!(kernel_once(first + a, first + b), Some(vec![]), "round {round}: reset in pieces");
+            // What lies outside the range is for the next round.
+            let _ = kernel_once(first, first + PAGES);
+        }
+        // SAFETY: committed memory of ours.
+        unsafe { ((p + (PAGES - 1) * PAGE) as *mut u8).write_volatile(1) };
+        let into_other = (first + PAGES - 8, other / PAGE + 8);
+        assert_eq!(kernel_once(into_other.0, into_other.1), None, "not watched");
+        assert_eq!(kernel_cut(into_other.0, into_other.1, 2), None, "not watched, in pieces");
+        let inside_other = (other / PAGE, other / PAGE + OTHER);
+        assert_eq!(kernel_once(inside_other.0, inside_other.1), None, "not watched");
+        assert_eq!(kernel_cut(inside_other.0, inside_other.1, 4), None, "not watched, in pieces");
+        assert_eq!(kernel_once(first, first + PAGES), Some(vec![(first + PAGES - 1, 1)]), "nothing reset by the refusals");
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(other as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
@@ -4749,6 +5166,165 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Write-watched memory of four pages, made anew; freed by the caller.
+    fn watched_pages() -> usize {
+        // SAFETY: a fresh write-watched allocation.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        // The address may have been another test's the moment it was free.
+        title_memory_made_anew(p, 4 * PAGE);
+        p
+    }
+
+    /// While the submission's one asking stands, an asking ahead looks at
+    /// none of its ranges, which would come to nothing: not even renderer
+    /// port #6's count of the view memory it leaves out goes up. With none
+    /// standing it looks at them, and leaves the view memory out.
+    #[test]
+    fn ranges_asked_ahead_are_not_looked_at_while_the_one_asking_stands() {
+        let _one = submission_in_test();
+        // (Port #6 for its count: it says whether the ranges were looked at.)
+        PORT_GUARD_IN_TEST.set(true);
+        let left_out = || PORT6_IN_TEST.with(|counts| counts[P6_NOT_ASKED].get());
+        let p = watched_pages();
+        // A block known for a view with nothing there, far above what the
+        // tests use: the kernel would refuse it.
+        let far = 0x6f00_0000 * BLOCK;
+        VIEWS.set(far / BLOCK);
+        let watched = [(p, p + PAGE), (p + 2 * PAGE, p + 3 * PAGE)];
+        let ranges = [(far, far + BLOCK), watched[0], watched[1]];
+        ask_once(&watched);
+        let stands = || {
+            let j = journal();
+            j.kept && j.ahead.holds(p / PAGE, p / PAGE + 1)
+        };
+        assert!(stands(), "no asking stands");
+        let before = left_out();
+        ask_ahead(&ranges);
+        assert_eq!(left_out(), before, "looked at");
+        assert!(stands(), "the asking changed");
+        ask_once_end();
+        ask_ahead(&ranges);
+        assert_eq!(left_out(), before + 1, "the view memory not left out");
+        ask_ahead_done();
+        forget_views(far / BLOCK, far / BLOCK + 1);
+        PORT_GUARD_IN_TEST.set(false);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// While the submission's one asking stands, the end of a flush's asking
+    /// ahead takes the journal shared only: there is nothing to change. With
+    /// none standing it takes it alone, and lets go of what was asked ahead.
+    #[test]
+    fn the_end_of_an_asking_ahead_takes_the_journal_alone_only_with_no_asking_standing() {
+        let _one = submission_in_test();
+        let alone = || PORT7_IN_TEST.with(|counts| counts[P7_ALONE].get());
+        let p = watched_pages();
+        let watched = [(p, p + PAGE), (p + 2 * PAGE, p + 3 * PAGE)];
+        let holds = || journal().ahead.holds(p / PAGE, p / PAGE + 1);
+        let stands = || {
+            let j = journal();
+            j.kept && j.ahead.holds(p / PAGE, p / PAGE + 1)
+        };
+        ask_once(&watched);
+        assert!(stands(), "no asking stands");
+        let before = alone();
+        ask_ahead_done();
+        assert_eq!(alone(), before, "taken alone");
+        assert!(stands(), "the asking changed");
+        ask_once_end();
+        ask_ahead(&watched);
+        let before = alone();
+        ask_ahead_done();
+        assert_eq!(alone(), before + 1, "not taken alone");
+        assert!(!holds(), "what was asked ahead is kept");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// With `VICTORY_VIEWS_KNOWN`, view memory the guards found once is not
+    /// asked of the kernel again (which refused it), whether the guards are
+    /// asked too or not, and what was written is told as before; with the
+    /// switch off it is asked, and refused, as before. Unmapped, it is
+    /// forgotten: write-watched memory made at the same address is the
+    /// kernel's to answer for again.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn view_memory_is_known_without_port_6() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let asks = || ASKS_IN_TEST.with(|counts| counts.each_ref().map(std::cell::Cell::get));
+        VIEWS_KNOWN_IN_TEST.set(true);
+        // (Again if another test's memory came to the address in between.)
+        for _ in 0..5 {
+            // SAFETY: a pagefile section of two blocks, mapped read-write.
+            let (section, view) = unsafe {
+                let section =
+                    CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
+                assert!(!section.is_null());
+                (section, MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK))
+            };
+            let at = view.Value as usize;
+            assert_ne!(at, 0);
+            title_memory_made_anew(at, 2 * BLOCK);
+            // The first asking: refused, and the guards find a view.
+            let first = asks();
+            assert!(writes(at, at + 2 * BLOCK, true).is_some());
+            assert_eq!(asks()[10], first[10] + 1, "refused askings");
+            // The title writes the first block: it is open, read-only by our
+            // hand no longer.
+            // SAFETY: our view, opened by the handler.
+            unsafe { ((at + 8) as *mut u64).write_volatile(1) };
+            assert!(!guards_any(at, BLOCK), "not opened");
+            // Asked without the guards (a texture's first question), twice,
+            // and with them.
+            let before = asks();
+            for _ in 0..2 {
+                assert!(writes(at, at + BLOCK, false).is_none(), "told as watched");
+            }
+            let (now, written) = writes(at, at + BLOCK, true).expect("a view");
+            assert!(written.contains(&(at / PAGE, now)), "{written:?}");
+            let after = asks();
+            assert_eq!(after[10], before[10], "an asking refused");
+            assert_eq!(after[14], before[14] + 3, "the askings not made, counted");
+            // Off: asked, and refused, as before.
+            VIEWS_KNOWN_IN_TEST.set(false);
+            assert!(writes(at, at + BLOCK, false).is_none(), "told as watched");
+            let off = asks();
+            VIEWS_KNOWN_IN_TEST.set(true);
+            assert_eq!((off[10], off[14]), (after[10] + 1, after[14]), "off: not asked and refused");
+            assert!(off[13] > after[13], "no time counted for the refused asking");
+            // Unmapped, as the runtime tells, and other memory made there.
+            title_memory_unmapping(at, 2 * BLOCK);
+            // SAFETY: our view and its section.
+            unsafe {
+                UnmapViewOfFile(view);
+                CloseHandle(section);
+            }
+            // SAFETY: a fresh write-watched allocation where the view was,
+            // freed below.
+            let again = unsafe {
+                VirtualAlloc(at as *const _, 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            if again == 0 {
+                continue;
+            }
+            assert_eq!(again, at);
+            let before = asks();
+            assert!(writes(at, at + 2 * BLOCK, false).is_some(), "not asked of the kernel again");
+            let after = asks();
+            assert_eq!((after[0], after[10], after[14]), (before[0] + 1, before[10], before[14]));
+            VIEWS_KNOWN_IN_TEST.set(false);
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            return;
+        }
+        panic!("five times another test's memory came to the address");
     }
 
     /// The runtime maps a view and then tells us; a copy's refresh on another

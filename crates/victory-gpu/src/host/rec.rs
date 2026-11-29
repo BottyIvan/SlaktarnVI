@@ -51,11 +51,50 @@ impl Rec {
         Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
     }
 
-    /// Records `barriers` now, or holds them for the next use of the list.
+    /// Records `barriers` of ours now, or holds them for the next use of
+    /// the list.
     ///
     /// # Safety
     /// As `ResourceBarrier`'s: an open list, live resources.
     pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        ours(barriers);
+        // SAFETY: the caller's.
+        unsafe { self.record(barriers) };
+    }
+
+    /// As [`Rec::barriers`], of barriers the title asked for.
+    ///
+    /// # Safety
+    /// As [`Rec::barriers`].
+    pub(crate) unsafe fn title_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::TitleBarriers, barriers.len() as u64);
+            add(C::TitleUavAll, kinds(barriers)[0]);
+        }
+        // SAFETY: the caller's.
+        unsafe { self.record(barriers) };
+    }
+
+    /// `ResourceBarrier` on the list, with what is held recorded first:
+    /// barriers of ours (it stands before the list's own, so that they are
+    /// counted).
+    ///
+    /// # Safety
+    /// As `ResourceBarrier`'s.
+    #[allow(non_snake_case)]
+    pub(crate) unsafe fn ResourceBarrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        ours(barriers);
+        // SAFETY: the caller's.
+        unsafe { (**self).ResourceBarrier(barriers) };
+    }
+
+    /// Records `barriers` now, or holds them.
+    ///
+    /// # Safety
+    /// As [`Rec::barriers`].
+    unsafe fn record(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
         if barriers.is_empty() {
             return;
         }
@@ -99,6 +138,82 @@ impl Rec {
     }
 }
 
+/// A barrier call of ours in a title's list, or in one of ours at the present
+/// (diagnostics, the frame account line): noted by those that record it into the bare list, the others come
+/// through [`Rec`].
+pub(crate) fn ours(_barriers: &[D3D12_RESOURCE_BARRIER]) {
+    #[cfg(feature = "diagnostics")]
+    if !_barriers.is_empty() {
+        use crate::copystat::{C, add};
+        add(C::OurBarrierCalls, 1);
+        let counters = [C::OurUavAll, C::OurUav, C::OurMoves, C::OurAliasing];
+        for (counter, n) in counters.into_iter().zip(kinds(_barriers)) {
+            if n > 0 {
+                add(counter, n);
+            }
+        }
+    }
+}
+
+/// A wait for everything of ours was recorded into a title's list by an
+/// enhanced barrier, which is no barrier of these kinds (diagnostics): counts
+/// as a wait for every shader write.
+pub(crate) fn waited() {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::OurBarrierCalls, 1);
+        add(C::OurUavAll, 1);
+    }
+}
+
+/// `_n` calls of one state change of ours each were recorded into a title's
+/// list by what is shared with other lists (diagnostics).
+pub(crate) fn moved(_n: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::OurBarrierCalls, _n);
+        add(C::OurMoves, _n);
+    }
+}
+
+/// `_n` copies of ours were recorded into a title's list (diagnostics).
+pub(crate) fn copied(_n: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::OurCopies, _n as u64);
+}
+
+/// A dispatch of ours was (diagnostics).
+pub(crate) fn dispatched() {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::OurDispatches, 1);
+}
+
+/// A draw of ours was (diagnostics).
+pub(crate) fn drew() {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::OurDraws, 1);
+}
+
+/// How many of `barriers` wait for every shader write (a UAV barrier that
+/// names nothing), are UAV barriers on one resource, state changes, aliasing.
+#[cfg(feature = "diagnostics")]
+fn kinds(barriers: &[D3D12_RESOURCE_BARRIER]) -> [u64; 4] {
+    let mut n = [0; 4];
+    for b in barriers {
+        // SAFETY: the union's member is the one `Type` says; a pointer read.
+        let all = || unsafe { b.Anonymous.UAV.pResource.is_none() };
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => n[usize::from(!all())] += 1,
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => n[2] += 1,
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => n[3] += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
 /// The resource a state change or aliasing names (its interface pointer).
 fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
     // SAFETY: the union's member is the one `Type` says; a pointer read.
@@ -121,6 +236,47 @@ impl std::ops::Deref for Rec {
             self.flush();
         }
         &self.list
+    }
+}
+
+/// What [`kinds`] counts, and that what goes through [`Rec`] is counted as
+/// ours or the title's.
+#[cfg(all(test, feature = "diagnostics"))]
+mod tests {
+    use super::*;
+    use crate::copystat::{C, peek};
+
+    #[test]
+    fn barriers_are_counted_by_kind_and_by_whose_they_are() {
+        let of = |kind| D3D12_RESOURCE_BARRIER { Type: kind, ..Default::default() };
+        let (all, moved, alias) =
+            (of(D3D12_RESOURCE_BARRIER_TYPE_UAV), of(D3D12_RESOURCE_BARRIER_TYPE_TRANSITION), of(D3D12_RESOURCE_BARRIER_TYPE_ALIASING));
+        assert_eq!(kinds(&[all.clone(), moved.clone(), alias.clone(), moved, all.clone(), alias.clone(), alias]), [2, 0, 2, 3]);
+        let Some(host) = super::super::host() else { return };
+        let Some(buffer) = host.uav_buffer(1 << 16) else { return };
+        let mut one = all.clone();
+        one.Anonymous.UAV = std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+            // SAFETY: a borrowed pointer the barrier never releases.
+            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+        });
+        assert_eq!(kinds(std::slice::from_ref(&one)), [0, 1, 0, 0]);
+        // (Other tests' lists only add: many more than one of theirs.)
+        const MANY: u64 = 5000;
+        let list = host.new_list().unwrap();
+        let before = [C::OurUavAll, C::OurUav, C::OurBarrierCalls, C::TitleBarriers, C::TitleUavAll].map(peek);
+        for _ in 0..MANY {
+            // SAFETY: an open list, a live buffer.
+            unsafe {
+                list.list.ResourceBarrier(std::slice::from_ref(&all));
+                list.list.barriers(std::slice::from_ref(&one));
+                list.list.title_barriers(&[all.clone(), one.clone()]);
+            }
+        }
+        list.close();
+        let after = [C::OurUavAll, C::OurUav, C::OurBarrierCalls, C::TitleBarriers, C::TitleUavAll].map(peek);
+        let rose: Vec<u64> = after.iter().zip(before).map(|(a, b)| (a - b) / MANY).collect();
+        assert_eq!(rose, [1, 1, 2, 2, 1]);
+        host.execute(&[&list]);
     }
 }
 

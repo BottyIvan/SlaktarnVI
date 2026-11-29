@@ -1,1 +1,1 @@
-Put d3dcompiler_47.dll and dxil.dll (Windows SDK package on nuget.org) here. Not part of this repository.
+Put d3dcompiler_47.dll and dxil.dll (Windows SDK package on nuget.org; d3dcompiler_47.dll of a Windows 10 or 11 SDK, file version 10.0.x: the 6.3.9600 build games ship cannot compile shader model 5.1 and the world draws black) here. Not part of this repository.

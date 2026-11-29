@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::TEST_MEMORY;
+use super::lower::intersect::{TEST_MEMORY, TEST_SWITCHES};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -116,6 +116,10 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
 }
 
 fn native(words: &[u32]) -> NativeProgram {
+    native_with(words, 22)
+}
+
+fn native_with(words: &[u32], vgprs: u16) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -129,7 +133,7 @@ fn native(words: &[u32]) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 22,
+        vgprs,
         layout: vec![
             RootParam {
                 root: RootType::Constants,
@@ -454,10 +458,10 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     (s, batches)
 }
 
-/// The buffer for one batch: the threads' records, then the nodes. Node
-/// pointers count from `base` before the first node, in bytes.
-fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
-    let mut data = vec![0u32; (NODES / 4) as usize];
+/// The buffer for one batch: the threads' records, `pad` dwords, then the
+/// nodes. Node pointers count from `base` before the first node, in bytes.
+fn buffer(scene: &Scene, batch: &[Case], base: u64, pad: u32) -> Vec<u32> {
+    let mut data = vec![0u32; (NODES / 4 + pad) as usize];
     for (t, case) in batch.iter().enumerate() {
         let Some((n, kind, ray)) = case else { continue };
         let r = &mut data[t * (RECORD / 4) as usize..][..13];
@@ -488,7 +492,21 @@ struct Memory;
 impl Memory {
     fn at(base: u64) -> Self {
         // Heap slot 0: the buffer of records and nodes.
-        TEST_MEMORY.set(Some((0, base)));
+        TEST_MEMORY.set(Some((0, base, None)));
+        Self
+    }
+
+    /// With odd 64-byte blocks of nodes read through slot 2, a second view
+    /// ([`run`]: each view holds junk where the other's blocks are).
+    fn split(base: u64) -> Self {
+        TEST_MEMORY.set(Some((0, base, Some((2, 6)))));
+        Self
+    }
+
+    /// With odd 64 KiB pages read through slot 2 (as the title's pages lie
+    /// in different copies).
+    fn split_pages(base: u64) -> Self {
+        TEST_MEMORY.set(Some((0, base, Some((2, 16)))));
         Self
     }
 }
@@ -503,9 +521,35 @@ impl Drop for Memory {
 /// the reference. `pointers` is what node pointers count from, in bytes
 /// before the first node.
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
+    run_with(wide, descriptor, pointers, sort, 0, false);
+}
+
+/// [`run`] with `pad` dwords between the records and the nodes ([`buffer`]);
+/// `mixed`: the cases dealt out to the batches in turn, so that a wave tests
+/// many nodes (the scene's batches take a node's rays one after another).
+fn run_with(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool, pad: u32, mixed: bool) {
     let (shader, res) = build(wide, descriptor).expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
-    let (scene, batches) = scene();
+    let (scene, mut batches) = scene();
+    if mixed {
+        let all = batches.concat();
+        let n = batches.len();
+        batches = (0..n).map(|k| all.iter().skip(k).step_by(n).copied().collect()).collect();
+        // With copies by block, some wave must read 128-byte nodes' second
+        // halves in both, or the loop's leftover lanes go untested.
+        if let Some((_, _, Some((_, shift)))) = TEST_MEMORY.get() {
+            let both = batches.iter().any(|b| {
+                let views: std::collections::HashSet<u64> = b
+                    .iter()
+                    .flatten()
+                    .filter(|c| c.1 == 5)
+                    .map(|c| (pointers + 4 * scene.starts[c.0] as u64 + 64) >> shift & 1)
+                    .collect();
+                views.len() == 2
+            });
+            assert!(both, "no wave reads second halves in both views");
+        }
+    }
     // The reference must see a bit of everything, or the comparison
     // proves little.
     let all: Vec<&Case> = batches.iter().flatten().collect();
@@ -553,8 +597,25 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
         let (root, pso) = host
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let split = TEST_MEMORY.get().and_then(|m| Some((m.1, m.2?.1)));
         for (b, batch) in batches.iter().enumerate() {
-            let data = buffer(&scene, batch, pointers);
+            let mut data = buffer(&scene, batch, pointers, pad);
+            let mut odd = data.clone();
+            if let Some((base, shift)) = split {
+                // Nodes from the buffer's byte NODES: the title address of a
+                // dword says which view holds it, the other has junk there.
+                let odd_at = |d: usize| (base + 4 * d as u64) >> shift & 1 == 1;
+                for (d, w) in data.iter_mut().enumerate().skip((NODES / 4) as usize) {
+                    if odd_at(d) {
+                        *w = 0x5a5a_5a5a;
+                    }
+                }
+                for (d, w) in odd.iter_mut().enumerate().skip((NODES / 4) as usize) {
+                    if !odd_at(d) {
+                        *w = 0x3c3c_3c3c;
+                    }
+                }
+            }
             let out = host
                 .dispatch(
                     &root,
@@ -567,6 +628,11 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                                 stride: Stride::Raw,
                             },
                             View::RawUav(4 * THREADS),
+                            // The odd blocks ([`Memory::split`]).
+                            View::Buffer {
+                                data: &odd,
+                                stride: Stride::Raw,
+                            },
                         ],
                         samplers: &[],
                         groups: [1, 1, 1],
@@ -625,6 +691,31 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn a_box_node_whose_halves_lie_in_two_pages_reads_both() {
+    // The first node, a 128-byte box, begins in a page's last 64 bytes: its
+    // second half has a look of its own (every other node's second half is
+    // read 64 bytes on in its first half's copy).
+    let base = 0x12_3456_F7C0u64;
+    assert_eq!((base + u64::from(NODES)) % 0x1_0000, 0xFFC0);
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+    // Each page in a copy of its own, junk in the other's: the second half
+    // is only right through its own look.
+    let _memory = Memory::split_pages(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
+fn lanes_whose_nodes_are_in_different_copies_each_read_their_own() {
+    // The lanes of a wave read title memory through two views (even and
+    // odd 64-byte blocks, junk in the other's), a 128-byte node's halves
+    // through both: the loop over the lanes' copies takes each, and every
+    // lane reads its node through its own.
+    let _memory = Memory::split(BASE);
+    run(true, WHOLE, BASE + u64::from(NODES), true);
+}
+
+#[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with
@@ -640,6 +731,89 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
     run(false, descriptor, 0, true);
+}
+
+/// Sets the host's switches for the programs lowered on this thread until
+/// dropped ([`TEST_SWITCHES`]).
+pub(super) struct Switches;
+
+impl Switches {
+    pub(super) fn set(word: u32) -> Self {
+        TEST_SWITCHES.set(Some(word));
+        Self
+    }
+}
+
+impl Drop for Switches {
+    fn drop(&mut self) {
+        TEST_SWITCHES.set(None);
+    }
+}
+
+/// The host's switches of the ways a node is read: none, each, both.
+const NODE_WAYS: [u32; 4] = [
+    0,
+    super::SWITCH_NODE_B128,
+    super::SWITCH_COPY_PEEL,
+    super::SWITCH_NODE_B128 | super::SWITCH_COPY_PEEL,
+];
+
+#[test]
+fn nodes_read_16_bytes_a_load_or_without_the_loop_match_the_reference() {
+    // All lanes in one copy, which the peel reads without the loop, and
+    // nodes on 16 bytes in it; a host buffer too.
+    for word in NODE_WAYS {
+        let _switches = Switches::set(word);
+        eprintln!("switches {word:#x}");
+        let _memory = Memory::at(BASE);
+        run(true, WHOLE, BASE + u64::from(NODES), true);
+        run(false, Descriptor::Table, u64::from(NODES), true);
+    }
+}
+
+#[test]
+fn lanes_in_two_copies_read_their_own_whichever_way_nodes_are_read() {
+    // Even and odd 64-byte blocks in two views, junk in each other's, and
+    // the cases dealt out so that a wave tests many nodes: its 128-byte
+    // nodes' second halves lie in both copies, so the loop must take the
+    // lanes the first lane's copy leaves.
+    for word in NODE_WAYS {
+        let _switches = Switches::set(word);
+        eprintln!("switches {word:#x}");
+        let _memory = Memory::split(BASE);
+        run_with(true, WHOLE, BASE + u64::from(NODES), true, 0, true);
+    }
+}
+
+#[test]
+fn a_box_node_over_two_pages_reads_both_whichever_way_nodes_are_read() {
+    // As `a_box_node_whose_halves_lie_in_two_pages_reads_both`: the first
+    // node's second half has a look of its own, here in a copy of its own.
+    let base = 0x12_3456_F7C0u64;
+    for word in NODE_WAYS {
+        let _switches = Switches::set(word);
+        eprintln!("switches {word:#x}");
+        let _memory = Memory::split_pages(base);
+        run(true, WHOLE, base + u64::from(NODES), true);
+    }
+}
+
+#[test]
+fn nodes_not_on_16_bytes_in_their_copy_are_read_4_bytes_a_load() {
+    // The copy begins 4 bytes before a 16-byte line of title memory (as a
+    // whole title buffer's copy begins where the buffer does): each node
+    // lies 4 bytes past 16 in it, where a load of 16 bytes on 16 would read
+    // the 4 bytes before. In one copy and in two.
+    let first = 0x12_3456_8000u64;
+    let base = first - u64::from(NODES) - 4;
+    for word in NODE_WAYS {
+        let _switches = Switches::set(word);
+        eprintln!("switches {word:#x}");
+        let _memory = Memory::at(base);
+        run_with(true, WHOLE, first, true, 1, false);
+        let _memory = Memory::split(base);
+        run_with(true, WHOLE, first, true, 1, true);
+    }
 }
 
 #[test]
@@ -857,5 +1031,136 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     }
     if ran == 0 {
         eprintln!("not run on a device; lowered only");
+    }
+}
+
+/// A walk loop as the title's are: per thread, the 32-bit node test of the
+/// record's node (v1) in a loop of 200 turns (`s16`), the node pointer turned
+/// round among `period` nodes (v1, then the record's dwords 13 and 14), the
+/// turns counted in v25 and stored at 4 bytes a thread.
+fn walk_loop(period: u32) -> Vec<u32> {
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xE038_1030,
+        0x8002_1514, // buffer_load_dwordx4 v[21:24], v20, s[8:11], 0 offen offset:48
+        0x7E32_0280, // v_mov_b32 v25, 0
+        0xBE90_0380, // s_mov_b32 s16, 0
+    ];
+    let top = w.len();
+    // LOOP: image_bvh_intersect_ray v[13:16], [v1, v3 .. v12], s[8:11]
+    w.extend([0xF198_9F07, 0x0002_0D01, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B]);
+    w.push(0x4A32_3281); // v_add_nc_u32 v25, 1, v25
+    match period {
+        1 => {}
+        // v26 = v1; v1 = v22; v22 = v26
+        2 => w.extend([0x7E34_0301, 0x7E02_0316, 0x7E2C_031A]),
+        // v26 = v1; v1 = v22; v22 = v23; v23 = v26
+        _ => w.extend([0x7E34_0301, 0x7E02_0316, 0x7E2C_0317, 0x7E2E_031A]),
+    }
+    w.extend([
+        0x8110_8110, // s_add_i32 s16, s16, 1
+        0xBF0A_FF10,
+        200, // s_cmp_lt_u32 s16, 200
+    ]);
+    let back = top as i32 - (w.len() as i32 + 1);
+    w.push(0xBF85_0000 | (back as u32 & 0xFFFF)); // s_cbranch_scc1 LOOP
+    w.extend([
+        0x342A_0082, // v_lshlrev_b32 v21, 2, v0
+        0xE070_1000,
+        0x8003_1915, // buffer_store_dword v25, v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// The turns each of the 32 threads' walk loop ran ([`walk_loop`]), over three
+/// box nodes; `None` without a hardware device.
+fn walk_turns(period: u32) -> Option<Vec<u32>> {
+    let native = native_with(&walk_loop(period), 27);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let walking = |name: &str| {
+        p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            i.name() == name && i.read(ir::WALK_REG).is_some() && (name != "image_bvh_intersect_ray" || i.write(ir::WALK_REG).is_some())
+        })
+    };
+    assert!(walking("image_bvh_intersect_ray") && walking("s_cbranch_scc1"), "the walk state is kept and read");
+    let (shader, res) = build_compute_shader(&native).expect("the walk loop lowers");
+    assert_eq!(res.bvh.len(), 1);
+    let (scene, _) = scene();
+    let ray = Ray::new([0.0, 0.0, 0.0], [1.0, 0.25, 0.125], 100.0);
+    let mut data = vec![0u32; (NODES / 4) as usize];
+    for t in 0..THREADS as usize {
+        let r = &mut data[t * (RECORD / 4) as usize..][..16];
+        r[0] = (NODES >> 3) + scene.pointer(0, 5);
+        r[2] = ray.extent.to_bits();
+        for a in 0..3 {
+            r[3 + a] = ray.origin[a].to_bits();
+            r[6 + a] = ray.direction[a].to_bits();
+            r[9 + a] = ray.inverse[a].to_bits();
+        }
+        r[13] = (NODES >> 3) + scene.pointer(1, 4);
+        r[14] = (NODES >> 3) + scene.pointer(2, 5);
+    }
+    data.extend(&scene.words);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return None;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; 5]))],
+                views: &[
+                    View::Buffer {
+                        data: &data,
+                        stride: Stride::Raw,
+                    },
+                    View::RawUav(4 * THREADS),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    eprintln!("walk loop, period {period}: ran on the card");
+    Some(out[0][..THREADS as usize].to_vec())
+}
+
+#[test]
+fn a_walk_that_tests_one_node_again_and_again_leaves_its_loop_after_eighteen_turns() {
+    // Turn 3 is the first to meet the node of two tests before; at turn 18 the
+    // sixteenth in a row, and the loop is 17 turns in.
+    if super::walk_cycles() && let Some(turns) = walk_turns(1) {
+        assert_eq!(turns, vec![18; THREADS as usize]);
+    }
+}
+
+#[test]
+fn a_walk_that_goes_round_two_nodes_leaves_its_loop_after_eighteen_turns() {
+    if super::walk_cycles() && let Some(turns) = walk_turns(2) {
+        assert_eq!(turns, vec![18; THREADS as usize]);
+    }
+}
+
+#[test]
+fn a_walk_through_three_nodes_in_turn_runs_its_loop_to_the_end() {
+    // No node is the one of two tests before: the loop runs its 200 turns.
+    if let Some(turns) = walk_turns(3) {
+        assert_eq!(turns, vec![200; THREADS as usize]);
     }
 }

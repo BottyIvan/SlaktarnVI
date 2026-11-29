@@ -193,6 +193,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         };
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        crate::host::rec::copied(1);
     }
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }

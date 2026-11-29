@@ -131,8 +131,61 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// The title's own fences (`crate::fence::waits`): events asked for a
+    /// value not reached; of those, the ones whose value came and the
+    /// microseconds until it did; events asked for a value reached already;
+    /// blocking waits and their microseconds; polls of the value, those
+    /// below the value a queue was last told to signal, and the spins (a
+    /// thread's polls below until one found the value) with their
+    /// microseconds.
+    FenceEvents,
+    FenceWaited,
+    FenceWaitUs,
+    FenceReached,
+    FenceBlocks,
+    FenceBlockUs,
+    FencePolls,
+    FencePollsBelow,
+    FenceSpins,
+    FenceSpinUs,
+    /// Preludes of the title's lists (`crate::host::fronts`): lists of them
+    /// sent; with `VICTORY_FEWER_LISTS` those put into their part's front
+    /// behind another's (a list spared each), those kept before their list
+    /// for a texture an earlier list of the part names, for an aliasing
+    /// barrier, and for an upload, a twin's copy or a move that does more
+    /// than widen the reads (an earlier list that does not name the texture
+    /// could see those).
+    PreludeLists,
+    PreludesMerged,
+    PreludesApart,
+    PreludesPinned,
+    PreludesStay,
+    /// Calls that send lists of ours and the title's to the queue (the
+    /// submissions' and those of copies in the card's memory), and the
+    /// lists in them.
+    ListSends,
+    ListsSent,
+    /// Barriers we record into the title's lists (`crate::host::rec`):
+    /// calls, and the barriers by kind: waits for every shader write (a
+    /// UAV barrier naming nothing), UAV barriers on one resource, state
+    /// moves, aliasing; then the title's own barriers as they go to the
+    /// host, and how many of those are waits for every shader write.
+    OurBarrierCalls,
+    OurUavAll,
+    OurUav,
+    OurMoves,
+    OurAliasing,
+    TitleBarriers,
+    TitleUavAll,
+    /// Commands of ours recorded into the title's lists: copies,
+    /// dispatches, draws (clears and resolves in them are the title's own:
+    /// none of ours records any).
+    OurCopies,
+    OurDispatches,
+    OurDraws,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 112;
+const _: () = assert!((C::OurDraws as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -995,7 +1048,8 @@ fn log_memory() {
          made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
-         them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
+         them still shown by a descriptor slot {:.0} MB; let go soon after their memory was \
+         unmapped (VICTORY_UNMAPPED_GO): {} {:.0} MB; the pipeline library's mapped file \
          let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
         views[6],
         views[7],
@@ -1008,6 +1062,8 @@ fn log_memory() {
         mb(census[7]),
         mb(census[8]),
         mb(census[9]),
+        crate::resource::UNMAPPED_LET_GO[0].load(Relaxed),
+        mb(crate::resource::UNMAPPED_LET_GO[1].load(Relaxed)),
         mb(kept[6]),
         big_blocks(),
     );
@@ -1016,10 +1072,25 @@ fn log_memory() {
     // the title made and never used.
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         memory that is in more than one window, and is copied once for each); asks with a length \
+         that took a window there instead of making their own (VICTORY_WINDOW_SHARE): {}, that left \
+         their own for a longer one (VICTORY_WINDOW_PREFER_BIG=1): {}; asks without a length \
+         that took a window there (VICTORY_ROOT_SHARE=1): {}; root windows made that reach on \
+         past their allocation (VICTORY_ROOT_TRIM=1 leaves that out): {} by {:.0} MB; windows \
+         another holds whole let go a frame after their last ask (VICTORY_WINDOW_SUPERSEDED=1): \
+         {} {:.0} MB; windows in \
+         card memory the CPU maps (VICTORY_WINDOWS_BAR_MB): {:.0} MB; host lists \
+         never reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        crate::shadow::WINDOWS_SHARED.load(Relaxed),
+        crate::shadow::WINDOWS_MOVED.load(Relaxed),
+        crate::shadow::ROOTS_SHARED.load(Relaxed),
+        crate::shadow::ROOT_PAST[0].load(Relaxed),
+        mb(crate::shadow::ROOT_PAST[1].load(Relaxed)),
+        crate::shadow::SUPERSEDED[0].load(Relaxed),
+        mb(crate::shadow::SUPERSEDED[1].load(Relaxed)),
+        mb(crate::shadow::window_mapped_bytes()),
         lists[3],
     );
     if memory_categories() {
@@ -1060,7 +1131,7 @@ fn log_memory() {
 }
 
 /// Microseconds since the first call.
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
@@ -1368,7 +1439,13 @@ pub(crate) fn log(frames: f64) {
          putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \
-         ran alone that the next part could have run with",
+         ran alone that the next part could have run with; lists sent: {:.1} calls with {:.1} lists, \
+         {:.1} of them preludes (VICTORY_FEWER_LISTS: {:.1} put into the front of their part, {:.1} \
+         kept before their list for a texture an earlier list names, {:.1} for an aliasing, {:.1} for \
+         what an earlier list that does not name their texture could see); ours in \
+         the title's lists: {:.0} barrier calls, {:.0} waits for all shader writes, {:.0} UAV barriers \
+         on one resource, {:.0} state moves, {:.0} aliasing (the title's own barriers {:.0}, {:.0} of them \
+         waits for all shader writes); {:.0} copies, {:.0} dispatches, {:.0} draws (no clears or resolves are ours)",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
         ms(c[C::TailUs as usize]),
@@ -1384,6 +1461,41 @@ pub(crate) fn log(frames: f64) {
         c[C::HostLists as usize],
         c[C::HostListNs as usize] / 1e6,
         c[C::PartsTogether as usize],
+        c[C::ListSends as usize],
+        c[C::ListsSent as usize],
+        c[C::PreludeLists as usize],
+        c[C::PreludesMerged as usize],
+        c[C::PreludesApart as usize],
+        c[C::PreludesPinned as usize],
+        c[C::PreludesStay as usize],
+        c[C::OurBarrierCalls as usize],
+        c[C::OurUavAll as usize],
+        c[C::OurUav as usize],
+        c[C::OurMoves as usize],
+        c[C::OurAliasing as usize],
+        c[C::TitleBarriers as usize],
+        c[C::TitleUavAll as usize],
+        c[C::OurCopies as usize],
+        c[C::OurDispatches as usize],
+        c[C::OurDraws as usize],
+    );
+    tracing::info!(
+        "the title's own fences per frame: {:.1} events asked for a value not reached, {:.1} of them reached {:.1} ms after \
+         they were asked (all together, the longest {:.1} ms; the title may block on an event later, or not at all); {:.1} \
+         events asked for a value reached already; {:.1} blocking waits {:.1} ms; {:.0} polls of the value, {:.0} of them \
+         below the value a queue was last told to signal, {:.1} times a thread polled below until a poll found it, {:.1} ms \
+         from the first such poll to that one (all threads)",
+        c[C::FenceEvents as usize],
+        c[C::FenceWaited as usize],
+        ms(c[C::FenceWaitUs as usize]),
+        crate::fence::waits::take_longest() as f64 / 1e3,
+        c[C::FenceReached as usize],
+        c[C::FenceBlocks as usize],
+        ms(c[C::FenceBlockUs as usize]),
+        c[C::FencePolls as usize],
+        c[C::FencePollsBelow as usize],
+        c[C::FenceSpins as usize],
+        ms(c[C::FenceSpinUs as usize]),
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();

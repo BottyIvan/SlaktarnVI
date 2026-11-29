@@ -543,7 +543,8 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                // (Not a CPU side in plain memory: the card cannot read it.)
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {
@@ -702,6 +703,11 @@ mod tests {
         crate::shadow::register(resource, base as u64, len as u64);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
         assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
+        // With `VICTORY_PLAIN_SIDES=1` (`shadow::plain_sides`): the same
+        // with the CPU sides of copies in the card's memory in plain memory.
+        if crate::switch::on("VICTORY_PLAIN_SIDES") && shadow.carded() {
+            assert!(shadow.card_sides().is_some_and(|s| s.0.is_none()), "the CPU side is plain memory");
+        }
         // SAFETY: `len` bytes just committed.
         (unsafe { std::slice::from_raw_parts_mut(base, len) }, base as usize, shadow)
     }

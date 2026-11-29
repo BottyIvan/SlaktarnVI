@@ -139,10 +139,11 @@ std::arch::global_asm!(
     ".globl victory_safe_changed_after",
     ".globl victory_safe_changed_failed",
     // rcx title memory, rdx what was last seen there, r8 records of 32
-    // bytes, r9 a bit per record (zeroed by the caller): each record of
+    // bytes, r9 a byte per record (zeroed by the caller): each record of
     // title memory is read once; where it differs from the one last seen it
-    // goes over that one, and then its bit is set. eax: whether all could
-    // be read (where one could not, those before it are done).
+    // goes over that one, and its byte gets a bit for each of its dwords
+    // that differed (dword k: bit k). eax: whether all could be read (where
+    // one could not, those before it are done).
     "victory_safe_changed:",
     "xor r10d, r10d",
     "test r8, r8",
@@ -151,12 +152,12 @@ std::arch::global_asm!(
     "victory_safe_changed_at:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
     "victory_safe_changed_after:",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
-    "vpmovmskb eax, ymm1",
-    "cmp eax, -1",
-    "je 4f",
+    "vpcmpeqd ymm1, ymm0, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "jz 4f",
     "vmovdqu ymmword ptr [rdx], ymm0",
-    "bts qword ptr [r9], r10",
+    "mov byte ptr [r9 + r10], al",
     "4:",
     "add rcx, 32",
     "add rdx, 32",
@@ -186,27 +187,37 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
-    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, masks: *mut u8) -> u32;
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
-/// those in `seen`: each is read once, goes over the one in `seen`, and gets
-/// its bit in `bits` (record n: bit n % 64 of word n / 64). False if a page
-/// of title memory could not be read: then the records before it are done,
-/// and the others are as they were.
+/// those in `seen`: each is read once and goes over the one in `seen`, and
+/// its byte in `masks` gets a bit for each of its dwords that differed
+/// (dword k of the record: bit k; so eight bytes of `masks` read as a
+/// little-endian word are a bit for each of 64 dwords in a row). False if a
+/// page of title memory could not be read: then the records before it are
+/// done, and the others are as they were.
 ///
 /// # Safety
 /// `seen` holds `records * 32` bytes of ours that nothing else reads or
-/// writes meanwhile, and `bits` at least `records.div_ceil(64)` words, all
-/// 0; `title` is as [`copy`]'s source. [`on`] must have been asked.
-pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
-    assert!(bits.len() >= records.div_ceil(64));
+/// writes meanwhile, and `masks` at least `records` bytes, all 0; `title` is
+/// as [`copy`]'s source. [`on`] must have said yes.
+pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, masks: &mut [u8]) -> bool {
+    assert!(masks.len() >= records);
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    unsafe { victory_safe_changed(title, seen, records, masks.as_mut_ptr()) != 0 }
+}
+
+/// The numbers of the records whose bytes of [`changed`]'s `masks` are not
+/// 0: eight at a time, as most are.
+pub(crate) fn changed_records(masks: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    masks.chunks(8).enumerate().filter(|(_, eight)| eight.iter().any(|&m| m != 0)).flat_map(|(n, eight)| {
+        eight.iter().enumerate().filter(|(_, m)| **m != 0).map(move |(k, _)| 8 * n + k)
+    })
 }
 
 /// What [`merge`] did.
@@ -472,8 +483,9 @@ mod tests {
         }
     }
 
-    /// The records that differ get their bits and go over those last seen;
-    /// a page that is not there fails, with the records before it done.
+    /// The records that differ get a bit for each of their dwords that
+    /// differs and go over those last seen; a page that is not there fails,
+    /// with the records before it done.
     #[test]
     fn changed_records_are_found_and_taken() {
         assert!(on());
@@ -483,32 +495,43 @@ mod tests {
         // SAFETY: inside the allocation.
         let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
         let mut seen = title.clone();
-        let mut differ = Vec::new();
+        let mut want = vec![0u8; records];
+        // A byte of one dword (of each of the eight: n % 32 / 4), then two
+        // dwords of one record and all eight of another.
         for n in [0usize, 1, 63, 64, 65, 200, 383] {
             seen[n * 32 + n % 32] ^= 0x11;
-            differ.push(n);
+            want[n] |= 1 << (n % 32 / 4);
         }
-        let mut bits = vec![0u64; records.div_ceil(64)];
-        // SAFETY: inside the allocation; `seen` and `bits` are ours.
-        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
-        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
-        assert_eq!(found, differ);
+        for (n, dwords) in [(5usize, [0usize, 7].as_slice()), (300, &[0, 1, 2, 3, 4, 5, 6, 7])] {
+            for &d in dwords {
+                seen[n * 32 + d * 4 + 3] ^= 0x80;
+                want[n] |= 1 << d;
+            }
+        }
+        let mut masks = vec![0u8; records];
+        // SAFETY: inside the allocation; `seen` and `masks` are ours.
+        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut masks) });
+        assert_eq!(masks, want);
+        assert_eq!(want[5], 0x81);
+        assert_eq!(want[300], 0xFF);
+        assert_eq!(changed_records(&masks).collect::<Vec<_>>(), [0, 1, 5, 63, 64, 65, 200, 300, 383]);
         assert_eq!(seen, title);
-        bits.fill(0);
+        masks.fill(0);
         // SAFETY: as above.
-        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
-        assert!(bits.iter().all(|&b| b == 0));
+        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut masks) });
+        assert!(masks.iter().all(|&m| m == 0));
+        assert_eq!(changed_records(&masks).count(), 0);
         // The second page is not there: records 0 and 200 (on the third) differ.
         for n in [0usize, 200] {
             seen[n * 32] ^= 0x22;
         }
         // SAFETY: a page of our allocation.
         unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
-        let mut bits = vec![0u64; records.div_ceil(64)];
+        let mut masks = vec![0u8; records];
         // SAFETY: as above; the page that is not there fails the call.
-        assert!(!unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
-        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
-        assert_eq!(found, [0]);
+        assert!(!unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut masks) });
+        assert_eq!(changed_records(&masks).collect::<Vec<_>>(), [0]);
+        assert_eq!(masks[0], 1);
         assert_eq!(seen[..32], title[..32]);
         assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
     }

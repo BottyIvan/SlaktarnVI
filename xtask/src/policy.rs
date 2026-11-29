@@ -91,11 +91,13 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
 
 pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
     let git = |args: &[&str]| -> Result<Option<Vec<String>>> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .context("running git")?;
+        let out = match Command::new("git").args(args).current_dir(root).output() {
+            Ok(out) => out,
+            // No git to start (a Windows build of xtask run under Wine, whose
+            // prefix has none): as outside a repository, the walk below.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("running git"),
+        };
         if !out.status.success() {
             return Ok(None);
         }
@@ -228,12 +230,8 @@ mod tests {
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
     fn repository_passes_policy() {
-        // Under Wine the test cannot start the Linux `git` the policy lists
-        // files with; `cargo xtask policy` is then run natively instead.
-        if std::process::Command::new("git").arg("--version").output().is_err() {
-            eprintln!("git cannot be started here; skipped (run `cargo xtask policy` natively)");
-            return;
-        }
+        // Under Wine, with no git to start, the files come from the walk of
+        // `list_files` (the same files as git's list in this tree).
         super::run(&crate::workspace_root(), false).unwrap();
     }
 

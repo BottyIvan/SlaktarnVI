@@ -153,6 +153,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     leaders.sort_unstable();
     leaders.dedup();
     let parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
+    // A program that walks ray-tracing structures keeps a walk state in a
+    // VGPR it does not have ([`WALK_REG`]).
+    let walks = vgprs < 256
+        && crate::emit::walk_cycles()
+        && list.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")));
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -210,7 +215,15 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if let Some((mut reads, mut writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+            if walks {
+                if name.starts_with("image_bvh") {
+                    reads.push(WALK_REG);
+                    writes.push(WALK_REG);
+                } else if name == "s_branch" || name.starts_with("s_cbranch") {
+                    reads.push(WALK_REG);
+                }
+            }
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -235,7 +248,80 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    let mut p = rename(blocks, wave64, vgprs);
+    see_through_xors(&mut p);
+    Ok(p)
+}
+
+/// A dword of `s_xor_b32` or `s_xor_b64` that undoes an earlier one (`x = a ^ b`, then
+/// `x ^ b`) is `a` itself, bit for bit, so reads of it read `a`. The compiler swaps two
+/// registers with three XORs (`a ^= b; b ^= a; a ^= b`); through them each register keeps
+/// what it holds (a lane mask, a descriptor's dword) instead of being the XOR of two
+/// unrelated values. (Not where EXEC is an operand or the result.)
+fn see_through_xors(p: &mut Program) {
+    let exec = |c: u8| c == EXEC || c == EXEC + 1;
+    let order = reverse_postorder(&p.blocks);
+    let mut xors: HashMap<Value, [Value; 2]> = HashMap::new();
+    let mut same: HashMap<Value, Value> = HashMap::new();
+    for &b in &order {
+        for inst in &mut p.blocks[b].insts {
+            for r in &mut inst.reads {
+                r.1 = same.get(&r.1).copied().unwrap_or(r.1);
+            }
+            let dwords = match inst.machine.name() {
+                Some("s_xor_b32") => 1,
+                Some("s_xor_b64") => 2,
+                _ => continue,
+            };
+            let Fields::Sop {
+                dst: Some(Operand::Scalar { code: d, .. }),
+                src,
+                ..
+            } = &inst.fields
+            else {
+                continue;
+            };
+            let (Some(&Operand::Scalar { code: x, .. }), Some(&Operand::Scalar { code: y, .. })) =
+                (src.first(), src.get(1))
+            else {
+                continue;
+            };
+            if [*d, x, y].into_iter().any(|c| c == gfx10::NULL || exec(c) || exec(c + 1)) {
+                continue;
+            }
+            for k in 0..dwords {
+                let (Some(a), Some(b), Some(r)) =
+                    (inst.read(Reg::S(x + k)), inst.read(Reg::S(y + k)), inst.write(Reg::S(d + k)))
+                else {
+                    continue;
+                };
+                // `a` made as `u ^ v`, and `b` one of those: the other.
+                let undone = |a: Value, b: Value| match xors.get(&a) {
+                    Some(&[u, v]) if v == b => Some(u),
+                    Some(&[u, v]) if u == b => Some(v),
+                    _ => None,
+                };
+                match undone(a, b).or_else(|| undone(b, a)) {
+                    Some(was) if a != b => {
+                        same.insert(r, was);
+                    }
+                    _ => {
+                        xors.insert(r, [a, b]);
+                    }
+                }
+            }
+        }
+    }
+    if same.is_empty() {
+        return;
+    }
+    for block in &mut p.blocks {
+        for phi in &mut block.phis {
+            for a in &mut phi.args {
+                *a = same.get(a).copied().unwrap_or(*a);
+            }
+        }
+    }
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -1450,6 +1536,13 @@ fn remove_trivial_phis_steps(blocks: &mut [Block], values: u32) -> usize {
     }
     steps
 }
+
+/// The walk state of a program that walks ray-tracing structures
+/// ([`crate::emit::walk_cycles`]), in a VGPR past the program's own: 12-bit
+/// hashes of the last two nodes a lane tested and how many tests in a row
+/// met the node of two tests before. Every node test writes it; every branch
+/// reads it, for the iteration limit's checks there.
+pub const WALK_REG: Reg = Reg::V(255);
 
 /// Scheduling hints, performance counters and tracing: no effect on results.
 const DROPPED: &[&str] = &[

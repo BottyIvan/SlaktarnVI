@@ -374,3 +374,84 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// The title's FSPX programs size a texture picked from the heap from its
+/// descriptor's first four dwords alone: the width from dwords 1 and 2,
+/// shifted by the base level (dword 3), and 0 where dword 1 is 0 (a null
+/// descriptor). A texture 5 wide has width - 1's low bits, all of dword 1
+/// there is of the width, 0: the test for a null one must not take it for one.
+#[test]
+fn the_width_of_a_heap_texture_from_its_first_four_dwords() {
+    let half = [
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8C_03A0, // s_mov_b32 s12, 32
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
+        0x1800_0000,
+        0x9384_FF09, // s_bfe_u32 s4, s9, 0x2001e
+        0x0002_001E,
+        0x8004_8104, // s_add_u32 s4, s4, 1
+        0x8705_FF0A, // s_and_b32 s5, s10, 0x3fff
+        0x0000_3FFF,
+        0x9784_0405, // s_lshl2_add_u32 s4, s5, s4
+        0x9386_FF0B, // s_bfe_u32 s6, s11, 0x4000c
+        0x0004_000C,
+        0x9004_0604, // s_lshr_b32 s4, s4, s6
+        0xBF00_8009, // s_cmp_eq_i32 s9, 0
+        0x8504_0480, // s_cselect_b32 s4, 0, s4
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let words = [TABLE, &half, STORE].concat();
+    let shader = build(&words, (8, 0)).expect("translates");
+    let (one, texels) = ([[0.0; 4]; 1], [[0.0; 4]; 15]);
+    let views = [
+        View::Texture(1, 1, &one),
+        View::Texture(5, 3, &texels),
+        View::RawUav(2),
+    ];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[..2], [5, 0], "{label}");
+    }
+}
+
+/// The console compiler spills SGPRs to lanes of a VGPR, a descriptor's
+/// words (its address and format have no value on the host) beside numbers:
+/// a number read back is the one spilled, and the descriptor read back is
+/// the one loaded (the UAV the results go to).
+#[test]
+fn numbers_spilled_beside_a_descriptors_words_keep_their_values() {
+    let write = |v: u32, s: u32, lane: u32| [0xD761_0000 | v, s | (128 + lane) << 9];
+    let read = |d: u32, v: u32, lane: u32| [0xD760_0000 | d, 0x100 | v | (128 + lane) << 9];
+    let mut spill = vec![0xBE84_0387]; // s_mov_b32 s4, 7
+    for k in 0..4 {
+        spill.extend(write(10, 20 + k, k)); // v_writelane_b32 v10, s20+k, k
+    }
+    spill.extend(write(10, 4, 4)); // v_writelane_b32 v10, s4, 4
+    spill.extend([
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0xBE97_0380, // s_mov_b32 s23, 0
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF84_0001, // s_cbranch_scc0 +1
+        0xBF80_0000, // s_nop 0
+    ]);
+    // Into VCC, as the title's FSPX programs restore some: the IR then leaves the
+    // VGPR's lane moves as they are (it makes copies of them only below VCC).
+    spill.extend(read(0x6A, 10, 4)); // v_readlane_b32 vcc_lo, v10, 4
+    spill.push(0xBE84_036A); // s_mov_b32 s4, vcc_lo
+    for k in 0..4 {
+        spill.extend(read(20 + k, 10, k)); // v_readlane_b32 s20+k, v10, k
+    }
+    spill.push(0xBE85_0389); // s_mov_b32 s5, 9
+    let words = [TABLE, &spill, STORE].concat();
+    let shader = build(&words, (8, 0)).expect("translates");
+    let (one, texels) = ([[0.0; 4]; 1], [[0.0; 4]; 15]);
+    let views = [
+        View::Texture(1, 1, &one),
+        View::Texture(5, 3, &texels),
+        View::RawUav(2),
+    ];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[..2], [7, 9], "{label}");
+    }
+}

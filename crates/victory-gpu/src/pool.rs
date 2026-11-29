@@ -121,8 +121,42 @@ pub(crate) fn on() -> bool {
 /// every submission begun before its making has left behind ([`Ripe`]) has
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
-    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    static AHEAD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let set = *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()));
+    ahead_of(set, ripe_few())
+}
+
+/// The blocks made ahead with [`ripe_few`].
+const FEW: usize = 3;
+
+/// [`ahead`] for `VICTORY_RIPE_BLOCKS` (`set`) and [`ripe_few`]: 12 unless
+/// set, at most [`FEW`] with the switch.
+fn ahead_of(set: Option<usize>, few: bool) -> usize {
+    let ahead = set.unwrap_or(12);
+    if few { ahead.min(FEW) } else { ahead }
+}
+
+/// Whether at most [`FEW`] blocks of textures are made ahead
+/// (`VICTORY_RIPE_FEW=1`; off by default, A/B-able in-run with
+/// `VICTORY_AB`).
+///
+/// Twelve empty blocks are 768 MB of the card's memory. Once the card is
+/// at 85 % of its budget only [`SPARE`] are kept, and as many are made
+/// ahead ([`Ripe::now`]): run t18u was there from its third minute on
+/// (13.9-14.2 GB of 15.1) and cut no texture from a block that was not ripe
+/// in all its eight minutes (the line "textures cut from blocks made while
+/// lists ran that still run" never came). Below that line twelve are made
+/// ahead, while the world loads too, which is where the device was lost
+/// (runs n08, n11); with this three. What it saves is what the census line
+/// says of the empty blocks, and only while the card is below that line;
+/// the risk is a lost device, so `errors.py` after a run with it.
+fn ripe_few() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RIPE_FEW") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RIPE_FEW"))
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -404,6 +438,14 @@ pub(crate) fn texture_room() -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+}
+
+/// For the census line: the blocks of textures with nothing in them, their
+/// bytes, and how many are made ahead now ([`Ripe::now`]).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn empty_blocks() -> [u64; 3] {
+    let empty = lock(&TEXTURES).blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() as u64;
+    [empty, empty * BLOCK, Ripe::now().ahead as u64]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -943,6 +985,32 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    /// With `VICTORY_RIPE_FEW=1` at most three blocks are made ahead, and
+    /// a smaller `VICTORY_RIPE_BLOCKS` stays; off, as before.
+    #[test]
+    fn few_blocks_are_made_ahead_with_the_switch() {
+        assert_eq!(ahead_of(None, false), 12);
+        assert_eq!(ahead_of(Some(20), false), 20);
+        assert_eq!(ahead_of(None, true), FEW);
+        assert_eq!(ahead_of(Some(20), true), FEW);
+        assert_eq!(ahead_of(Some(1), true), 1);
+        // A pool keeps as many empty as are made ahead, one made a take.
+        for few in [false, true] {
+            let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+            let made = std::cell::Cell::new(0);
+            let make = || {
+                made.set(made.get() + 1);
+                Some(made.get())
+            };
+            let ripe = Ripe { started: 0, finished: 0, ahead: ahead_of(None, few) };
+            for _ in 0..40 {
+                pool.take_ripe(65536, 65536, 0, ripe, make).unwrap();
+            }
+            let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            assert_eq!((empty, made.get()), (ahead_of(None, few), ahead_of(None, few) as u64 + 1));
+        }
     }
 
     /// A texture placed in a heap holds no reference to it that its count

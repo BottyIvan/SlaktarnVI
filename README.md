@@ -11,19 +11,28 @@ endorsed by the title's developer or publisher, nor by Microsoft or AMD.
 ## Where it stands
 
 Tested on one machine only (see below), with the launcher's **S70** preset:
-2560x1440 output, FSR 4 Quality, frame generation on, the Series X profile, no ray tracing.
+2560x1440 output, FSR 4 Quality, frame generation on, the Series X profile.
 
-| | Real frames (frame generation not counted) |
-|---|---|
-| Opening cutscene | 15-19 fps |
-| Gameplay and later cutscenes | about 19-25 fps |
-| Scene cuts (streaming a new place) | a few seconds at 3-8 fps |
+Measured on 2026-11-29 **without ray tracing** (`RT=0`), three runs of six minutes from the
+start of the title: the median frame in the world took 45 to 50 ms
+of real rendering (20 to 22 fps, frame generation not counted). Scene cuts still drop to a few
+fps for a second or more. The goal is a steady 30 real fps without ray tracing first, then with
+it. The S70 preset turns ray tracing on, which costs a lot more: turn it off in the
+launcher first, or run `OVERRIDE="RT=0" ./linux/s70.sh`.
 
-Fixed: characters stretched to a point (vertices thrown off), faces and clothes in coloured
-squares, textures picked by index left with old or empty bytes, the 3 fps heist (dynamic
-descriptor slots running out), trees and grass popping from batch order, a hang of the test
-suite. **Open**: the frame rate (goal: a steady 30 real fps), the scene-cut hitch, unordered
-views of one compressed texture not mirrored, ray tracing (off until 30 fps).
+Fixed since the first version: FSR black on cards without FSR 4 (the version asked for is made),
+the old `d3dcompiler_47.dll` named in an error, a device removal on Windows (buffer views off 16
+bytes), the frame recorder under vkd3d-proton, caches and saves outside the source folder, many
+more shaders translated (translator 18), CPU work per frame lowered in many places, and an
+optional dead zone for the sticks (`VICTORY_PAD_DEADZONE`, thanks to pmaho). Fixed before:
+characters stretched to a point, textures picked by index left with old or empty bytes, a 3 fps
+scene, trees and grass popping.
+
+**Known problems**: coloured noise on some characters' faces or clothes, in some runs only;
+vegetation on the water drawn black; squares low in the sky; a water glitch by the boat's
+motors; textures that arrive late; the frame rate and the scene-cut hitch; ray tracing is slow
+and has picture problems. Cards other than RDNA 4, NVIDIA, Intel and Windows are not tested
+here: several fixes above come from their reporters.
 
 The first run after a new build is slow for some seconds after loading: the driver builds
 its pipeline cache for the changed executable. The second run is not.
@@ -54,7 +63,10 @@ NVIDIA or Intel.
    point `PROTON=` at it. Keep Steam's own copy untouched.
 3. **Microsoft's shader compiler**, `d3dcompiler_47.dll` and `dxil.dll`, from the Windows
    SDK package on nuget.org (Wine's own compiler lacks what the runtime's shaders use), in
-   `linux/keep/ms-d3d/`.
+   `linux/keep/ms-d3d/`. The `d3dcompiler_47.dll` must be a Windows 10 or 11 SDK build
+   (file version 10.0.x): the 6.3.9600 build many games ship knows no shader model 5.1, every
+   shader of the runtime's own fails (`X3506: unrecognized compiler target 'cs_5_1'` in the
+   log) and the world draws black under the interface.
 4. **For FSR and frame generation**: `amd_fidelityfx_upscaler_dx12.dll` and
    `amd_fidelityfx_framegeneration_dx12.dll` from AMD's FidelityFX SDK 2.4
    (`Kits/FidelityFX/signedbin` in GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), in
@@ -82,10 +94,13 @@ under Wine only.
 
 ## Run
 
-Everything runs from `linux/`: copy the built `valhalla.exe` (from
-`target/x86_64-pc-windows-msvc/diag/` or `.../release/`) to `linux/bin/valhalla.exe` (or set
-`EXE=` to it), put the title in `linux/game/` or set `GAME_DIR=`, and set `GAME_EXE=` to the
-file name of its executable. Caches and saves go to `linux/victory-data/`.
+Run everything from `linux/`. It finds the build by itself in `../target/` (diag first, then
+release; `EXE=` names another). Caches, saves, the launcher's settings and the Proton prefix go
+to `~/.local/share/valhalla/` (`VALHALLA_HOME=` for another place), never into the source
+tree: the runtime refuses game-derived files there. Put the title anywhere outside the
+repository and choose its folder in the launcher, or set `GAME_DIR=`, and set `GAME_EXE=` to
+the file name of its executable. The launcher finds Proton in `linux/proton-patched/`, in
+`PROTON=`, or Steam's Proton Experimental.
 
 ```bash
 ./linux/valhalla.sh

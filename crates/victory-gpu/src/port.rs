@@ -106,9 +106,10 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 static PRIVATE_REGIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or a small buffer holding a place the title writes after sending
+/// (`crate::port_late`, `VICTORY_PORT_LATE=1`).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on() && (at.checked_add(len).is_some_and(|end| end <= LOW && len > 0) || crate::port_late::wanted(at, len))
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -284,12 +285,24 @@ fn open_private(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usi
     }
     if bytes > MOST {
         (first, bytes) = (at, end - at);
+        // A booked cell (`crate::port_late`): all of it, so that every buffer of it
+        // finds the one region.
+        if let Some(cell) = crate::port_late::cell_for(at, end)
+            && crate::inplace::private_whole(cell as usize, crate::port_late::CELL as usize)
+        {
+            (first, bytes) = (cell, crate::port_late::CELL);
+        }
     }
     if first > at || first + bytes < end || !first.is_multiple_of(K64) || !bytes.is_multiple_of(K64) {
         return Err((3, format!("the private stretch {first:#x}+{bytes:#x} does not hold it")));
     }
     match crate::inplace::open(device, crate::inplace::From::Part(first as usize, bytes as usize)) {
         Ok(heap) => {
+            // Never made read-only nor watched anew while the card has it in place (a
+            // booked cell lies in write-watched memory: `crate::port_late`).
+            if first >= LOW {
+                crate::watch::title_memory_unguarded(first as usize, bytes as usize, true);
+            }
             let n = PRIVATE_REGIONS.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::info!(
@@ -335,15 +348,28 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
+    regions.retain(|r| {
+        let keep = r.end <= at || r.start >= end;
+        if !keep && r.start >= LOW {
+            // (watched and guarded as other title memory again)
+            crate::watch::title_memory_unguarded(r.start as usize, (r.end - r.start) as usize, false);
+        }
+        keep
+    });
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
 }
 
-/// Whether `[at, at + len)` touches ported memory (a quick look).
+/// Whether `[at, at + len)` touches ported memory: a quick look at the bounds,
+/// then the regions (with booked cells far apart, the bounds span most of the
+/// title's memory).
 fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
-    hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    hi != 0
+        && at < hi
+        && end > BOUNDS[0].load(Ordering::Relaxed)
+        && REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| at < r.end && r.start < end)
 }
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
@@ -368,6 +394,8 @@ pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::port_late::log_once();
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -448,6 +476,73 @@ mod tests {
             forget(base as usize, 4 * K);
             assert!(mem::VirtualFree(hole.cast(), 4 * K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0);
             assert!(mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE) != 0);
+        }
+    }
+
+    /// Private memory committed with `MEM_WRITE_WATCH`, as `xmem` makes the title's
+    /// allocations (the copies take only the pages the title wrote since the last
+    /// asking): opened in place, the card keeps reading what the CPU writes and its
+    /// writes keep showing at the address, round after round of CPU writes and
+    /// askings with reset (which watch the pages anew), and the device stays.
+    #[test]
+    fn warp_write_watched_private_memory_is_used_in_place() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        const K: usize = 64 << 10;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY (the whole test): the memory made here.
+        unsafe {
+            let base = mem::VirtualAlloc(std::ptr::null(), 4 * K, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null(), "{}", std::io::Error::last_os_error());
+            let asked = |what: &str| {
+                let mut pages = vec![std::ptr::null_mut(); 64];
+                let (mut n, mut page) = (pages.len(), 0u32);
+                let r = mem::GetWriteWatch(1, base.cast(), 4 * K, pages.as_mut_ptr(), &mut n, &mut page);
+                assert_eq!(r, 0, "{what}: the write watch answers");
+                n
+            };
+            let (start, len) = (base as u64 + K as u64 + 0x40, 2 * K as u64);
+            let bytes = |round: usize| move |i: usize| (i * 5 + round * 11 + 1) as u8;
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = bytes(0)(i);
+            }
+            assert!(asked("first") > 0, "the CPU's writes are seen");
+            let placed = place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for round in 1..6 {
+                let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap_or_else(|e| panic!("round {round}: the card's read: {e}"));
+                assert!(
+                    got == std::slice::from_raw_parts(start as *const u8, len as usize),
+                    "round {round}: the card reads the CPU's bytes in place"
+                );
+                // The pages watched anew, the CPU writes them, the card writes some.
+                asked("reset");
+                let next = bytes(round);
+                for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                    *b = next(i);
+                }
+                assert!(asked("after the CPU's writes") > 0, "round {round}: the CPU's writes are seen");
+                let mark = [0x40 + round as u8; 256];
+                rig.store(&placed.buffer, placed.bias + K as u64, &mark).unwrap_or_else(|e| panic!("round {round}: the card's write: {e}"));
+                assert!(
+                    std::slice::from_raw_parts((start + K as u64) as *const u8, 256) == mark,
+                    "round {round}: the card's write is at the address"
+                );
+                // (so the next round's read compares against what is there now)
+            }
+            eprintln!("write-watched private memory in place: 5 rounds read and written by the card");
+            drop(placed);
+            forget(base as usize, 4 * K);
+            // The memory stays for the rest of the process. The runtime gives such
+            // memory up only after `inplace::title_memory_quiesce` (nothing still to run
+            // names it); here other tests share the device, and pages freed under an
+            // imported heap that is not gone yet fail every later submission on it
+            // (device lost in the parallel GPU pass once the region was no longer
+            // marked unguarded, a802fe0e).
+            let _ = base;
         }
     }
 

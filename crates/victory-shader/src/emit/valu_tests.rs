@@ -301,6 +301,43 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     });
 }
 
+/// `s_min_*` / `s_max_*` set SCC when S0 is the one chosen (S0 < S1 for
+/// min, S0 > S1 for max), not when the result is non-zero: min(0, 5) is 0
+/// with SCC 1, max(0, 5) is 5 with SCC 0. (XboxCompatibility T-0045,
+/// original test; the report is AvatarManz #404.)
+#[test]
+fn scalar_min_max_set_scc_when_the_first_source_is_chosen() {
+    let cases = [
+        [0, 5, 0, 0],
+        [5, 0, 0, 0],
+        [7, 7, 0, 0],
+        [u32::MAX, 1, 0, 0],
+        [1, u32::MAX, 0, 0],
+        [0x8000_0000, 0, 0, 0],
+    ];
+    let ops: [(u8, &str, fn(u32, u32) -> bool); 4] = [
+        (0x06, "s_min_i32", |a, b| (a as i32) < (b as i32)),
+        (0x07, "s_min_u32", |a, b| a < b),
+        (0x08, "s_max_i32", |a, b| (a as i32) > (b as i32)),
+        (0x09, "s_max_u32", |a, b| a > b),
+    ];
+    for (opcode, name, chosen) in ops {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
+            sop2(0x0a, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(
+                got,
+                u32::from(chosen(inputs[0], inputs[1])),
+                "{backend}: {name} {:#x}, {:#x}",
+                inputs[0],
+                inputs[1]
+            );
+        });
+    }
+}
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }
@@ -606,6 +643,115 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
     }
 }
 
+/// `v_readlane_b32` / `v_writelane_b32` take the lane from S1[4:0] in a
+/// 32-lane wave (S1[5:0] in a 64-lane one): lane 33 is lane 1.
+/// (XboxCompatibility T-0046, original test.)
+#[test]
+fn lane_selects_past_the_wave_wrap() {
+    let readlane =
+        |sdst: u32, vsrc: u32, lane: u32| [0xD760_0000 | sdst, (128 + lane) << 9 | (256 + vsrc)];
+    let writelane =
+        |vdst: u32, ssrc: u32, lane: u32| [0xD761_0000 | vdst, (128 + lane) << 9 | ssrc];
+    // v0 holds each lane's number: lane 33 reads lane 1's.
+    let mut read = Vec::new();
+    read.extend_from_slice(&readlane(12, 0, 33));
+    read.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12
+    let shader = build_cs(&read, 32, 0);
+    run_cases_on(
+        &shader,
+        &[[0; 4]],
+        &[("hardware", false)],
+        |backend, _, _, got| {
+            assert_eq!(
+                got, 1,
+                "{backend}: v_readlane_b32 of lane 33 in a 32-lane wave"
+            );
+        },
+    );
+    // A write to lane 33 lands in lane 1.
+    let mut write = vec![s_mov_b32(12, 128 + 7), vop1(0x001, 1, 128)]; // s12 = 7; v1 = 0
+    write.extend_from_slice(&writelane(1, 12, 33));
+    write.extend_from_slice(&readlane(13, 1, 1));
+    write.push(vop1(0x001, 0, sgpr(13))); // v_mov_b32 v0, s13
+    let shader = build_cs(&write, 32, 0);
+    run_cases_on(
+        &shader,
+        &[[0; 4]],
+        &[("hardware", false)],
+        |backend, _, _, got| {
+            assert_eq!(
+                got, 7,
+                "{backend}: v_writelane_b32 to lane 33 in a 32-lane wave"
+            );
+        },
+    );
+}
+/// `ds_append` and `ds_consume` (AMD's ISA): the LDS dword at M0[15:0] +
+/// offset goes up (down) by the number of lanes that run, and each of them
+/// gets the value from before. A 32-lane wave with 20 lanes running, the
+/// counter at byte 16 from 100: lane 0 reads 100 back, then the counter
+/// holds 120 (80). These stopped 28 run-time compute programs ("an LDS
+/// address").
+#[test]
+fn lds_append_and_consume_count_the_lanes_that_run() {
+    // (M0 set to the counter's byte, offset 0; or, as the title's programs
+    // do, M0 as the launch left it and the byte in the offset.)
+    for (name, op, after, m0) in [
+        ("ds_append", 0x3Eu32, 120u32, true),
+        ("ds_consume", 0x3D, 80, true),
+        ("ds_append", 0x3E, 120, false),
+    ] {
+        let (set_m0, offset) = if m0 { (0xBEFC_0390, 0) } else { (0xBF80_0000, 16) }; // s_mov_b32 m0, 16 / s_nop 0
+        let body = [
+            0x7E06_0290, // v_mov_b32 v3, 16
+            0x7E08_02FF,
+            100, // v_mov_b32 v4, 100
+            0xD834_0000,
+            0x0000_0403, // ds_write_b32 v3, v4
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE94_037E, // s_mov_b32 s20, exec_lo
+            0x7DA8_0094, // v_cmpx_gt_u32 exec_lo, 20, v0: lanes 0-19 run
+            set_m0,
+            0xD800_0000 | op << 18 | offset,
+            0x0100_0000, // ds_append / ds_consume v1
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0xD8D8_0000,
+            0x0200_0003, // ds_read_b32 v2, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xD760_000C,
+            0x0001_0101, // v_readlane_b32 s12, v1, 0
+            0xD760_000D,
+            0x0001_0102,                // v_readlane_b32 s13, v2, 0
+            sop2(0x1e, 13, 13, 144),    // s_lshl_b32 s13, s13, 16
+            sop2(0x10, 12, 12, 13),     // s_or_b32 s12, s12, s13
+            vop1(0x001, 0, sgpr(12)),   // v_mov_b32 v0, s12
+        ];
+        let shader = build_cs(&body, 32, 512);
+        run_cases_on(&shader, &[[0; 4]], &[("hardware", false)], |backend, _, _, got| {
+            assert_eq!(got, 100 | after << 16, "{backend}: {name} (M0 set: {m0}): lane 0's value and the counter after ({got:#x})");
+        });
+    }
+}
+
+/// A compare whose src0 comes through DPP: each lane compares the lane
+/// number of its quad neighbour (quad_perm:[1,0,3,2]) with its own, which is
+/// greater on the even lanes, so VCC is 0x55555555. These stopped 3
+/// run-time compute programs ("a compare with DPP").
+#[test]
+fn a_compare_reads_src0_through_dpp() {
+    let body = [
+        0x7D88_00FA,
+        0xFF04_B100,              // v_cmp_gt_u32 vcc, v0, v0 quad_perm:[1,0,3,2] fi:1 (src0 the neighbour's)
+        0xBE8C_036A,              // s_mov_b32 s12, vcc_lo
+        vop1(0x001, 0, sgpr(12)), // v_mov_b32 v0, s12
+    ];
+    let shader = build_cs(&body, 32, 0);
+    run_cases_on(&shader, &[[0; 4]], &[("hardware", false)], |backend, _, _, got| {
+        assert_eq!(got, 0x5555_5555, "{backend}: VCC of the DPP compare ({got:#x})");
+    });
+}
+
 #[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)
@@ -844,6 +990,62 @@ fn v_cmp_lg_is_false_for_nan() {
     }
 }
 
+/// 64-bit integer compares order by the high dword (signed for i64), then
+/// by the low one. AMD's Windows D3D12 compiler runs an ordered i64 `icmp` as
+/// if the dwords were swapped when the operands share a register; RADV does
+/// not (RX 9070 XT under Proton), so the lowering keeps one i64 compare. The
+/// values are picked so that the two orders disagree (fxceless#1506's test).
+#[test]
+fn v_cmp_u64_and_i64_order_by_the_high_dword() {
+    type Order = fn(u64, u64) -> bool;
+    let ops: [(u16, &str, Order); 12] = [
+        (0x0a1, "v_cmp_lt_i64", |a, b| (a as i64) < (b as i64)),
+        (0x0a2, "v_cmp_eq_i64", |a, b| a == b),
+        (0x0a3, "v_cmp_le_i64", |a, b| (a as i64) <= (b as i64)),
+        (0x0a4, "v_cmp_gt_i64", |a, b| (a as i64) > (b as i64)),
+        (0x0a5, "v_cmp_ne_i64", |a, b| a != b),
+        (0x0a6, "v_cmp_ge_i64", |a, b| (a as i64) >= (b as i64)),
+        (0x0e1, "v_cmp_lt_u64", |a, b| a < b),
+        (0x0e2, "v_cmp_eq_u64", |a, b| a == b),
+        (0x0e3, "v_cmp_le_u64", |a, b| a <= b),
+        (0x0e4, "v_cmp_gt_u64", |a, b| a > b),
+        (0x0e5, "v_cmp_ne_u64", |a, b| a != b),
+        (0x0e6, "v_cmp_ge_u64", |a, b| a >= b),
+    ];
+    let values: [u64; 10] = [
+        0,
+        1,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x1_FFFF_FFFF,
+        0x0000_0040_C010_FBFF,
+        0x0001_8000_0000_0040,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0001,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    let inputs: Vec<[u32; 4]> = values
+        .iter()
+        .flat_map(|&a| values.iter().map(move |&b| (a, b)))
+        .map(|(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32])
+        .collect();
+    for (op, name, order) in ops {
+        // op s20, v[1:2], v[3:4] and, sharing v2, op s20, v[1:2], v[2:3];
+        // v_cndmask_b32_e64 v0, 0, 1, s20
+        for second in [3, 2] {
+            let mut body = vop3(op, 20, vgpr(1), vgpr(second), 0x80).to_vec();
+            body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+            let shader = build_valu_cs(&body);
+            let at = usize::from(second) - 1;
+            run_cases(&shader, &inputs, |backend, _, inp, got| {
+                let a = u64::from(inp[0]) | u64::from(inp[1]) << 32;
+                let b = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
+                let want = u32::from(order(a, b));
+                assert_eq!(got, want, "{backend}: {name}({a:#018x}, {b:#018x})");
+            });
+        }
+    }
+}
 #[test]
 fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
     // v_cvt_off_f32_i4 v0, v1 (VOP1 opcode 0x00e)
@@ -1357,6 +1559,87 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
     check("s_ashr_i64", &ashr, &[([0; 4], u32::MAX)]);
 }
 
+/// `v_mad_u64_u32` gives `{carry, D} = a * b + c` (65 bits): the two dwords
+/// of the result and the carry out, with the addend in a register pair of
+/// its own and sharing a register with the second factor. The addends are
+/// picked so that comparing with the dwords swapped would answer otherwise.
+/// Every case runs; the mismatches are counted by device, form and output
+/// before the test fails (fxceless#1507's test; right on RADV with one i64
+/// compare for the carry).
+#[test]
+fn v_mad_u64_u32_matches_its_definition() {
+    let factors: [u32; 6] = [0, 1, 2, 0xFFFF, 0x8000_0000, 0xFFFF_FFFF];
+    let addends: [u64; 9] = [
+        0,
+        1,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x1_FFFF_FFFF,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFE_0000_0002,
+        0xFFFF_FFFF_0000_0000,
+        0xFFFF_FFFF_FFFF_FFFF,
+    ];
+    let mut inputs: Vec<[u32; 4]> = Vec::new();
+    for &a in &factors {
+        for &b in &factors {
+            for &c in &addends {
+                inputs.push([a, b, c as u32, (c >> 32) as u32]);
+            }
+        }
+    }
+    let mut counts: std::collections::BTreeMap<(String, &str, &str), usize> = Default::default();
+    let mut first: Vec<String> = Vec::new();
+    // v_mad_u64_u32 v[5:6], s20, v1, v2, v[3:4] and, sharing v2,
+    // v_mad_u64_u32 v[5:6], s20, v1, v2, v[2:3] (VOP3B: s20 in bits 14:8);
+    // then v0 = the carry (v_cndmask_b32_e64 v0, 0, 1, s20), v5 or v6
+    for (third, form) in [(3u8, "v[3:4]"), (2, "v[2:3]")] {
+        for output in ["carry", "low", "high"] {
+            let mut body = vec![
+                0x35 << 26 | 0x176 << 16 | 20 << 8 | 5,
+                vgpr(1) as u32 | (vgpr(2) as u32) << 9 | (vgpr(third) as u32) << 18,
+            ];
+            match output {
+                "carry" => body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20))),
+                "low" => body.push(vop1(0x001, 0, vgpr(5))),
+                _ => body.push(vop1(0x001, 0, vgpr(6))),
+            }
+            let shader = build_valu_cs(&body);
+            let at = usize::from(third) - 1;
+            run_cases(&shader, &inputs, |backend, _, inp, got| {
+                let (a, b) = (inp[0], inp[1]);
+                let c = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
+                let sum = u128::from(a) * u128::from(b) + u128::from(c);
+                let want = match output {
+                    "carry" => (sum >> 64) as u32,
+                    "low" => sum as u32,
+                    _ => (sum >> 32) as u32,
+                };
+                if got != want {
+                    *counts
+                        .entry((backend.to_owned(), form, output))
+                        .or_default() += 1;
+                    if first.len() < 12 {
+                        first.push(format!(
+                            "{backend} {form} {output}: v_mad_u64_u32({a:#010x}, {b:#010x}, {c:#018x}) = {got:#010x}, want {want:#010x}"
+                        ));
+                    }
+                }
+            });
+        }
+    }
+    for ((backend, form, output), n) in &counts {
+        eprintln!(
+            "v_mad_u64_u32 {backend} {form} {output}: {n} of {} wrong",
+            inputs.len()
+        );
+    }
+    assert!(
+        counts.is_empty(),
+        "v_mad_u64_u32 mismatches: {counts:?}\n{}",
+        first.join("\n")
+    );
+}
 #[test]
 fn bfe_signed_and_unsigned_match_rdna2() {
     // v_bfe_i32 v0, v1, v2, v3 (VOP3 opcode 0x149)
@@ -2756,4 +3039,135 @@ fn a_format_load_read_as_halves_loads_the_integer() {
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// Scalar instructions of the title's FSPX programs, each against its
+/// definition (RDNA2 ISA) on the host GPU and WARP.
+#[test]
+fn scalar_differences_sign_extensions_and_64_bit_bit_operations() {
+    let sop1 = |op: u32, sdst: u8, src0: u8| 0xBE80_0000 | u32::from(sdst) << 16 | op << 8 | u32::from(src0);
+    let cases: [[u32; 4]; 6] = [
+        [0, 0, 0, 0],
+        [5, 9, 0, 0],
+        [0x8000_0000, 1, 0, 0],
+        [0xFFFF_8001, 0x1234_5678, 0, 0],
+        [0x0001_0080, 0xF00F_0001, 0, 0],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0],
+    ];
+    let check = |name: &str, body: &[u32], want: &dyn Fn([u32; 4]) -> u32| {
+        let shader = build_valu_cs(body);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(got, want(inputs), "{name}, {backend}, {inputs:x?}");
+        });
+    };
+    let v0 = |s: u8| vop1(1, 0, sgpr(s)); // v_mov_b32 v0, s
+    // s_absdiff_i32 s4, s0, s1, and its SCC (s_cselect_b32 s5, 1, 0)
+    check("s_absdiff_i32", &[sop2(0x2C, 4, 0, 1), v0(4)], &|i| {
+        (i[0] as i32).wrapping_sub(i[1] as i32).unsigned_abs()
+    });
+    check("s_absdiff_i32 SCC", &[sop2(0x2C, 4, 0, 1), sop2(0x0A, 5, 129, 128), v0(5)], &|i| {
+        u32::from(i[0] != i[1])
+    });
+    check("s_sext_i32_i8", &[sop1(0x19, 4, 0), v0(4)], &|i| i[0] as u8 as i8 as i32 as u32);
+    check("s_sext_i32_i16", &[sop1(0x1A, 4, 0), v0(4)], &|i| i[0] as u16 as i16 as i32 as u32);
+    // s4 = s1; SCC = s0 == 0; s_cmovk_i32 s4, -2
+    check("s_cmovk_i32", &[s_mov_b32(4, 1), 0xBF06_8000, sopk(0x02, 4, 0xFFFE), v0(4)], &|i| {
+        if i[0] == 0 { 0xFFFF_FFFE } else { i[1] }
+    });
+    // s_brev_b64 s[4:5], s[0:1]
+    check("s_brev_b64 low", &[sop1(0x0C, 4, 0), v0(4)], &|i| i[1].reverse_bits());
+    check("s_brev_b64 high", &[sop1(0x0C, 4, 0), v0(5)], &|i| i[0].reverse_bits());
+    // s_flbit_i32_b64 s4, s[0:1]: the first set bit from the top of the 64, -1 for none
+    check("s_flbit_i32_b64", &[sop1(0x16, 4, 0), v0(4)], &|i| {
+        let x = u64::from(i[1]) << 32 | u64::from(i[0]);
+        if x == 0 { u32::MAX } else { x.leading_zeros() }
+    });
+    // s_bitreplicate_b64_b32 s[4:5], s0: bit k to bits 2k and 2k + 1
+    let twice = |x: u32| (0..32).fold(0u64, |a, k| a | (u64::from((x >> k) & 1) * 3) << (2 * k));
+    check("s_bitreplicate_b64_b32 low", &[sop1(0x3B, 4, 0), v0(4)], &|i| twice(i[0]) as u32);
+    check("s_bitreplicate_b64_b32 high", &[sop1(0x3B, 4, 0), v0(5)], &|i| (twice(i[0]) >> 32) as u32);
+}
+
+/// `v_ldexp_f32`: S0 times 2 to the integer S1, past either end of one
+/// float's exponent range too (two scalings), overflowing to infinity.
+#[test]
+fn ldexp_scales_by_powers_of_two_beyond_one_exponent() {
+    let body = vop3(0x362, 0, sgpr(0), sgpr(1), 0); // v_ldexp_f32 v0, s0, s1
+    let shader = build_valu_cs(&body);
+    let cases: Vec<[u32; 4]> = [
+        (1.5f32, 3i32),
+        (-0.75, 5),
+        (1.0, -126),
+        (2f32.powi(100), -150),
+        (2f32.powi(-100), 150),
+        (1.0, 127),
+        (3.0, 130),
+        (1.0, -200),
+        (0.0, 50),
+    ]
+    .iter()
+    .map(|&(x, e)| [x.to_bits(), e as u32, 0, 0])
+    .collect();
+    run_cases(&shader, &cases, |backend, _, inputs, got| {
+        let (x, e) = (f32::from_bits(inputs[0]), inputs[1] as i32);
+        let want = (f64::from(x) * 2f64.powi(e)) as f32;
+        assert_eq!(f32::from_bits(got), want, "{backend}, {x} * 2^{e}");
+    });
+}
+
+/// VOP3 `clamp` on the unsigned add and subtracts saturates them (all ones
+/// past the top, 0 below the bottom), as the title's run-time programs use
+/// it for counters kept in LDS.
+#[test]
+fn clamped_unsigned_adds_and_subtracts_saturate() {
+    let cases = [
+        [0, 0, 0, 0],
+        [5, 9, 0, 0],
+        [9, 5, 0, 0],
+        [0xFFFF_FFF0, 0x20, 0, 0],
+        [u32::MAX, u32::MAX, 0, 0],
+    ];
+    let ops: [(u16, &str, fn(u32, u32) -> u32); 3] = [
+        (0x125, "v_add_nc_u32", u32::saturating_add),
+        (0x126, "v_sub_nc_u32", u32::saturating_sub),
+        (0x127, "v_subrev_nc_u32", |a, b| b.saturating_sub(a)),
+    ];
+    for (op, name, want) in ops {
+        let body = vop3_mod(op, 0, sgpr(0), sgpr(1), 0, 0, 0, 0, true); // op v0, s0, s1 clamp
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &cases, |backend, _, i, got| {
+            assert_eq!(got, want(i[0], i[1]), "{name} clamp, {backend}, {i:x?}");
+        });
+    }
+}
+
+/// A raw load through a descriptor built around a table in the program's
+/// code (`s_getpc_b64` and an offset, as the title's run-time programs keep
+/// lookup tables): the dword at the lane's byte offset, 0 past the
+/// descriptor's 16-byte record count.
+#[test]
+fn raw_loads_through_a_descriptor_of_a_table_in_the_code() {
+    // The table: four valid instructions (`s_nop 1..4`) behind a branch.
+    let table = [0xBF80_0001u32, 0xBF80_0002, 0xBF80_0003, 0xBF80_0004];
+    let mut body = vec![
+        // (In s[12:15]: the output's descriptor is in s[8:11].)
+        0xBE8C_1F00, // 0: s_getpc_b64 s[12:13] (the next instruction's address)
+        0x800C_FF0C, // 1: s_add_u32 s12, s12, 40 (from byte 4 to the table at byte 44)
+        40,
+        sopk(0x00, 14, 16), // 3: s_movk_i32 s14, 16 (records: 16 bytes)
+        0xBE8F_03FF,        // 4: s_mov_b32 s15, 0x31016fac
+        0x3101_6FAC,
+        vop1(1, 1, sgpr(0)), // 6: v_mov_b32 v1, s0 (the byte offset)
+        0xE030_1000,         // 7: buffer_load_dword v0, v1, s[12:15], 0 offen
+        0x8003_0001,
+        0xBF8C_3F70, // 9: s_waitcnt vmcnt(0)
+        0xBF82_0004, // 10: s_branch past the table
+    ];
+    body.extend(table); // 11-14: at byte 44
+    let shader = build_valu_cs(&body);
+    let cases = [[0, 0, 0, 0], [4, 0, 0, 0], [12, 0, 0, 0], [16, 0, 0, 0], [64, 0, 0, 0]];
+    run_cases(&shader, &cases, |backend, _, i, got| {
+        let want = table.get(i[0] as usize / 4).copied().unwrap_or(0);
+        assert_eq!(got, want, "{backend}, byte {}", i[0]);
+    });
 }

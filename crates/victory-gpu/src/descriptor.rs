@@ -253,7 +253,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+                #[cfg(feature = "diagnostics")]
+                let began = std::time::Instant::now();
                 let _ = std::panic::catch_unwind(sync_heaps);
+                #[cfg(feature = "diagnostics")]
+                sync_round(&SYNC_THREAD, asked, began.elapsed().as_micros() as u64);
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -484,7 +488,7 @@ fn sync_heaps_held() {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
+            let mut masks: Vec<u8> = Vec::new();
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -500,7 +504,7 @@ fn sync_heaps_held() {
                     changed.clear();
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
-                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut masks, &mut changed) };
                     out.ns[1] += since(at);
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
@@ -757,8 +761,31 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync
 #[cfg(windows)]
 static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// With the frame line: what [`sync_heaps`] did per frame over `frames`.
-/// Nothing while no heap page changed.
+/// Diagnostics, since the last frame line, of the thread that does
+/// [`sync_heaps`] ([`sync_aside`]): rounds for submissions, rounds of its own
+/// (`VICTORY_HEAP_SYNC_EARLY`), and the microseconds of all its rounds.
+#[cfg(all(windows, feature = "diagnostics"))]
+static SYNC_THREAD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Diagnostics: a round of `us` microseconds, `asked` for a submission or
+/// not, into `counts` ([`SYNC_THREAD`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn sync_round(counts: &[std::sync::atomic::AtomicU64; 3], asked: bool, us: u64) {
+    counts[usize::from(!asked)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    counts[2].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Diagnostics: `counts` ([`SYNC_THREAD`]) taken, per frame over `frames`:
+/// rounds for submissions, rounds of its own, ms busy.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn sync_rounds_taken(counts: &[std::sync::atomic::AtomicU64; 3], frames: f64) -> [f64; 3] {
+    let [asked, own, us] = [0, 1, 2].map(|i| counts[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    [asked, own, us / 1e3]
+}
+
+/// With the frame line: what [`sync_heaps`] did per frame over `frames`,
+/// nothing while no heap page changed; and (diagnostics) the rounds of its
+/// thread.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     let low = host::DYNAMIC_LOW[0].swap(u64::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -786,6 +813,16 @@ pub(crate) fn sync_line(frames: f64) {
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let [asked, own, busy] = sync_rounds_taken(&SYNC_THREAD, frames);
+        if asked + own > 0.0 {
+            tracing::info!(
+                "the thread of the heaps' records (victory-heap-sync, VICTORY_HEAP_SYNC_ASIDE) per frame: {asked:.1} rounds for \
+                 submissions, {own:.1} of its own (VICTORY_HEAP_SYNC_EARLY), {busy:.2} ms busy in all"
+            );
+        }
+    }
     if pages == 0 {
         return;
     }
@@ -1546,10 +1583,11 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let view = match words(desc) {
+        Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
+        None => View::Constant(0, 0),
+    };
+    record(handle, view);
 }
 
 /// Device method.
@@ -1816,6 +1854,19 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// The thread's rounds are counted by why they ran, their time summed,
+    /// and taking them leaves 0.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn the_heap_sync_threads_rounds_are_counted_and_taken() {
+        let counts = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        sync_round(&counts, true, 1_500);
+        sync_round(&counts, true, 500);
+        sync_round(&counts, false, 4_000);
+        assert_eq!(sync_rounds_taken(&counts, 2.0), [1.0, 0.5, 3.0], "per frame: for submissions, own, ms");
+        assert_eq!(sync_rounds_taken(&counts, 2.0), [0.0; 3], "taken");
     }
 
     #[cfg(windows)]
@@ -2103,6 +2154,17 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn a_null_cbv_overwrites_the_previous_descriptor() {
+        let null = std::ptr::null();
+        let mut slot = [0u64; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        create_cbv(null, &[0x1000, 0, 256, 0], handle);
+        assert_eq!(view(handle), Some(View::Constant(0x1000, 256)));
+        create_cbv(null, std::ptr::null(), handle);
+        assert_eq!(view(handle), Some(View::Constant(0, 0)));
     }
 
     /// A released resource's views go stale; the same view of a new

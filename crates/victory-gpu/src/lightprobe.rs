@@ -194,6 +194,7 @@ static WHEN: [AtomicU64; RING as usize] = [const { AtomicU64::new(0) }; RING as 
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    crate::host::rec::ours(std::slice::from_ref(&barrier));
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
@@ -263,6 +264,7 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
         l.SetComputeRootUnorderedAccessView(4, a);
         l.SetComputeRootUnorderedAccessView(5, b);
         l.Dispatch(1, 1, 1);
+        crate::host::rec::dispatched();
         uav_barrier(l);
     }
     true
@@ -287,6 +289,7 @@ pub(crate) fn after_lux(list: &HostList, input: D3D12_GPU_DESCRIPTOR_HANDLE, out
         l.SetComputeRootDescriptorTable(2, output);
         l.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
+        crate::host::rec::dispatched();
         uav_barrier(l);
     }
     true

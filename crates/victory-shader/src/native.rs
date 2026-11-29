@@ -544,6 +544,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
+    // Root constants' dwords as their record gives them, by slot.
+    let mut declared: Vec<(u8, u32)> = Vec::new();
     for e in meta
         .get(FSPX_RECORDS..)
         .unwrap_or(&[])
@@ -568,7 +570,10 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             root,
             table_offset_dwords: le32(e, 8),
             lower_bound: le32(e, 12),
-            stride: 0,
+            // A buffer's structure stride (1: raw; 0 for constant buffers;
+            // 4 for textures): the title's FSPX programs index structured
+            // buffers (`s_mulk_i32 .., 0x74` for a record of stride 0x74).
+            stride: le32(e, 16),
             dwords: e[20],
             user_data: e[21],
             slot: e[22],
@@ -582,6 +587,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             // their SGPRs are counted once all parameters are known.
             RootType::Constants => {
                 if !layout.iter().any(|p| p.slot == u.slot) {
+                    declared.push((u.slot, u32::from(u.dwords)));
                     layout.push(RootParam {
                         root,
                         table_offset_dwords: 0,
@@ -611,12 +617,38 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // the last user SGPR (`COMPUTE_PGM_RSRC2` bits 1-5).
     let user_sgprs = (u32_at(packet, PACKET_RSRC2)? >> 1 & 0x1F) as u8;
     let starts: Vec<u8> = layout.iter().map(|p| p.user_data).collect();
+    let heaps = fspx_heaps();
     for p in layout.iter_mut().filter(|p| p.root == RootType::Constants) {
         let end = starts.iter().copied().filter(|&s| s > p.user_data).min().unwrap_or(user_sgprs);
         if end <= p.user_data {
             return Err(Malformed("FSPX root constants past the user SGPRs"));
         }
         p.sgprs = u32::from(end - p.user_data);
+        // As many as the record says, where it says (the SGPRs after them
+        // are the driver's: see below).
+        if heaps
+            && let Some(&(_, n)) = declared.iter().find(|d| d.0 == p.slot)
+            && n > 0
+        {
+            p.sgprs = p.sgprs.min(n);
+        }
+    }
+    // The user SGPRs past the last parameter: the bound heaps' addresses,
+    // which the console's driver puts after the root signature's (the
+    // title's programs load descriptors at `s10 + index * 32` there, where
+    // s6-s9 are four root constants): the heaps, as SM 6.6 programs name
+    // them (heap-relative, the host's own heaps).
+    if heaps && let Some(end) = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs).max() {
+        for (k, sgpr) in (end..u32::from(user_sgprs)).enumerate() {
+            layout.push(RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: sgpr as u8,
+                slot: 0xFE - k as u8,
+            });
+        }
     }
     Ok(NativeProgram {
         stage: HwStage::Cs,
@@ -630,6 +662,15 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }),
         code: code.to_vec(),
     })
+}
+
+/// Whether an FSPX program's user SGPRs past its parameters are heap
+/// addresses and its root constants as many as their record says
+/// (`VICTORY_FSPX_HEAP=0`: the constants run on to the last user SGPR, as
+/// before).
+fn fspx_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FSPX_HEAP").is_none_or(|v| v != "0"))
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -971,6 +1012,7 @@ mod tests {
         assert_eq!((cs.threads, cs.rsrc2), ([8, 8, 1], 0xb8a));
         assert_eq!(p.used.len(), 1);
         assert_eq!((p.used[0].kind, p.used[0].root, p.used[0].lower_bound), (ResourceType::Uav, RootType::Table, 3));
+        assert_eq!(p.used[0].stride, 4, "bytes 16-19: the structure stride");
         assert_eq!((p.layout[0].user_data, p.layout[0].slot), (4, 2));
         // And in a container, as a title's compute pipeline brings it.
         let container = fspx_container(&registers, &pipeline, &code, &program);

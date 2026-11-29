@@ -335,6 +335,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
             }
         }
+        crate::host::rec::copied(through.parts.len());
         restore(list, source, before);
         return true;
     };
@@ -369,6 +370,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
+    crate::host::rec::copied(2 * through.parts.len());
     list.keep(buffer);
     restore(list, source, before);
     true
@@ -1081,6 +1083,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        crate::host::rec::copied(1);
     }
 }
 
@@ -1149,6 +1152,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
             };
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        crate::host::rec::copied(1);
         }
     }
     // A new level without its zeros gets no tiles from this list: the
@@ -1839,6 +1843,57 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
             return false;
         }
         digest(read) == held
+    })
+}
+
+/// What a title texture's host copy holds, set against its title memory now
+/// (`crate::draw`'s audit, `VICTORY_TEXTURE_AUDIT`).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// No host copy of it (or no console layout to read it by).
+    NoCopy,
+    /// A host copy, but nothing says what it was filled from: its upload
+    /// has not run, or ran from a staging buffer that kept no digest.
+    NoDigest,
+    /// Filled from level `.0` on, where the view needs level `.1` on.
+    OtherLevel(u32, u32),
+    /// None of its title memory is there.
+    NotThere,
+    /// What its title memory holds now.
+    Same,
+    /// Not what its title memory holds now.
+    Stale,
+}
+
+/// [`unchanged`]'s exact comparison, saying which way it came out: the
+/// digest of the title memory from the level the host copy was filled from
+/// against the digest noted when it was filled. Returns the bytes read too.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn held_against_memory(resource: This, first: u32) -> (Held, u64) {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return (Held::NoCopy, 0);
+    };
+    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return (Held::NoDigest, 0);
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return (Held::NoCopy, 0);
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return (Held::NoCopy, 0);
+    };
+    let layout = &layout.planes[0].layout;
+    let wanted = crate::resource::read_from(layout, first).max(copy.base);
+    if from > wanted {
+        return (Held::OtherLevel(from, wanted), 0);
+    }
+    let size = layout.bytes_from(from) as usize;
+    with_read(size, |read| {
+        if crate::host::read_there(memory, read) == 0 {
+            return (Held::NotThere, size as u64);
+        }
+        (if digest(read) == held { Held::Same } else { Held::Stale }, size as u64)
     })
 }
 

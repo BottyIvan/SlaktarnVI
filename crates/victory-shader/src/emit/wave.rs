@@ -11,7 +11,7 @@
 //! sequence is matched; any step the simulation does not model leaves the
 //! values it writes unknown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -138,6 +138,20 @@ pub(crate) enum Shape {
     Prefix(Op, Value, Value, u32, bool),
 }
 
+impl Shape {
+    /// The values from before the section this is made of.
+    pub(crate) fn values(self) -> Vec<Value> {
+        match self {
+            Shape::K(_) => vec![],
+            Shape::Value(x) => vec![x],
+            Shape::Masked(x, m, _) | Shape::Active(_, x, m, _) | Shape::Prefix(_, x, m, _, _) => {
+                vec![x, m]
+            }
+            Shape::ActiveF64(lo, hi, m, _) => vec![lo, hi, m],
+        }
+    }
+}
+
 /// The section starting at instruction `start` of a block: its restore
 /// index and the shapes of the values it writes.
 pub(crate) struct Section {
@@ -147,6 +161,16 @@ pub(crate) struct Section {
     /// VGPR the section leaves (by the scalar it writes): the last lanes of
     /// a reduction hold it before the first do.
     pub reads: HashMap<Value, Shape>,
+    /// The steps (by index in the block) that do not depend on the section's lanes
+    /// ([`plain_steps`]): they are lowered as they stand.
+    pub plain: HashSet<usize>,
+    /// The saved EXEC.
+    pub saved: Value,
+    /// Ends where a constant, or a register set before the section, becomes the whole EXEC
+    /// instead of at a restore: the compiler knew every lane was on before (the saved EXEC
+    /// is every lane), so it sets EXEC anew (`s_mov_b64 exec, 1` for one lane's stores after
+    /// a reduction). Right only where every lane is on.
+    pub open: bool,
 }
 
 /// Every whole-wave section of `block`, by start index.
@@ -177,14 +201,39 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             i += 1;
             continue;
         };
-        let end = (i + 1..insts.len()).find(|&j| {
+        let restore = (i + 1..insts.len()).find(|&j| {
             insts[j].write(Reg::S(EXEC)).is_some()
                 && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
+        });
+        let open = restore.is_none();
+        let end = restore.or_else(|| {
+            (i + 1..insts.len()).find(|&j| {
+                let x = &insts[j];
+                let wide = x.name() == "s_mov_b64";
+                let whole = wide || (!p.wave64 && x.name() == "s_mov_b32");
+                // (or a register set before the section: `s_mov_b32 exec_lo, s14` of a copy
+                // of an EXEC made constant before)
+                let before = match &x.fields {
+                    Fields::Sop { src, .. } => match src.first() {
+                        Some(&Operand::Scalar { code, .. }) if code != NULL && code != EXEC => {
+                            (0..1 + u8::from(wide)).all(|k| {
+                                x.read(Reg::S(code + k)).is_some_and(|v| {
+                                    !insts[i..j].iter().any(|y| y.writes.iter().any(|w| w.1 == v))
+                                })
+                            })
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                whole && x.write(Reg::S(EXEC)).is_some() && (constant(x).is_some() || before)
+            })
         });
         let Some(end) = end else {
             break;
         };
-        let (vec, uni) = simulate(&insts[i + 1..end], wave, saved);
+        let plain = plain_steps(&insts[i + 1..end]);
+        let (vec, uni) = simulate(&insts[i + 1..end], &plain, wave, saved);
         let mut reads = HashMap::new();
         for later in insts[end + 1..].iter().filter(|i| i.name() == "v_readlane_b32") {
             if let Fields::Valu(v) = &later.fields
@@ -202,7 +251,18 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             }
         }
         let shapes = shapes(vec, uni, wave);
-        out.insert(i, Section { end, shapes, reads });
+        let plain = (i + 1..end).filter(|&j| plain[j - i - 1]).collect();
+        out.insert(
+            i,
+            Section {
+                end,
+                shapes,
+                reads,
+                plain,
+                saved,
+                open,
+            },
+        );
         i = end + 1;
     }
     out
@@ -216,6 +276,48 @@ fn saved_code(inst: &Inst) -> u8 {
         } => *code,
         _ => NULL,
     }
+}
+
+/// Which steps of a section do not depend on its lanes: scalar instructions and lane moves
+/// (`v_readlane_b32`, `v_writelane_b32` of a constant lane, which ignore EXEC) that neither
+/// read nor write EXEC and read nothing a step that does depend on them wrote. The compiler
+/// schedules unrelated scalar work (an address, a loop count, a spill) into a section; it
+/// means the same there as anywhere.
+fn plain_steps(insts: &[Inst]) -> Vec<bool> {
+    let exec = |r: Reg| r == Reg::S(EXEC) || r == Reg::S(EXEC + 1);
+    let mut lane_values: HashSet<Value> = HashSet::new();
+    insts
+        .iter()
+        .map(|inst| {
+            let lane_move = matches!(inst.fields, Fields::Valu(_));
+            let kind = match &inst.fields {
+                Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => true,
+                Fields::Valu(v) => {
+                    matches!(inst.name(), "v_readlane_b32" | "v_writelane_b32")
+                        && v.abs == 0
+                        && v.neg == 0
+                        && v.opsel == 0
+                        && !v.clamp
+                        && v.omod == 0
+                        && v.sdwa.is_none()
+                        && v.dpp.is_none()
+                        && v.src.get(1).and_then(lane_number).is_some()
+                }
+                _ => false,
+            };
+            // (a lane move's EXEC is only the IR's: it reads and writes the lane it names)
+            let plain = kind
+                && !inst
+                    .reads
+                    .iter()
+                    .any(|&(r, x)| (exec(r) && !lane_move) || lane_values.contains(&x))
+                && !inst.writes.iter().any(|&(r, _)| exec(r));
+            if !plain {
+                lane_values.extend(inst.writes.iter().map(|w| w.1));
+            }
+            plain
+        })
+        .collect()
 }
 
 /// The lane `l` reads with DPP, whether it reads 0 instead, and whether it
@@ -301,7 +403,7 @@ fn lane_number(op: &Operand) -> Option<u32> {
 /// The lanes' values of the VGPRs the section writes, and its scalars.
 type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
+fn simulate(insts: &[Inst], plain: &[bool], wave: u32, saved: Value) -> Left {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -312,19 +414,20 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     let mut uni: HashMap<Value, Sym> = HashMap::new();
     // Masks the section derives from the saved EXEC (`s_and` with it).
     let mut masked = vec![saved];
-    for inst in insts {
+    for (inst, &plain) in insts.iter().zip(plain) {
         let name = inst.name();
         if inst.write(Reg::S(EXEC)).is_some() {
-            // Constant lane sets (prefix sums); anything else ends what
-            // the simulation can follow.
-            let lo = name
-                .starts_with("s_mov_b")
-                .then(|| constant(inst))
-                .flatten();
+            // Constant lane sets (prefix sums: a move, a row made with `s_bfm_b32`, or a
+            // wave64 one's halves and rows made with `s_bfm_b64` or `s_bitreplicate_b64_b32`
+            // of constants); anything else ends what the simulation can follow.
+            let lo = match name {
+                "s_bfm_b32" | "s_bfm_b64" | "s_bitreplicate_b64_b32" => wide_constant(inst),
+                _ => name.starts_with("s_mov_b").then(|| constant(inst)).flatten(),
+            };
             let Some(k) = lo else {
                 return (vec, uni);
             };
-            exec = (if name == "s_mov_b64" {
+            exec = (if matches!(name, "s_mov_b64" | "s_bfm_b64" | "s_bitreplicate_b64_b32") {
                 k
             } else {
                 (exec & !0xFFFF_FFFF) | (k & 0xFFFF_FFFF)
@@ -364,14 +467,20 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 };
                 uni.insert(w, sym);
             }
+            // (a plain step's scalar is lowered where it stands)
             for &(_, w) in &inst.writes {
-                uni.entry(w).or_insert(Sym::Unknown);
+                uni.entry(w)
+                    .or_insert(if plain { Sym::Uni(w) } else { Sym::Unknown });
             }
             continue;
         }
         let Fields::Valu(v) = &inst.fields else {
-            for &(_, w) in &inst.writes {
-                vec.insert(w, vec![Sym::Unknown; wave as usize]);
+            for &(r, w) in &inst.writes {
+                if plain && !matches!(r, Reg::V(_)) {
+                    uni.insert(w, Sym::Uni(w));
+                } else {
+                    vec.insert(w, vec![Sym::Unknown; wave as usize]);
+                }
             }
             continue;
         };
@@ -407,11 +516,41 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             let l = lane_number(lane);
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
-                let s = l
-                    .and_then(|l| x.get(l as usize).copied())
-                    .unwrap_or(Sym::Unknown);
+                let s = if plain {
+                    Sym::Uni(w)
+                } else {
+                    // (one lane's own value of a VGPR from before the section is not a
+                    // value every lane has)
+                    match l.and_then(|l| x.get(l as usize).copied()) {
+                        Some(Sym::Own(_)) | None => Sym::Unknown,
+                        Some(s) => s,
+                    }
+                };
                 uni.insert(w, s);
             }
+            continue;
+        }
+        if name == "v_writelane_b32"
+            && let (Some(Operand::Vector { reg: dreg, .. }), Some(src), Some(lane)) =
+                (v.dst, v.src.first(), v.src.get(1))
+            && let Some(dst) = inst.write(Reg::V(dreg))
+        {
+            // One lane takes the scalar, whatever EXEC holds; the others keep theirs.
+            let mut out = lanes(
+                &Operand::Vector {
+                    reg: dreg,
+                    dwords: 1,
+                },
+                &vec,
+                &uni,
+            );
+            match lane_number(lane) {
+                Some(l) if l < wave && !modifiers => {
+                    out[l as usize] = lanes(src, &vec, &uni)[l as usize];
+                }
+                _ => out = vec![Sym::Unknown; wave as usize],
+            }
+            vec.insert(dst, out);
             continue;
         }
         if name == "v_add_f64"
@@ -706,7 +845,35 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     (vec, uni)
 }
 
-fn constant(inst: &Inst) -> Option<u64> {
+/// The bits `s_bfm_b32` or `s_bfm_b64` (S0 ones from bit S1) or `s_bitreplicate_b64_b32`
+/// (each bit of S0 twice) makes of constant operands.
+pub(super) fn wide_constant(inst: &Inst) -> Option<u64> {
+    let Fields::Sop { src, .. } = &inst.fields else {
+        return None;
+    };
+    let k = |o: Option<&Operand>| match *o? {
+        Operand::Const(c) => crate::resource::inline(c),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    };
+    match inst.name() {
+        "s_bfm_b32" => {
+            let (w, at) = (k(src.first())? & 31, k(src.get(1))? & 31);
+            Some((((1u64 << w) - 1) << at) & 0xFFFF_FFFF)
+        }
+        "s_bfm_b64" => {
+            let (w, at) = (k(src.first())? & 63, k(src.get(1))? & 63);
+            let ones = if w == 0 { 0 } else { u64::MAX >> (64 - w) };
+            Some(ones << at)
+        }
+        _ => {
+            let x = k(src.first())?;
+            Some((0..32).fold(0u64, |a, b| a | (u64::from((x >> b) & 1) * 3) << (2 * b)))
+        }
+    }
+}
+
+pub(super) fn constant(inst: &Inst) -> Option<u64> {
     let Fields::Sop { src, .. } = &inst.fields else {
         return None;
     };

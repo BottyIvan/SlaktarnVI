@@ -665,6 +665,33 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
 }
 
+/// What Windows says of the memory at `at` (diagnostics): its kind (private, a mapped
+/// section, an image), state, protection, and the allocation and region it lies in.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn memory_kind(at: usize) -> String {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    if n == 0 {
+        return "not answered".to_owned();
+    }
+    let kind = match info.Type {
+        mem::MEM_PRIVATE => "private",
+        mem::MEM_MAPPED => "a mapped section",
+        mem::MEM_IMAGE => "an image",
+        _ => "free",
+    };
+    format!(
+        "{kind}, state {:#x}, protection {:#x}, allocation at {:#x}, region {:#x}+{:#x}",
+        info.State,
+        info.Protect,
+        info.AllocationBase as usize,
+        info.BaseAddress as usize,
+        info.RegionSize
+    )
+}
+
 fn hr<T>(result: &windows::core::Result<T>) -> String {
     match result {
         Ok(_) => "ok".to_owned(),

@@ -538,6 +538,7 @@ fn record_clamp_as(
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
+        crate::host::rec::ours(&first[skip..]);
         l.ResourceBarrier(&first[skip..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
@@ -548,7 +549,9 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            crate::host::rec::dispatched();
         }
+        crate::host::rec::ours(&second[skip..]);
         l.ResourceBarrier(&second[skip..]);
     }
     true
@@ -694,6 +697,7 @@ pub(crate) fn compare(
         l.SetComputeRootShaderResourceView(2, now.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
+        crate::host::rec::dispatched();
     }
     true
 }

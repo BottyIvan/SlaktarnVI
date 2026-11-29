@@ -26,16 +26,24 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent  # the folder with run-7900.sh, game/, the Proton copy
-SETTINGS_FILE = BASE / "victory-data" / "launcher.json"
+# Caches, saves and settings: beside the scripts, or outside VIctory's source
+# tree when they lie in one (the runtime refuses game-derived output inside
+# it): ~/.local/share/valhalla, or VALHALLA_HOME.
+STORE = (Path(os.environ.get("VALHALLA_HOME") or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "valhalla")
+         if (BASE.parent / ".victory-root").exists() else BASE)
+SETTINGS_FILE = STORE / "victory-data" / "launcher.json"
 LOG_FILE = BASE / "valhalla.log"
 # The program: bin/ in a package, else this tree's build.
 EXE = next((p for p in (BASE / "bin" / "valhalla.exe",
-                        BASE / "target-7900" / "x86_64-pc-windows-msvc" / "diag" / "valhalla.exe") if p.exists()),
+                        BASE / "target-7900" / "x86_64-pc-windows-msvc" / "diag" / "valhalla.exe",
+                        *(BASE.parent / "target" / d / "valhalla.exe"
+                          for d in ("x86_64-pc-windows-msvc/diag", "x86_64-pc-windows-msvc/release", "diag", "release")))
+            if p.exists()),
            BASE / "bin" / "valhalla.exe")
 GAME_EXE_NAME = os.environ.get("GAME_EXE", "game.exe")
 FIDELITYFX = BASE / "keep" / "fidelityfx"
 CAPTURES = BASE / "captures"
-SHADER_CACHE = BASE / "victory-data" / "cache-7900" / "shaders"
+SHADER_CACHE = STORE / "victory-data" / "cache-7900" / "shaders"
 
 
 def shaders_prepared() -> bool:
@@ -115,10 +123,11 @@ PRESETS: dict[str, dict] = {
     "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                  frame_generation=True, frame_cap="60 fps", console="series-x", low_memory=False,
                  ray_tracing=False, safe_mode=False),
-    # S70: exactly the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D).
+    # S70: exactly the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D); ray tracing on
+    # since 2026-11-27.
     "S70": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                 frame_generation=True, frame_cap="60 fps", console="series-x", low_memory=False,
-                ray_tracing=False, safe_mode=False, reflections_hold=True, ambient=0.8,
+                ray_tracing=True, safe_mode=False, reflections_hold=True, ambient=0.8,
                 pipeline_wait_ms=30, stats_overlay=True, skip_intro=True),
     "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                   frame_generation=True, frame_cap="60 fps", console="series-x", low_memory=False,
@@ -163,6 +172,10 @@ def launch_env(s: Settings) -> dict[str, str]:
         env["VICTORY_FIDELITYFX_DIR"] = windows_path(FIDELITYFX)
         env["VICTORY_UPSCALER"] = "7"
         env["VICTORY_FFX_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
+        # The upscaler version the runtime asks the DLL for: without it the DLL
+        # makes its newest, FSR 4, which cards before the RX 9000 cannot run
+        # (a black world under the interface: issue 7 of the public repository).
+        env["VICTORY_FSR_VERSION"] = "4" if s.fsr4 else "3"
         if s.fsr4:
             env["FSR4_UPGRADE"] = "1"
             env["PROTON_FSR4_UPGRADE"] = "1"
@@ -213,6 +226,15 @@ def last_fps() -> str | None:
     return f"{float(fps):.1f} fps real · {float(ms):.1f} ms a frame · {draws} draws"
 
 
+def proton_dir() -> Path | None:
+    """The Proton the scripts run: our patched copy, PROTON, or Steam's Proton Experimental."""
+    steam = Path.home() / ".steam" / "steam" / "steamapps" / "common" / "Proton - Experimental"
+    for p in (BASE / "proton-patched", Path(os.environ["PROTON"]) if os.environ.get("PROTON") else None, steam):
+        if p is not None and (p / "files" / "bin" / "wine").exists():
+            return p
+    return None
+
+
 def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
     """(what, found, all right) for the system check."""
     rows = []
@@ -245,8 +267,8 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
         except (OSError, subprocess.SubprocessError):
             pass
     rows.append(("Graphics card", gpu, gpu != "?"))
-    rows.append(("Proton", "found" if (BASE / "proton-patched" / "files" / "bin" / "wine").exists() else "missing",
-                 (BASE / "proton-patched" / "files" / "bin" / "wine").exists()))
+    proton = proton_dir()
+    rows.append(("Proton", str(proton) if proton else "missing (Proton Experimental from Steam, or PROTON=)", proton is not None))
     game = (game_dir or Settings.load().game_path()) / GAME_EXE_NAME
     rows.append(("Game files", str(game.parent) if game.exists() else f"missing in {game.parent}", game.exists()))
     rows.append(("Valhalla build", "found" if EXE.exists() else "missing (build it first)", EXE.exists()))
@@ -941,7 +963,7 @@ def run_window() -> int:
             steps = [["bash", str(BASE / "run-victory.sh"), "shaders", str(self.s.game_path())],
                      ["bash", str(BASE / "run-victory.sh"), "warm", "--used"]]
             env = dict(os.environ)
-            env.update({"VICTORY_EXE": str(EXE), "VICTORY_CACHE_DIR": str(BASE / "victory-data" / "cache-7900"),
+            env.update({"VICTORY_EXE": str(EXE), "VICTORY_CACHE_DIR": str(STORE / "victory-data" / "cache-7900"),
                         "VICTORY_PIPELINE_BOOK": "1", "VICTORY_PORT_CBV": "1"})
             self.prepare_button.setEnabled(False)
             self.prepare_button.setText("Preparing…")
@@ -1021,7 +1043,11 @@ def selftest() -> int:
     s70 = launch_env(apply_preset(Settings(low_memory=True, console="series-s"), "S70"))
     assert s70["VICTORY_OUTPUT"] == "2560x1440" and s70["VICTORY_FFX_SCALE"] == "0.6667", s70
     assert s70["FSR4_UPGRADE"] == "1" and s70["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", s70
+    assert s70["VICTORY_FSR_VERSION"] == "4", s70
+    assert launch_env(Settings(upscaler="fsr", fsr4=False))["VICTORY_FSR_VERSION"] == "3"
+    assert "VICTORY_FSR_VERSION" not in launch_env(Settings(upscaler="game"))
     assert s70["VICTORY_FRAME_INTERVAL_MS"] == "16.667" and "CONSOLE" not in s70 and "VICTORY_WINDOW_PLAIN" not in s70, s70
+    assert s70["RT"] == "1", s70
     # Every variable any setting sets is read: by the runtime's sources, the
     # launch scripts, or Proton (the FSR 4 upgrade).
     every = Settings(upscaler="fsr", fsr4=True, frame_generation=True, console="series-s", ray_tracing=True,

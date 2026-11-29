@@ -158,6 +158,35 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
+/// The dead zone of a pad's sticks, a share of their travel
+/// (`VICTORY_PAD_DEADZONE`, 0 up to 1; 0 unless set: titles apply their own).
+#[cfg(windows)]
+fn pad_deadzone() -> f32 {
+    static DEADZONE: LazyLock<f32> =
+        LazyLock::new(|| deadzone_of(std::env::var("VICTORY_PAD_DEADZONE").ok().as_deref()));
+    *DEADZONE
+}
+
+/// The dead zone `text` asks for (none if it is no number from 0 up to 1).
+#[cfg(any(windows, test))]
+fn deadzone_of(text: Option<&str>) -> f32 {
+    text.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| (0.0..1.0).contains(v)).unwrap_or(0.0)
+}
+
+/// An axis at `v` with a dead zone: nothing inside it, and from its edge on
+/// up to full travel at full travel.
+#[cfg(any(windows, test))]
+fn apply_pad_deadzone(v: f32, deadzone: f32) -> f32 {
+    let travel = v.abs();
+    if deadzone <= 0.0 {
+        v
+    } else if travel <= deadzone {
+        0.0
+    } else {
+        v.signum() * (travel - deadzone) / (1.0 - deadzone)
+    }
+}
+
 /// Invert mouse Y axis for `VICTORY_KBM_PC=1` (`VICTORY_MOUSE_INVERT_Y=1`).
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
@@ -1343,9 +1372,9 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
+    /// Raw values but for a dead zone asked for ([`super::pad_deadzone`]).
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+        let stick = |v: i16| super::apply_pad_deadzone((f32::from(v) / 32767.0).max(-1.0), super::pad_deadzone());
         PadState {
             buttons: BUTTONS
                 .iter()
@@ -1725,6 +1754,20 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn a_pads_dead_zone_silences_rest_offset_and_keeps_full_travel() {
+        let at = |v| apply_pad_deadzone(v, 0.10);
+        assert_eq!((at(1500.0 / 32767.0), at(-1500.0 / 32767.0)), (0.0, 0.0));
+        assert!((at(1.0) - 1.0).abs() < 1e-6 && (at(-1.0) + 1.0).abs() < 1e-6);
+        assert!(at(0.11) > 0.0 && at(0.11) < 0.02 && at(-0.11) < 0.0);
+        // None asked for, or no number from 0 up to 1: raw values.
+        for text in [None, Some(""), Some("x"), Some("1"), Some("-0.1"), Some("nan"), Some("inf")] {
+            assert_eq!(deadzone_of(text), 0.0, "{text:?}");
+        }
+        assert_eq!(deadzone_of(Some(" 0.2 ")), 0.2);
+        assert_eq!(apply_pad_deadzone(0.01, 0.0), 0.01);
+    }
 
     #[derive(Default)]
     struct FakeHost {

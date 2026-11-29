@@ -29,6 +29,8 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod cardmem;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -58,6 +60,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod port_cbv;
+#[cfg(windows)]
+mod port_late;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]

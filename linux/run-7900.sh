@@ -17,6 +17,13 @@
 #   ./run-victory.sh warm --used  (builds them ahead, between runs).
 # Unplug the controller for the first 40 s so the intro is skipped.
 cd "$(dirname "$0")"
+# Caches and saves: beside this script, or outside VIctory's source tree when
+# it lies in one (as run-victory.sh decides).
+if [ -e "$PWD/../.victory-root" ]; then
+    STORE="${VALHALLA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/valhalla}"
+else
+    STORE="$PWD"
+fi
 # SKIP_INTRO=0: no Enter presses in the first 40 s (they skip the intro).
 keys=""
 if [ "${SKIP_INTRO:-1}" = 1 ]; then
@@ -37,7 +44,7 @@ extra=(VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CAR
        VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2
        VICTORY_INDIRECT_BATCH=2 VICTORY_MAP_THREADS=1 VICTORY_TITLE_PRIORITIES=0 VICTORY_CARD_AWAKE=1
        VICTORY_SHOW_AFTER=1 VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.8}" VICTORY_D3D12_DRED="${VICTORY_D3D12_DRED:-light}"
-       VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_CONSTANTS=1 VICTORY_PORT_PRIVATE=1
+       VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS:-1}" VICTORY_PORT_PRIVATE=1
        VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}" VICTORY_PORT_CBV=1
        VICTORY_OUTPUT="${VICTORY_OUTPUT:-2560x1440}")
 if [ "${SAFE:-0}" = 1 ]; then
@@ -52,9 +59,16 @@ else
     # the frames of the boat cutscene had a character's face, hair or clothes stretched to
     # a point (run ab2, 17 of 52 screen shots); on, none of 40 (run cs1). It costs about
     # 6 ms a frame there (19.5 against 22.2 fps): =0 for the speed without it.
-    extra+=(VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1 VICTORY_CARD_STEPS_LEARN="${VICTORY_CARD_STEPS_LEARN:-1}")
+    # Windows of title memory in card memory the CPU maps (resizable BAR): no copy in the PC's
+    # RAM (run m3: 932 MB of them, shared memory 5.7 GB against 6.3). Off until a shore is checked
+    # with it: m3 showed black strips along shorelines (the user), not compared without it yet.
+    # =1536 to try.
+    extra+=(VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1 VICTORY_CARD_STEPS_LEARN="${VICTORY_CARD_STEPS_LEARN:-1}"
+            VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB:-0}")
 fi
-[ "${RT:-0}" = 1 ] && extra+=(VICTORY_BVH_BUILDER=1)
+# RT=1: the title's ray-traced indirect light and reflections; rooms lit only by bounced
+# light keep a band of the stand-in's light (VICTORY_AMBIENT_RT, upstream's -RayTracing).
+[ "${RT:-0}" = 1 ] && extra+=(VICTORY_BVH_BUILDER=1 VICTORY_AMBIENT_RT="${VICTORY_AMBIENT_RT:-0.7,1.5}")
 # PATCHED=1 (default): our copy of Proton Experimental whose wineserver finds
 # views by address (keep/wineserver-view-tree.patch); PATCHED=0: Steam's own.
 if [ "${PATCHED:-1}" = 1 ] && [ -x "$PWD/proton-patched/files/bin/wineserver" ]; then
@@ -67,7 +81,10 @@ run=(./run-victory.sh run "$gamedir/${GAME_EXE:?set GAME_EXE to the file name of
 [ -n "${CONSOLE:-}" ] && run+=(--console "$CONSOLE")
 # The program: bin/valhalla.exe in a package, else this tree's build.
 exe="$PWD/bin/valhalla.exe"
-[ -f "$exe" ] || exe="$PWD/target-7900/x86_64-pc-windows-msvc/diag/valhalla.exe"
+for built in "$PWD/target-7900/x86_64-pc-windows-msvc/diag" "$PWD/../target/x86_64-pc-windows-msvc/diag" \
+             "$PWD/../target/x86_64-pc-windows-msvc/release" "$PWD/../target/diag" "$PWD/../target/release"; do
+    [ -f "$exe" ] || exe="$built/valhalla.exe"
+done
 # GPU and CPU once a second beside the game's log: <log>-hw.tsv (hw-log.py,
 # read-only; ends with the game).
 # NO_HW_LOG=1: without it.
@@ -79,7 +96,7 @@ VICTORY_KEYS="$keys" \
 VICTORY_PANEL="${VICTORY_PANEL:-1}" \
 VICTORY_PIPELINE_WAIT_MS="${VICTORY_PIPELINE_WAIT_MS:-30}" \
 VICTORY_PIPELINE_BOOK="${VICTORY_PIPELINE_BOOK:-1}" \
-VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$PWD/victory-data/cache-7900}" \
+VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$STORE/victory-data/cache-7900}" \
 VICTORY_EXE="${EXE:-$exe}" \
 VICTORY_GAME_DIR="Z:${gamedir//\//\\}" \
     "${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' > "${LOG:-7900.log}"

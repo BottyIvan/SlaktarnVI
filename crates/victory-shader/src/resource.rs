@@ -335,6 +335,27 @@ pub fn track(
     }
     // What follows traces no access of one block.
     t.at.set(None);
+    // A descriptor loaded through a root constant alone (high half 0, no
+    // index the code computes) was taken for title memory by address, as a
+    // data load so is: read as a descriptor, it is a table by address
+    // ([`Tracer::address`]), of the heap.
+    let read_as_descriptors: Vec<Site> = out
+        .descriptors
+        .iter()
+        .flat_map(|d| d.source.leaves())
+        .filter_map(|l| match *l {
+            Source::Loaded { load, .. } => Some(load),
+            _ => None,
+        })
+        .collect();
+    for (site, address) in &mut out.scalar {
+        if address.param == MEMORY
+            && read_as_descriptors.contains(site)
+            && let Some(table) = t.table_by_address(*site)
+        {
+            *address = table;
+        }
+    }
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -514,10 +535,10 @@ impl<'a> Tracer<'a> {
                 }
                 for inst in &block.insts {
                     for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
+                        let new = match copy_source(inst, k).or_else(|| self.restored(inst, &o)) {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => Some(Term::Value(v)),
+                            None => self.xor_swapped(inst, k, &o).or(Some(Term::Value(v))),
                         };
                         if new.is_some() && new != o[v.0 as usize] {
                             o[v.0 as usize] = new;
@@ -551,6 +572,57 @@ impl<'a> Tracer<'a> {
 
     fn inst(&self, (b, i): Site) -> &'a Inst {
         &self.p.blocks[b].insts[i]
+    }
+
+    /// The origin of a half of an XOR swap (`a ^= b; b ^= a; a ^= b`, as the
+    /// console's compiler swaps a descriptor's dwords between registers):
+    /// `s_xor_b32` of an `s_xor_b32` of x and y with y again is x. The same
+    /// dword by dword for `s_xor_b64`, which swaps two dwords at a time (a
+    /// sampler's halves in the title's FSPX programs). With the origins known
+    /// so far (`o`).
+    fn xor_swapped(&self, inst: &Inst, k: usize, o: &[Option<Term>]) -> Option<Term> {
+        // Which dword of an XOR's result `v` is (none for SCC or another instruction).
+        let dword_of = |i: &Inst, v: Value| -> Option<u8> {
+            let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = &i.fields else {
+                return None;
+            };
+            let dwords = match i.name() {
+                "s_xor_b32" => 1,
+                "s_xor_b64" => 2,
+                _ => return None,
+            };
+            i.writes.iter().find_map(|&(r, w)| match r {
+                Reg::S(s) if w == v && s >= *code && s - code < dwords => Some(s - code),
+                _ => None,
+            })
+        };
+        // The operands' dword `j`.
+        let operands = |i: &Inst, j: u8| -> Option<[Value; 2]> {
+            let Fields::Sop { src, .. } = &i.fields else { return None };
+            let read = |op: Option<&Operand>| match op? {
+                Operand::Scalar { code, .. } if *code != NULL => i.read(Reg::S(*code + j)),
+                _ => None,
+            };
+            Some([read(src.first())?, read(src.get(1))?])
+        };
+        let &(_, v) = inst.writes.get(k)?;
+        let j = dword_of(inst, v)?;
+        let [a, b] = operands(inst, j)?;
+        let known = |v: Value| o[v.0 as usize];
+        for (p, q) in [(a, b), (b, a)] {
+            let Some((def, jp)) = self.def(p).and_then(|d| Some((d, dword_of(d, p)?))) else {
+                continue;
+            };
+            let [x, y] = operands(def, jp)?;
+            let q = known(q)?;
+            if known(y) == Some(q) {
+                return known(x);
+            }
+            if known(x) == Some(q) {
+                return known(y);
+            }
+        }
+        None
     }
 
     fn def(&self, v: Value) -> Option<&'a Inst> {
@@ -944,7 +1016,25 @@ impl<'a> Tracer<'a> {
             Term::Value(v) if self.inputs[v.0 as usize].is_some() => Term::Value(v),
             _ => hi,
         };
-        let s = self.sum(lo);
+        let mut s = self.sum(lo);
+        // A table whose address is a root constant: the title's descriptor
+        // tables "by address" (a 32-bit address in the heap among a
+        // program's root constants, as a root table's is in its SGPR, its
+        // descriptors picked by an index the code computes). Lowering finds
+        // the heap slot by the bound heap's start (`USER_HEAP_START`).
+        // shortcut: only with a computed index, which no access could have
+        // before; a root constant alone as an address is title memory by
+        // address in compute, as it was.
+        let by_address = extra.dynamic.is_some() && hi == Term::Const(0) && {
+            match (s.base, s.dynamic) {
+                (None, Some(v)) if self.constant_table(v) => {
+                    (s.base, s.dynamic) = (Some(v), None);
+                    true
+                }
+                (Some(b), None) => self.constant_table(b),
+                _ => false,
+            }
+        };
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
         }
@@ -971,6 +1061,8 @@ impl<'a> Tracer<'a> {
             .ok_or("an address not from a root parameter")?;
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
+            // (A table by address: its high half is 0, as a root table's.)
+            RootType::Constants if by_address => None,
             RootType::Descriptor => {
                 let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
@@ -993,6 +1085,85 @@ impl<'a> Tracer<'a> {
         })
     }
 
+    /// The address of the scalar load at `load` as a table by address: its
+    /// base a root constant as it came in, maybe plus an index the code
+    /// computes, its high half 0 (or 0 plus the carry of that add: the
+    /// console's waterfall adds each lane's index so). Only for loads read
+    /// as descriptors.
+    // shortcut: a high half of 0 plus anything is taken as 0 plus the carry,
+    // as for root tables: tables lie below 4 GiB in the heap's address space.
+    fn table_by_address(&self, load: Site) -> Option<Address> {
+        let inst = self.inst(load);
+        let Fields::Smem {
+            base: Operand::Scalar { code, .. },
+            offset,
+            soffset,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        let lo = self.origin(inst.read(Reg::S(*code))?);
+        let hi = self.live(self.origin(inst.read(Reg::S(*code + 1))?));
+        // (`s_add_u32 hi, 0, src_scc`: an operand no term is made of.)
+        let zero_plus = |v: Value| {
+            self.def(v).is_some_and(|i| {
+                matches!(i.name(), "s_add_u32" | "s_addc_u32")
+                    && matches!(&i.fields, Fields::Sop { src, .. }
+                        if src.iter().any(|o| matches!(o, Operand::Const(128))))
+            })
+        };
+        let zero_high = hi == Term::Const(0)
+            || self.high_half(hi, None)
+            || matches!(hi, Term::Value(v) if zero_plus(v));
+        if !zero_high {
+            return None;
+        }
+        let (table, index) = self.table_and_index(lo)?;
+        let extra = self.sum(self.term(inst, soffset)?);
+        if extra.base.is_some() || index.dynamic.is_some() && extra.dynamic.is_some() {
+            return None;
+        }
+        let (param, _) = self.param_of(self.inputs[table.0 as usize]?)?;
+        Some(Address {
+            param,
+            offset: index.offset.wrapping_add(extra.offset).wrapping_add(*offset as u32),
+            dynamic: index.dynamic.or(extra.dynamic),
+        })
+    }
+
+    /// `lo` as a table by address's root constant and what is added to it.
+    fn table_and_index(&self, lo: Term) -> Option<(Value, Sum)> {
+        let s = self.sum(lo);
+        // (The block's first constant is a base, the others a computed term.)
+        if let (None, Some(v)) | (Some(v), None) = (s.base, s.dynamic)
+            && self.constant_table(v)
+        {
+            return Some((v, Sum { base: None, offset: s.offset, dynamic: None }));
+        }
+        let Term::Value(v) = lo else { return None };
+        let [a, b] = self.sop2(v, &["s_add_u32", "s_add_i32"])?.1;
+        for (t, rest) in [(a, b), (b, a)] {
+            let Term::Value(t) = t else { continue };
+            let Term::Value(t) = self.origin(t) else { continue };
+            if self.constant_table(t) {
+                let rest = self.sum(rest);
+                if rest.base.is_none() {
+                    return Some((t, rest));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `v` is a root constant as it came in: the address of a table
+    /// by address when the code reads descriptors through it ([`Self::address`]).
+    fn constant_table(&self, v: Value) -> bool {
+        self.inputs[v.0 as usize]
+            .and_then(|reg| self.param_of(reg))
+            .is_some_and(|(p, _)| self.layout[p].root == RootType::Constants)
+    }
+
     /// `hi` is `high` (0 for a table), possibly plus a carry.
     fn high_half(&self, hi: Term, high: Option<Value>) -> bool {
         let want = high.map_or(Term::Const(0), Term::Value);
@@ -1000,6 +1171,16 @@ impl<'a> Tracer<'a> {
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
                 |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
             ))
+            // `s_add_u32 hi, 0, src_scc` (the console's waterfall adds each
+            // lane's offset to a table's address so): 0 plus the carry. An
+            // operand no term is made of, so read off the instruction.
+            || high.is_none()
+                && matches!(hi, Term::Value(v) if self.def(v).is_some_and(|i| {
+                    i.name() == "s_add_u32"
+                        && matches!(&i.fields, Fields::Sop { src, .. }
+                            if src.iter().any(|o| matches!(o, Operand::Const(128)))
+                                && src.iter().any(|o| matches!(o, Operand::Const(253))))
+                }))
     }
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
@@ -1124,7 +1305,10 @@ impl<'a> Tracer<'a> {
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
         // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
-        if !inst.name().contains("format")
+        // So does a `tbuffer_*` access: its format is the instruction's, not
+        // the descriptor's (the title's FSPX programs read packed vertex
+        // data so); a `buffer_*_format_*` one reads the descriptor's format.
+        if (!inst.name().contains("format") || inst.name().starts_with("tbuffer_"))
             && let Some(raw) = self.made_raw(&words)
         {
             words = raw.to_vec();
@@ -1549,9 +1733,13 @@ impl<'a> Tracer<'a> {
             return None;
         };
         self.read_first_lane.set(true);
-        let address = self.smem_address(inst, base, *offset, soffset);
+        // (A table by address: what the load's address is as a descriptor's.)
+        let address = self
+            .smem_address(inst, base, *offset, soffset)
+            .ok()
+            .or_else(|| self.table_by_address(load));
         self.read_first_lane.set(false);
-        match self.origin(address.ok()?.dynamic?) {
+        match self.origin(address?.dynamic?) {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
             _ => None,
         }
@@ -2328,7 +2516,7 @@ fn plain_lane(v: &crate::gfx10::Valu) -> bool {
 impl Tracer<'_> {
     /// For `v_readlane_b32` of a constant lane: the SGPR spilled to that
     /// lane, found by following the VGPR's `v_writelane_b32` writes.
-    fn restored(&self, inst: &Inst) -> Option<Moved> {
+    fn restored(&self, inst: &Inst, o: &[Option<Term>]) -> Option<Moved> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
@@ -2342,14 +2530,17 @@ impl Tracer<'_> {
         if spill_strict() && lane >= if self.p.wave64 { 64 } else { 32 } {
             return None;
         }
-        self.spilled(inst.read(Reg::V(reg))?, lane, &mut Vec::new())
+        self.spilled(inst.read(Reg::V(reg))?, lane, &mut Vec::new(), o)
             .ok()
             .flatten()
     }
 
     /// What lane `lane` of VGPR value `v` holds: `Ok(None)` for a phi in
-    /// `seen` (already being resolved), `Err` if not a spilled SGPR.
-    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Moved>, ()> {
+    /// `seen` (already being resolved), `Err` if not a spilled SGPR. Paths
+    /// into a join may spill different SGPRs that hold one value (copies of
+    /// one descriptor's dword moved around): they agree by their origins
+    /// so far (`o`).
+    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>, o: &[Option<Term>]) -> Result<Option<Moved>, ()> {
         if let Some((b, i)) = self.phis[v.0 as usize] {
             if seen.contains(&v) {
                 return Ok(None);
@@ -2357,11 +2548,15 @@ impl Tracer<'_> {
             seen.push(v);
             let mut found = None;
             for &a in &self.p.blocks[b].phis[i].args {
-                if let Some(m) = self.spilled(a, lane, seen)? {
-                    if found.is_some_and(|f| f != m) {
+                if let Some(m) = self.spilled(a, lane, seen, o)? {
+                    let origin = |m: Moved| match m {
+                        Moved::Const(c) => Some(Term::Const(c)),
+                        Moved::Value(x) => o[x.0 as usize],
+                    };
+                    if found.is_some_and(|f| f != m && (origin(f).is_none() || origin(f) != origin(m))) {
                         return Err(());
                     }
-                    found = Some(m);
+                    found = found.or(Some(m));
                 }
             }
             return Ok(found);
@@ -2381,7 +2576,7 @@ impl Tracer<'_> {
             return Err(());
         }
         if written != lane {
-            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
+            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen, o);
         }
         match *value {
             Operand::Scalar { code, .. } if code != NULL => {
@@ -2424,6 +2619,19 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         let w = constant(src.first()?)? & 31;
         let at = constant(src.get(1)?)? & 31;
         return Some(Moved::Const(((1u32 << w) - 1) << at));
+    }
+    // The 64-bit form, dword `k` of it: the title's FSPX programs make a
+    // ray-tracing structure descriptor's box-sorting bit (bit 63) so.
+    if inst.name() == "s_bfm_b64" {
+        let constant = |o: &Operand| match *o {
+            Operand::Const(c) => inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let w = constant(src.first()?)? & 63;
+        let at = constant(src.get(1)?)? & 63;
+        let mask = (1u64.checked_shl(w).unwrap_or(0).wrapping_sub(1)) << at;
+        return Some(Moved::Const((mask >> (32 * k)) as u32));
     }
     let src = src.first()?;
     match (inst.name(), *src) {
@@ -2482,9 +2690,13 @@ pub(crate) mod tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
+        track_words_result(words, layout, stage).unwrap()
+    }
+
+    fn track_words_result(words: &[u32], layout: &[RootParam], stage: HwStage) -> Result<Resources, ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, false, 256).unwrap();
-        track(&p, layout, stage, lanes(&p).as_ref()).unwrap()
+        track(&p, layout, stage, lanes(&p).as_ref())
     }
 
     /// `p` as one lane runs it, if it structures.
@@ -2631,6 +2843,178 @@ pub(crate) mod tests {
         );
         let nonconstant = track_words(&code, &[param(Table, 6, 1), table], HwStage::Ms);
         assert!(nonconstant.root_indexed_views.is_empty());
+    }
+
+    /// A descriptor through a table whose address is a root constant, picked
+    /// by an index the code computes: `s3` holds the table's address in the
+    /// heap, `s1` the index (the title's compute programs of the FSPX path).
+    const TABLE_BY_ADDRESS: [u32; 7] = [
+        0x8F08_8501, // s_lshl_b32 s8, s1, 5
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xBE8A_0303, // s_mov_b32 s10, s3
+        0xF408_0305,
+        0x1000_0000, // s_load_dwordx4 s[12:15], s[10:11], s8
+        0xE000_2000,
+        0x8003_0400, // buffer_load_format_x v4, v0, s[12:15], 0 idxen
+    ];
+
+    #[test]
+    fn a_table_by_address_in_root_constants_is_a_table_of_the_heap() {
+        let mut code = TABLE_BY_ADDRESS.to_vec();
+        code.push(S_ENDPGM);
+        let r = track_words(&code, &[param(Constants, 0, 6)], HwStage::Cs);
+        let a = r.scalar[0].1;
+        assert_eq!(a.param, 0, "the constants, not title memory by address: {a:?}");
+        assert!(a.dynamic.is_some(), "the index is the computed term");
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 3),
+                first: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_descriptor_read_through_a_root_constant_alone_is_a_table_by_address() {
+        // No index: the load's address alone would be title memory by
+        // address; its dwords are a descriptor, so it is a table of the heap.
+        let code = [
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xBE8A_0303, // s_mov_b32 s10, s3
+            0xF408_0305,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[10:11], 0x40
+            0xE000_2000,
+            0x8003_0400, // buffer_load_format_x v4, v0, s[12:15], 0 idxen
+            S_ENDPGM,
+        ];
+        let r = track_words(&code, &[param(Constants, 0, 6)], HwStage::Cs);
+        let a = r.scalar[0].1;
+        assert_eq!((a.param, a.offset, a.dynamic), (0, 0x40, None), "{a:?}");
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 2),
+                first: 0
+            }
+        );
+    }
+
+    #[test]
+    fn descriptor_dwords_swapped_by_xor_are_the_loaded_ones() {
+        // The console's compiler swaps s14 and s15 of a loaded descriptor
+        // with three XORs, and back again: the descriptor is the load.
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0302,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0
+            0x890E_0F0E, // s_xor_b32 s14, s14, s15
+            0x890F_0F0E, // s_xor_b32 s15, s14, s15
+            0x890E_0F0E, // s_xor_b32 s14, s14, s15
+            0x890E_0F0E, // s_xor_b32 s14, s14, s15
+            0x890F_0F0E, // s_xor_b32 s15, s14, s15
+            0x890E_0F0E, // s_xor_b32 s14, s14, s15
+            0xE000_2000,
+            0x8003_0400, // buffer_load_format_x v4, v0, s[12:15], 0 idxen
+            S_ENDPGM,
+        ];
+        let r = track_words(&code, &[param(Table, 4, 1)], HwStage::Cs);
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 1),
+                first: 0
+            }
+        );
+    }
+
+    #[test]
+    fn descriptor_halves_swapped_by_64_bit_xors_are_the_loaded_ones() {
+        // The title's FSPX programs swap a descriptor's halves, two dwords at
+        // a time (s[12:13] with s[14:15]), and back: the descriptor is the load.
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0302,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0
+            0x898C_0E0C, // s_xor_b64 s[12:13], s[12:13], s[14:15]
+            0x898E_0E0C, // s_xor_b64 s[14:15], s[12:13], s[14:15]
+            0x898C_0E0C, // s_xor_b64 s[12:13], s[12:13], s[14:15]
+            0x898C_0E0C, // s_xor_b64 s[12:13], s[12:13], s[14:15]
+            0x898E_0E0C, // s_xor_b64 s[14:15], s[12:13], s[14:15]
+            0x898C_0E0C, // s_xor_b64 s[12:13], s[12:13], s[14:15]
+            0xE000_2000,
+            0x8003_0400, // buffer_load_format_x v4, v0, s[12:15], 0 idxen
+            S_ENDPGM,
+        ];
+        let r = track_words(&code, &[param(Table, 4, 1)], HwStage::Cs);
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 1),
+                first: 0
+            }
+        );
+        // Swapped once: the halves are the other way round, which is no descriptor.
+        let once = [&code[..6], &code[9..]].concat();
+        assert!(track_words_result(&once, &[param(Table, 4, 1)], HwStage::Cs).is_err());
+    }
+
+    #[test]
+    fn spills_of_different_copies_of_one_descriptor_agree_at_a_join() {
+        // One path spills the loaded descriptor into lanes 0-3 of v1; the
+        // other first takes it through lanes of v2 and back (other values,
+        // the same dwords) and spills those. After the join the lanes are
+        // restored: the descriptor is the load whichever path ran.
+        let write = |v: u32, s: u32, lane: u32| [0xD761_0000 | v, s | (128 + lane) << 9];
+        let read = |d: u32, v: u32, lane: u32| [0xD760_0000 | d, 0x100 | v | (128 + lane) << 9];
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0009, // s_cbranch_scc0 9 dwords on
+        ];
+        for k in 0..4 {
+            code.extend(write(1, 8 + k, k)); // v_writelane_b32 v1, s8+k, k
+        }
+        code.push(0xBF82_0018); // s_branch 24 dwords on
+        for k in 0..4 {
+            code.extend(write(2, 8 + k, 4 + k)); // v_writelane_b32 v2, s8+k, 4+k
+        }
+        for k in 0..4 {
+            code.extend(read(30 + k, 2, 4 + k)); // v_readlane_b32 s30+k, v2, 4+k
+        }
+        for k in 0..4 {
+            code.extend(write(1, 30 + k, k)); // v_writelane_b32 v1, s30+k, k
+        }
+        for k in 0..4 {
+            code.extend(read(12 + k, 1, k)); // v_readlane_b32 s12+k, v1, k
+        }
+        code.extend([0xE000_2000, 0x8003_0400]); // buffer_load_format_x v4, v0, s[12:15], 0 idxen
+        // Both VGPRs read whole too, as the title's spill VGPRs are (the
+        // lanes are then left to the tracer, not made moves).
+        code.extend([0x7E0A_0301, 0x7E0C_0302, S_ENDPGM]); // v_mov_b32 v5, v1; v_mov_b32 v6, v2
+        let r = track_words(&code, &[param(Table, 4, 1)], HwStage::Cs);
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 1),
+                first: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_root_constant_alone_as_an_address_is_still_title_memory() {
+        // The same load without the index: in compute an address in a root
+        // constant is title memory by address, as before (the ray-tracing
+        // programs read data so).
+        let mut code = TABLE_BY_ADDRESS.to_vec();
+        code[4] = 0xFA00_0000; // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        code.truncate(5);
+        code.push(S_ENDPGM);
+        let r = track_words(&code, &[param(Constants, 0, 6)], HwStage::Cs);
+        assert_eq!(r.scalar[0].1.param, MEMORY);
     }
 
     #[test]
@@ -3036,6 +3420,22 @@ pub(crate) mod tests {
         let t = Tracer::new(&p, &layout, HwStage::Cs, None).unwrap();
         let value = t.origin(p.blocks[0].insts[0].writes[0].1);
         assert_eq!(value, Term::Const(0xFFFF_F000), "the literal width was not resolved");
+    }
+
+    /// The 64-bit mask the title's FSPX programs make a ray-tracing structure
+    /// descriptor's box-sorting bit with: both dwords are constants.
+    #[test]
+    fn a_64_bit_bit_mask_is_a_constant_pair() {
+        let code: Vec<u8> = [0x92A0_BF81, S_ENDPGM] // s_bfm_b64 s[32:33], 1, 63
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let layout = [param(Table, 4, 1)];
+        let t = Tracer::new(&p, &layout, HwStage::Cs, None).unwrap();
+        let writes = &p.blocks[0].insts[0].writes;
+        assert_eq!(t.origin(writes[0].1), Term::Const(0));
+        assert_eq!(t.origin(writes[1].1), Term::Const(0x8000_0000));
     }
 
     /// (cool_fox 8cc31ab, `VICTORY_SPILL_STRICT`) A lane past a wave32's 32 is

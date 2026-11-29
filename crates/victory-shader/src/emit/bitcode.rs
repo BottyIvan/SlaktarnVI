@@ -564,6 +564,152 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        self.written(true).0
+    }
+
+    /// [`Self::write`], or `Err` where an instruction uses a value laid out
+    /// after it (outside a phi), or one made in a block that does not dominate the
+    /// use ([`Self::dominated`]): what the lowering made is then refused by name, not
+    /// taken down with the translation (or handed to the driver as invalid bitcode).
+    pub fn write_checked(&self) -> Result<Vec<u8>, &'static str> {
+        if !self.dominated() {
+            return Err("a value used where its block does not dominate");
+        }
+        match self.written(false) {
+            (bitcode, false) => Ok(bitcode),
+            (_, true) => Err("a value used where it is not defined"),
+        }
+    }
+
+    /// Whether every written instruction's operands are made in a block that dominates
+    /// it (earlier in the same block), a phi's in one dominating its incoming block, a
+    /// branch's condition in one dominating the branch. Blocks the entry does not reach
+    /// are not looked at.
+    fn dominated(&self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return true;
+        }
+        // reverse postorder from the entry (block 0), and the immediate dominators
+        let mut order = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+            let succ = successors(self.blocks[b].term);
+            if let Some(&t) = succ.get(*k) {
+                *k += 1;
+                if t < n && !seen[t] {
+                    seen[t] = true;
+                    stack.push((t, 0));
+                }
+            } else {
+                order.push(b);
+                stack.pop();
+            }
+        }
+        order.reverse();
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &order {
+            for &t in successors(self.blocks[b].term).iter() {
+                if t < n {
+                    preds[t].push(b);
+                }
+            }
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+            while a != b {
+                while index[a] > index[b] {
+                    a = idom[a];
+                }
+                while index[b] > index[a] {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &q in &preds[b] {
+                    if idom[q] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX { q } else { intersect(&idom, q, new) };
+                }
+                if new != usize::MAX && idom[b] != new {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX || idom[b] == b {
+                return false;
+            }
+            b = idom[b];
+        };
+        // where each instruction is made: block, place in its body (phis before all)
+        let mut at = vec![(usize::MAX, 0usize); self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in &blk.phis {
+                at[i as usize] = (b, 0);
+            }
+            for (k, &i) in blk.body.iter().enumerate() {
+                at[i as usize] = (b, k + 1);
+            }
+        }
+        let live = self.live();
+        let made_before = |v: V, b: usize, place: usize| match v {
+            V::Inst(j) => {
+                let (d, k) = at[j as usize];
+                d != usize::MAX && (if d == b { k < place } else { dominates(d, b) })
+            }
+            _ => true,
+        };
+        for &b in &order {
+            let blk = &self.blocks[b];
+            for &i in &blk.phis {
+                if !live[i as usize] {
+                    continue;
+                }
+                if let Op::Phi(inc) = &self.insts[i as usize].op
+                    && inc.iter().any(|&(v, q)| q < n && seen[q] && !made_before(v, q, usize::MAX))
+                {
+                    return false;
+                }
+            }
+            for (k, &i) in blk.body.iter().enumerate() {
+                let mut ok = true;
+                for_each_operand(&self.insts[i as usize].op, |v| ok &= made_before(v, b, k + 1));
+                if !ok {
+                    return false;
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term
+                && !made_before(c, b, usize::MAX)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The bitcode, and whether a forward reference was met (`strict`: a
+    /// panic there).
+    fn written(&self, strict: bool) -> (Vec<u8>, bool) {
+        let forward = std::cell::Cell::new(false);
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -849,7 +995,11 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
+                    if a >= inst_id {
+                        assert!(!strict, "forward reference outside a phi");
+                        forward.set(true);
+                        return 0;
+                    }
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
@@ -900,14 +1050,17 @@ impl Module {
                 Term::Br(t) => w.record(11, &[target(t)]),
                 Term::CondBr(c, t, f) => {
                     let a = abs(c);
-                    assert!(a < inst_id);
-                    w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
+                    if a >= inst_id {
+                        assert!(!strict, "forward reference in a branch");
+                        forward.set(true);
+                    }
+                    w.record(11, &[target(t), target(f), u64::from(inst_id.saturating_sub(a))]);
                 }
             }
         }
         w.exit();
         w.exit();
-        w.finish()
+        (w.finish(), forward.get())
     }
 }
 
@@ -1171,6 +1324,45 @@ mod tests {
             }
         }
         live
+    }
+
+    /// A diamond whose join reads the value one arm made: refused; read through a phi
+    /// of both arms: taken. The synthetic shapes all pass.
+    #[test]
+    fn a_value_from_one_arm_used_at_the_join_does_not_dominate() {
+        let diamond = |through_phi: bool| {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            let (one, two) = (m.i32(1), m.i32(2));
+            let c = m.cmp(b, pred::EQ, one, two);
+            let (t, e, j) = (m.new_block(), m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(c, t, e));
+            let x = m.call(t, f, vec![one, two]);
+            m.terminate(t, Term::Br(j));
+            m.terminate(e, Term::Br(j));
+            let at_join = if through_phi {
+                let p = m.phi(j, i32t);
+                m.set_phi(p, vec![(x, t), (one, e)]);
+                p
+            } else {
+                x
+            };
+            m.call(j, f, vec![at_join, two]);
+            m.terminate(j, Term::Ret);
+            m
+        };
+        assert!(!diamond(false).dominated());
+        assert_eq!(diamond(false).write_checked(), Err("a value used where its block does not dominate"));
+        assert!(diamond(true).dominated());
+        for (regs, stages, read) in [(1, 0, 1), (4, 3, 1), (16, 40, 16)] {
+            assert!(synthetic(regs, stages, read).dominated(), "{regs} regs x {stages} stages");
+        }
     }
 
     #[test]

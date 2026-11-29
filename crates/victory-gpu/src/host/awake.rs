@@ -220,7 +220,7 @@ mod tests {
         };
         let awake = start(&host.device, || true);
         assert!(awake.is_some());
-        let Some((buffer, data)) = host.mapped_card_buffer(4096, true) else {
+        let Some((buffer, data)) = host.mapped_card_buffer(4096, true, crate::cardmem::Kind::Other) else {
             return;
         };
         let (seen, back) = host.shared_buffer(4096).unwrap();

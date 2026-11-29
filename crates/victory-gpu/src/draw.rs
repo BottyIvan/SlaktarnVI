@@ -1083,6 +1083,182 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+
+/// The moments `VICTORY_TEXTURE_AUDIT` names (seconds, comma-separated) in
+/// milliseconds, in order and each once; what does not read as seconds is
+/// left out.
+#[cfg(feature = "diagnostics")]
+fn audit_moments(spec: &str) -> Vec<u64> {
+    let mut at: Vec<u64> = spec
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| (s * 1000.0) as u64)
+        .collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// Of `moments` (milliseconds, in order), with `done` of them audited
+/// already: the number of the one to audit at `now`, the latest reached
+/// (moments passed while no pass ran are not made up for).
+#[cfg(feature = "diagnostics")]
+fn audit_due(moments: &[u64], done: usize, now: u64) -> Option<usize> {
+    let reached = moments.iter().take_while(|&&at| at <= now).count();
+    (reached > done).then(|| reached - 1)
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod audit_tests {
+    use super::{audit_due, audit_moments};
+
+    /// The audit's moments read as seconds, in order and once each; what is
+    /// not a number of seconds is left out.
+    #[test]
+    fn audit_moments_are_seconds_in_order() {
+        assert_eq!(audit_moments("125, 95,abc,-1,95, 0.5"), [500, 95_000, 125_000]);
+        assert!(audit_moments("").is_empty());
+    }
+
+    /// Each moment is audited once, the latest one reached; moments passed
+    /// while no pass ran are not made up for.
+    #[test]
+    fn each_moment_is_audited_once_the_latest_reached() {
+        let at = [10_000, 20_000, 30_000];
+        assert_eq!(audit_due(&at, 0, 9_999), None);
+        assert_eq!(audit_due(&at, 0, 10_000), Some(0));
+        assert_eq!(audit_due(&at, 1, 15_000), None, "done already");
+        assert_eq!(audit_due(&at, 1, 35_000), Some(2), "the latest, not the one passed");
+        assert_eq!(audit_due(&at, 3, 99_000), None, "all done");
+    }
+}
+
+/// Diagnostics: at the moments `VICTORY_TEXTURE_AUDIT` names (seconds since
+/// the runtime began, `crate::host::now_ms`, comma-separated), every slot of
+/// a heap's texture queue that was uploaded whole is checked once: whether
+/// the host copy of the texture its title view shows holds what that
+/// texture's memory holds now (`crate::texture::held_against_memory`, the
+/// exact digest the pass trusts), and whether the host slot shows the copy
+/// made from that view (`HostHeap::texture_slot_made_from`). A line counts
+/// them; the slots whose copy is stale, or that show another one, are named
+/// (64 an audit at most). `VICTORY_TEXTURE_AUDIT_FIX=1`: the stale ones are
+/// due at once with no fingerprint, so this pass uploads them again; screen
+/// shots then tell whether bringing them up to date is what a wrong picture
+/// needed. (Run rt4: a woman's face and neck in coloured blocks for the 54 s
+/// of a scene, the woman beside her right, and no look found anything to
+/// upload. Whether her texture's memory holds those bytes, or the host copy
+/// missed the ones the title put there, or her slot shows another copy, no
+/// line of the log tells.)
+#[cfg(feature = "diagnostics")]
+fn audit_textures(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) {
+    use crate::texture::Held;
+    static MOMENTS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let moments = MOMENTS.get_or_init(|| audit_moments(&std::env::var("VICTORY_TEXTURE_AUDIT").unwrap_or_default()));
+    if moments.is_empty() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    // Audits done, by heap.
+    static DONE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    let key = std::ptr::from_ref(heap) as usize;
+    let which = {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let i = done.iter().position(|&(k, _)| k == key).unwrap_or_else(|| {
+            done.push((key, 0));
+            done.len() - 1
+        });
+        let Some(which) = audit_due(moments, done[i].1, now) else {
+            return;
+        };
+        done[i].1 = which + 1;
+        which
+    };
+    static FIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fix = *FIX.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_AUDIT_FIX").is_some_and(|v| v == "1"));
+    let began = std::time::Instant::now();
+    let slots = host.texture_slots_uploaded_whole();
+    // Same, stale, no host copy, no digest, from another level, memory not
+    // there; not a texture view now; slots not made from the view; fixed.
+    let mut counts = [0u64; 9];
+    let (mut bytes, mut named) = (0u64, 0u32);
+    for slot in &slots {
+        let handle = heap.handle(slot.index);
+        let view = handle.and_then(crate::descriptor::view);
+        let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+        let (Some(handle), Some(&View::Shader(resource, _))) = (handle, placed.as_ref().or(view.as_ref())) else {
+            counts[6] += 1;
+            continue;
+        };
+        let resource = resource as This;
+        let first = match (&placed, &view) {
+            (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
+            _ => 0,
+        };
+        let made = host.texture_slot_made_from(slot.index, handle);
+        let (held, read) = crate::texture::held_against_memory(resource, first);
+        bytes += read;
+        counts[match held {
+            Held::Same => 0,
+            Held::Stale => 1,
+            Held::NoCopy => 2,
+            Held::NoDigest => 3,
+            Held::OtherLevel(..) => 4,
+            Held::NotThere => 5,
+        }] += 1;
+        if !made {
+            counts[7] += 1;
+        }
+        if (held == Held::Stale || !made) && named < 64 {
+            named += 1;
+            let words = crate::resource::texture_memory(resource).map_or([0; 14], |(_, desc)| {
+                // SAFETY: 56 bytes in the description's layout (plain numbers).
+                unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() }
+            });
+            tracing::warn!(
+                audit = which + 1,
+                slot = slot.index,
+                address = format_args!("{:#x}", slot.at),
+                bytes = slot.len,
+                width = words[4],
+                height = words[6],
+                layers_levels = format_args!("{:#x}", words[7]),
+                format = words[8],
+                view_first_level = first,
+                ?held,
+                made_from_its_view = made,
+                shows_another_level = host.texture_slot_shows_other(slot.index, handle),
+                looks = slot.looks,
+                frames_after_upload = frame.saturating_sub(slot.uploaded),
+                live = slot.live,
+                "texture audit: a slot's host copy is not what its title memory holds, or the slot shows another copy"
+            );
+        }
+        if fix && held == Held::Stale {
+            host.texture_slot_recheck(slot.index, slot.write, frame, (slot.at, slot.len), 0, slot.looks, slot.uploaded, slot.live);
+            counts[8] += 1;
+        }
+    }
+    let [same, stale, no_copy, no_digest, other_level, not_there, not_texture, not_made, fixed] = counts;
+    tracing::info!(
+        audit = which + 1,
+        at_ms = now,
+        heap = format_args!("{key:#x}"),
+        slots = slots.len(),
+        same,
+        stale,
+        no_copy,
+        no_digest,
+        other_level,
+        not_there,
+        not_texture,
+        not_made_from_their_view = not_made,
+        fixed,
+        mb_read = bytes >> 20,
+        ms = began.elapsed().as_millis() as u64,
+        "texture audit (VICTORY_TEXTURE_AUDIT): host copies of the slots uploaded whole against their title memory now"
+    );
+}
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
@@ -1637,6 +1813,19 @@ impl State {
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
+        }
+        // The bound view (0) or sampler (1) heap's first descriptor: a table
+        // by address is its root constant less this, as a root table's user
+        // data is its byte in the heap ([`Self::user_value`]).
+        if kind == victory_shader::emit::USER_HEAP_START {
+            let samplers = slot == 1;
+            return self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .map(|&h| crate::descriptor::heap(h as This))
+                .find(|h| h.samplers() == samplers)
+                .map_or(0, |h| h.start as u32);
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
@@ -2635,6 +2824,10 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
+        // (`VICTORY_TEXTURE_AUDIT`: at the moments it names; stale slots due
+        // in this pass with `VICTORY_TEXTURE_AUDIT_FIX=1`.)
+        #[cfg(feature = "diagnostics")]
+        audit_textures(heap, host, frame);
         let baking = crate::texture::BAKING.get();
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
@@ -4143,6 +4336,10 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if address == 0 || size == 0 {
+                            host.make_at(index, &View::Constant(0, 0));
+                            continue;
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -4158,7 +4355,7 @@ impl State {
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            host.make_at(index, &View::Constant(0, 0));
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -5026,7 +5223,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

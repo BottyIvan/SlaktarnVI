@@ -74,6 +74,12 @@ impl Placed {
         }
     }
 
+    /// Whether it takes its source on the CPU at submission, into its list's
+    /// upload memory ([`Placed::prepare`]).
+    pub(super) fn takes_source(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
@@ -103,6 +109,7 @@ impl Placed {
 /// Whether a copy waits for flights before its submission is prepared: not;
 /// yes, as it takes a source on the CPU that they may write; or only if
 /// another step of the submission reads its destination on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Waits {
     No,
     ForReaders,
@@ -110,10 +117,10 @@ pub(super) enum Waits {
 }
 
 /// Whether a step of `runs` reads on the CPU what one of their copies at its
-/// place, ahead of it, waits for its readers ([`Waits::ForReaders`]) with. (A
-/// reader ahead of the copy wants what was there before it, and the steps are
-/// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
-/// before.)
+/// place, ahead of it, waits for its readers ([`Waits::ForReaders`]) with, or
+/// another such copy out of those bytes puts. (A reader ahead of the copy
+/// wants what was there before it, and the steps are done in this order:
+/// `VICTORY_PLACED_READERS=0` counts those as well, as before.)
 pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
@@ -132,8 +139,12 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
             // What reads, by kind ([`READERS`]).
             let (read, kind) = match step {
                 Step::Placed(p) => {
-                    let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
-                    if !all && waits(p) {
+                    let source = touches(&ranges, p.src, p.src + p.len);
+                    let read = p.from.is_some() && source;
+                    // One that copies on the card out of such bytes is done
+                    // in title memory with what was there before them: its
+                    // destination is right there only after the wait.
+                    if (!all && waits(p)) || source {
                         join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
                     }
                     (read, 0)
@@ -198,6 +209,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                     pGlobalBarriers: all.as_ptr(),
                 },
             }]);
+            rec::waited();
             return;
         }
         let alias = D3D12_RESOURCE_BARRIER {
@@ -219,7 +231,9 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                 }),
             },
         };
-        list.ResourceBarrier(&[alias, uav]);
+        let all = [alias, uav];
+        rec::ours(&all);
+        list.ResourceBarrier(&all);
     }
 }
 
@@ -270,6 +284,7 @@ impl HostList {
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        rec::copied(1);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
@@ -281,6 +296,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
+        rec::copied(1);
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -314,6 +330,7 @@ impl HostList {
         unsafe {
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            rec::copied(1);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             wait_for_all(host, &self.list);
         }

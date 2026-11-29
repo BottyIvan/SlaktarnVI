@@ -9,10 +9,20 @@
 # Linux paths in arguments are fine: Wine maps / to Z:\.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Where caches, saves and the Proton prefix go: beside these scripts, unless
+# they lie in VIctory's source tree (a clone of the repository: the runtime
+# refuses game-derived output inside it), then ~/.local/share/valhalla
+# (VALHALLA_HOME sets another).
+if [[ -e "$HERE/../.victory-root" ]]; then
+    STORE="${VALHALLA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/valhalla}"
+else
+    STORE="$HERE"
+fi
+mkdir -p "$STORE"
 # Proton Experimental: its vkd3d-proton (dxil-spirv) builds every pipeline of
 # the title; GE-Proton11-11's emits invalid SPIR-V for some, which crashes RADV.
 PROTON="${PROTON:-$HOME/.steam/steam/steamapps/common/Proton - Experimental}"
-PREFIX="${PREFIX:-$HERE/proton-prefix-exp}"
+PREFIX="${PREFIX:-$STORE/proton-prefix-exp}"
 
 # First run: let Proton build the prefix (installs vkd3d-proton / DXVK DLLs).
 if [[ ! -f "$PREFIX/pfx/system.reg" ]]; then
@@ -28,11 +38,11 @@ export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;${WINEDLLOVERR
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEFSYNC=1
 # Keep vkd3d-proton's pipeline cache out of the working directory.
-export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HERE/victory-data/vkd3d-cache}"
+export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$STORE/victory-data/vkd3d-cache}"
 mkdir -p "$VKD3D_SHADER_CACHE_PATH"
 # Where victory keeps saves / shader cache unless victory.toml says otherwise.
-export VICTORY_DATA_DIR="${VICTORY_DATA_DIR:-$HERE/victory-data/data}"
-export VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$HERE/victory-data/cache}"
+export VICTORY_DATA_DIR="${VICTORY_DATA_DIR:-$STORE/victory-data/data}"
+export VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$STORE/victory-data/cache}"
 mkdir -p "$VICTORY_DATA_DIR" "$VICTORY_CACHE_DIR"
 
 # Microsoft's own shader compiler (keep/ms-d3d, from the Windows SDK package on

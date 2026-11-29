@@ -78,6 +78,43 @@ pub fn stale_counts() -> (u64, u64, u64) {
     (STALE.load(Ordering::Relaxed), REFRESHED.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
 }
 
+/// The translator's switches that came after the first caches, as
+/// [`late_switches`] keys them.
+#[derive(Clone, Copy)]
+struct LateSwitches {
+    constants_raw: bool,
+    walk_cycles: bool,
+    node_b128: bool,
+    flat_copy: bool,
+}
+
+/// The key's bytes for the [`LateSwitches`]: each only away from its default,
+/// so the translations cached before it keep their key.
+fn late_switches(on: LateSwitches) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+    // bytes.
+    if on.constants_raw {
+        bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+    }
+    // Walks that go round left early (`VICTORY_WALK_CYCLES`): only when off.
+    if !on.walk_cycles {
+        bytes.extend_from_slice(b"VICTORY_WALK_CYCLES=0");
+    }
+    // The walks' 16-byte node loads and loads by address through the copies'
+    // loop are in the translations only when asked for: without them here a
+    // run that asked was served translations without them (the host's bit
+    // then did nothing, and an A/B compared two same sides), and the default
+    // runs after it theirs with them (24 VGPRs more in the walks).
+    if on.node_b128 {
+        bytes.extend_from_slice(b"VICTORY_NODE_B128=1");
+    }
+    if on.flat_copy {
+        bytes.extend_from_slice(b"VICTORY_FLAT_COPY=1");
+    }
+    bytes
+}
+
 /// What identifies a translation beside its container: the translator's
 /// version (or with `VICTORY_SHADER_KEY=source` its sources), the form of
 /// entries, the settings it runs with, and what it was told of the host.
@@ -128,6 +165,8 @@ fn build() -> [u8; 32] {
             "VICTORY_NAN_GUARD",
             "VICTORY_SPILL_STRICT",
             "VICTORY_LIMIT_EXITS",
+            // (The FSPX programs' heaps and root constants: `native`.)
+            "VICTORY_FSPX_HEAP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -138,20 +177,33 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
-        // bytes. Only when on, so the translations cached without it keep
-        // their key.
-        if victory_shader::emit::constants_raw() {
-            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
-        }
+        bytes.extend(late_switches(LateSwitches {
+            constants_raw: victory_shader::emit::constants_raw(),
+            walk_cycles: victory_shader::emit::walk_cycles(),
+            node_b128: victory_shader::emit::node_b128(),
+            flat_copy: victory_shader::emit::flat_copy(),
+        }));
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
+    let host = victory_shader::emit::host_settings();
+    for value in host {
         hash.update(&value.to_le_bytes());
     }
-    *hash.finalize().as_bytes()
+    let key = *hash.finalize().as_bytes();
+    // What the key is made of, once a process (a run whose translations the
+    // cache does not serve shows here why).
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            key = %blake3::Hash::from(key).to_hex().get(..16).unwrap_or_default(),
+            fixed = %blake3::hash(fixed).to_hex().get(..16).unwrap_or_default(),
+            ?host,
+            "shader cache key"
+        );
+    }
+    key
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -262,6 +314,12 @@ fn cached_by(
                 REFRESHED.fetch_add(1, Ordering::Relaxed);
                 if old != shader {
                     CHANGED.fetch_add(1, Ordering::Relaxed);
+                    // Which: the container's hash, as the shader tools name it.
+                    tracing::info!(
+                        container = %&blake3::hash(container).to_hex()[..16],
+                        stage = ?shader.stage,
+                        "a shader's translation came out different from an earlier build's of the same version"
+                    );
                 }
             }
             let (counter, what) = if ran {
@@ -549,6 +607,44 @@ mod tests {
             }
         }
         files
+    }
+
+    /// Each late switch away from its default changes the key, each its own
+    /// way; at the defaults it adds nothing, so older keys stay.
+    #[test]
+    fn late_switches_change_the_key() {
+        let default = LateSwitches {
+            constants_raw: false,
+            walk_cycles: true,
+            node_b128: false,
+            flat_copy: false,
+        };
+        assert!(late_switches(default).is_empty());
+        let flips: [fn(&mut LateSwitches); 4] = [
+            |s| s.constants_raw = true,
+            |s| s.walk_cycles = false,
+            |s| s.node_b128 = true,
+            |s| s.flat_copy = true,
+        ];
+        let mut seen = vec![late_switches(default)];
+        for flip in flips {
+            let mut on = default;
+            flip(&mut on);
+            let bytes = late_switches(on);
+            assert!(
+                !seen.contains(&bytes),
+                "{:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            seen.push(bytes);
+        }
+        // Both walk switches at once differ from either alone.
+        let both = late_switches(LateSwitches {
+            node_b128: true,
+            flat_copy: true,
+            ..default
+        });
+        assert!(!seen.contains(&both));
     }
 
     #[test]

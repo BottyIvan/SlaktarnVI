@@ -34,9 +34,44 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Whether the switch is on (`crate::watch::port_journal`).
+/// Whether the heaps' records are asked for at the title's submit: with
+/// the switch (`crate::watch::port_journal`), or with [`heaps_ahead`] alone.
 pub(crate) fn on() -> bool {
-    crate::watch::port_journal()
+    crate::watch::port_journal() || heaps_ahead()
+}
+
+/// Whether the heaps' records part is on without the journal's part
+/// (`VICTORY_HEAPS_AHEAD=1`; off by default, A/B-able in-run).
+///
+/// The performance plan's batch 3 asked for the round of the next
+/// submission begun at the start of this one's steps; that one is not the
+/// same records: the title may write the next submission's records after
+/// those steps begin (it has not submitted it yet, or a part of it waits
+/// for a value or a fence), and our steps may write a heap's memory (see
+/// the module's comment). The round asked for at the title's submit, with
+/// the floors for both, is: it begins after every write the submission's
+/// lists use. It came with port 7, which was A/B'd only together with the
+/// journal's part (run ab67: 41.9 against 42.0 ms); this measures it alone,
+/// against the 1.6 ms a frame the lane waits for the records at the end
+/// (run t18u).
+pub(crate) fn heaps_ahead() -> bool {
+    #[cfg(test)]
+    if HEAPS_AHEAD_IN_TEST.get() {
+        return true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAPS_AHEAD") {
+        return on;
+    }
+    // Read here: the heaps' records asked for at the title's submit.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAPS_AHEAD"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`heaps_ahead`] on for this thread.
+    static HEAPS_AHEAD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +163,7 @@ pub(crate) fn heaps_waited(ns: u64, on: bool) {
 /// Whether the switch is on, or changes in this run (`VICTORY_AB`).
 fn named() -> bool {
     #[cfg(feature = "diagnostics")]
-    if crate::ab::bit("VICTORY_PORT_JOURNAL").is_some() {
+    if crate::ab::bit("VICTORY_PORT_JOURNAL").is_some() || crate::ab::bit("VICTORY_HEAPS_AHEAD").is_some() {
         return true;
     }
     on()
@@ -146,7 +181,7 @@ pub(crate) fn line(frames: f64) {
     // covers both).
     let (on_ms, off_ms) = (s[HEAPS_NS_ON] / 1e6 / f, s[HEAPS_NS_OFF] / 1e6 / f);
     tracing::info!(
-        "renderer port 7 (VICTORY_PORT_JOURNAL=1) per frame: heaps' records: the lane waited {on_ms:.2} ms ({:.1} preparings) with \
+        "renderer port 7 (VICTORY_PORT_JOURNAL=1, or its heaps' records alone with VICTORY_HEAPS_AHEAD=1) per frame: heaps' records: the lane waited {on_ms:.2} ms ({:.1} preparings) with \
          the switch, {off_ms:.2} ms ({:.1}) without; {:.1} rounds asked for at the title's submit, {:.1} preparings found theirs \
          asked earlier, {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory; journal: {}",
         s[HEAPS_ON] / f,
@@ -163,6 +198,19 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heaps' records alone ask at the title's submit, and leave the
+    /// journal's part off; without either switch nothing is asked there.
+    #[test]
+    fn the_heaps_records_alone_are_asked_for_at_the_submit() {
+        // (Neither switch is set for the tests.)
+        assert!(!on(), "asked without a switch");
+        HEAPS_AHEAD_IN_TEST.set(true);
+        assert!(on(), "not asked with the heaps' records alone");
+        assert!(!crate::watch::port_journal(), "the journal's part with them");
+        HEAPS_AHEAD_IN_TEST.set(false);
+        assert!(!on());
+    }
 
     /// A round asked for and not begun is one that begins after now; one
     /// that may be running is not.

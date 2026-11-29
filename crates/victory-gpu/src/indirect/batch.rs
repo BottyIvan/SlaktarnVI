@@ -276,10 +276,12 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
+        let first = [
             uav_barrier(),
             transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        ];
+        crate::host::rec::ours(&first);
+        l.ResourceBarrier(&first);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -289,8 +291,10 @@ pub(super) fn record(
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        crate::host::rec::dispatched();
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
+        crate::host::rec::ours(std::slice::from_ref(&after));
         l.ResourceBarrier(&[after]);
     }
 }

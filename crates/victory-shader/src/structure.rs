@@ -25,6 +25,15 @@ use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
+/// A lane select given as a constant (`v_readlane_b32`, `v_writelane_b32`).
+fn constant_lane(op: Operand) -> Option<u32> {
+    match op {
+        Operand::Const(c) => crate::resource::inline(c),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    }
+}
+
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Bool(u32);
@@ -100,7 +109,11 @@ impl Hasher for Fx {
 }
 
 const TERMINAL: u32 = u32::MAX;
-const MAX_NODES: usize = 1 << 21;
+/// Nodes of the lane conditions before a program is given up as too large.
+/// 2^21 stopped 58 run-time compute programs; at 2^22 none (43 of them then
+/// translate, the rest stop at lane masks; 2^23 gives no more), about 14 s
+/// and 250 MB each.
+const MAX_NODES: usize = 1 << 22;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -905,6 +918,53 @@ impl<'a> Lanes<'a> {
         })
     }
 
+    /// The SGPR value lane `lane` of VGPR value `v` holds on every path into it, as a
+    /// `v_writelane_b32` of that lane spilled it (through writes of other lanes and
+    /// joins that agree): `Some(None)` for a join already being resolved, `None` if
+    /// not one value (a path where the lane was never written included).
+    fn spilled_scalar(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Option<Option<Value>> {
+        if let Some(&(b, i)) = self.phis.get(&v) {
+            if seen.contains(&v) {
+                return Some(None);
+            }
+            seen.push(v);
+            let mut found = None;
+            for &a in &self.p.blocks[b].phis[i].args {
+                match self.spilled_scalar(a, lane, seen)? {
+                    Some(x) if found.is_some_and(|f| f != x) => return None,
+                    Some(x) => found = Some(x),
+                    None => {}
+                }
+            }
+            return Some(found);
+        }
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Valu(w) = &inst.fields else {
+            return None;
+        };
+        let plain = w.abs == 0
+            && w.neg == 0
+            && w.opsel == 0
+            && !w.clamp
+            && w.omod == 0
+            && w.sdwa.is_none()
+            && w.dpp.is_none();
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+            return None;
+        };
+        if inst.name() != "v_writelane_b32" || !plain {
+            return None;
+        }
+        if constant_lane(*at)? != lane {
+            return self.spilled_scalar(inst.read(Reg::V(reg))?, lane, seen);
+        }
+        match *value {
+            Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)).map(Some),
+            _ => None,
+        }
+    }
+
     fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
         let lo = value(Reg::S(code))?;
         let hi = if self.p.wave64 {
@@ -1224,6 +1284,32 @@ impl<'a> Lanes<'a> {
     fn step(&mut self, inst: &Inst, exec: Option<Bool>) {
         let name = inst.name();
         match &inst.fields {
+            // A 32-lane wave's 64-bit move copies two registers, each a lane mask or not
+            // (the compiler moves a mask and another value as a pair).
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code: d, .. }),
+                src,
+                ..
+            } if !self.p.wave64 && name == "s_mov_b64" => {
+                if let Some(&Operand::Scalar { code: s, .. }) = src.first()
+                    && s != NULL
+                {
+                    for k in 0..2 {
+                        let (Some(a), Some(w)) = (inst.read(Reg::S(s + k)), inst.write(Reg::S(*d + k))) else {
+                            continue;
+                        };
+                        let phi = self.phis.contains_key(&a);
+                        if !(self.masks.contains_key(&(a, a)) || phi && self.mask((a, a)).1) {
+                            continue;
+                        }
+                        let (m, _) = self.mask((a, a));
+                        self.masks.insert((w, w), m);
+                        if self.active.contains(&a) || exec.is_some_and(|e| self.b.implies(m, e)) {
+                            self.active.insert(w);
+                        }
+                    }
+                }
+            }
             Fields::Sop { src, .. } => {
                 let mut takes_mask = false;
                 for s in src {
@@ -1307,6 +1393,24 @@ impl<'a> Lanes<'a> {
                 }
             }
             Fields::Valu(v) => {
+                // A mask spilled to a lane of a VGPR and read back (`v_writelane_b32`,
+                // `v_readlane_b32` of the same constant lane): a copy of it, as an
+                // `s_mov_b32` is. Wave32 only (a wave64 mask's halves take two lanes).
+                if name == "v_readlane_b32"
+                    && !self.p.wave64
+                    && let (Some(&Operand::Vector { reg, .. }), Some(lane)) =
+                        (v.src.first(), v.src.get(1).and_then(|&o| constant_lane(o)))
+                    && let Some(Operand::Scalar { code, .. }) = v.dst
+                    && let (Some(from), Some(out)) = (inst.read(Reg::V(reg)), inst.write(Reg::S(code)))
+                    && let Some(Some(x)) = self.spilled_scalar(from, lane, &mut Vec::new())
+                    && let Some(&m) = self.masks.get(&(x, x))
+                {
+                    self.masks.insert((out, out), m);
+                    if self.active.contains(&x) {
+                        self.active.insert(out);
+                    }
+                    return;
+                }
                 let exec = self.exec(inst);
                 let lane = |l: &mut Self, k: Key| {
                     let born = l.born(k.0);
@@ -1966,5 +2070,65 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn a_mask_spilled_to_a_lane_and_read_back_is_the_same_mask() {
+        // The console compiler spills a saved mask to a VGPR's lane and reads it
+        // back before it sets EXEC from it: the value read is the compare's mask.
+        // (In another block: the IR folds a lane move within one into a copy.)
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+                0xD761_000A,
+                0x0001_066A, // v_writelane_b32 v10, vcc_lo, 3
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF84_0001, // s_cbranch_scc0 +1
+                0xBF80_0000, // s_nop 0
+                0xD760_0007,
+                0x0001_070A, // v_readlane_b32 s7, v10, 3
+                0xBE88_3C07, // s_and_saveexec_b32 s8, s7
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let written = |name: &str, code: u8| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.name() == name)
+                .and_then(|i| i.write(Reg::S(code)))
+                .expect("written")
+        };
+        let (saved, back) = (written("v_cmp_eq_u32", VCC), written("v_readlane_b32", 7));
+        assert!(s.masks.contains_key(&saved));
+        assert_eq!(s.masks.get(&back), s.masks.get(&saved));
+    }
+
+    #[test]
+    fn a_wave32_pair_move_copies_each_masks_dword() {
+        // `s_mov_b64` on a 32-lane wave moves two registers, here two compares' masks; the
+        // high one then becomes EXEC.
+        let p = build(
+            &[
+                0xD4C2_0014,
+                0x0002_0080, // v_cmp_eq_u32 s20, 0, v0
+                0xD4C4_0015,
+                0x0002_0000, // v_cmp_gt_u32 s21, s0, v0
+                0xBE96_0414, // s_mov_b64 s[22:23], s[20:21]
+                0xBE88_3C17, // s_and_saveexec_b32 s8, s23
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let insts: Vec<_> = p.blocks.iter().flat_map(|b| &b.insts).collect();
+        let written = |name: &str, code: u8| insts.iter().find(|i| i.name() == name).and_then(|i| i.write(Reg::S(code)));
+        let (eq, gt) = (written("v_cmp_eq_u32", 20).unwrap(), written("v_cmp_gt_u32", 21).unwrap());
+        let (lo, hi) = (written("s_mov_b64", 22).unwrap(), written("s_mov_b64", 23).unwrap());
+        assert!(s.masks.contains_key(&eq) && s.masks.contains_key(&gt));
+        assert_eq!(s.masks.get(&lo), s.masks.get(&eq));
+        assert_eq!(s.masks.get(&hi), s.masks.get(&gt));
     }
 }

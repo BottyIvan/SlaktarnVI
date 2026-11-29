@@ -1181,6 +1181,17 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
     let _ = list_rest(t);
+    // After `list_rest`: the bundle goes to the host's method with its own
+    // table (`hook::bare`); still counted as not recorded.
+    set!(t, ID3D12GraphicsCommandList_Vtbl.ExecuteBundle = list_execute_bundle);
+}
+
+/// A bundle run in a list: not recorded (counted as [`list_rest`]'s are);
+/// the bundle has its own table while the host's method runs.
+unsafe extern "system" fn list_execute_bundle(this: Ptr, bundle: Ptr) {
+    hook::note_call(hook::LIST, method!(ID3D12GraphicsCommandList_Vtbl.ExecuteBundle));
+    // SAFETY: a list with a shim and a closed bundle, as D3D12 asks.
+    unsafe { hook::bare(&[bundle], || own!(this, ID3D12GraphicsCommandList_Vtbl.ExecuteBundle)(this, bundle)) }
 }
 
 fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
@@ -1913,7 +1924,11 @@ unsafe extern "system" fn copy_descriptors(
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
-        let go = || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists);
+        // The lists with their own tables while the host's runs (`hook::bare`).
+        let go = || {
+            let all: &[Ptr] = if lists.is_null() { &[] } else { std::slice::from_raw_parts(lists, n as usize) };
+            hook::bare(all, || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists))
+        };
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();
         };

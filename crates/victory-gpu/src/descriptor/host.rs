@@ -1068,6 +1068,24 @@ impl Queued {
 /// others: the frame each was written in, the slot and its write's number.
 type Due = [Vec<(u64, u32, u64)>; 2];
 
+/// A slot of a [`TextureQueue`] uploaded whole ([`TextureQueue::uploaded_whole`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UploadedWhole {
+    pub(crate) index: u32,
+    pub(crate) write: u64,
+    /// Where its memory is: address and bytes.
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+    /// The fingerprint its looks compare against (never 0 here).
+    pub(crate) print: u64,
+    /// Looks that found it unchanged, and the frame of its upload.
+    pub(crate) looks: u8,
+    pub(crate) uploaded: u64,
+    /// Looked at every frame ([`TextureQueue::live`]).
+    pub(crate) live: bool,
+}
+
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
         if self.slots.insert(index, waiting).is_none() {
@@ -1256,6 +1274,21 @@ impl TextureQueue {
         let (at, len, print, looks, uploaded) =
             self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)?;
         Some((at, len, print, looks, uploaded, self.live.contains(&index)))
+    }
+
+    /// Every slot uploaded whole and looked at again ([`TextureQueue::checked`]),
+    /// in slot order: the slot, the write it is held as, and what `checked`
+    /// says of it (diagnostics: `crate::draw`'s audit of the host copies).
+    #[cfg(feature = "diagnostics")]
+    fn uploaded_whole(&self) -> Vec<UploadedWhole> {
+        self.slots
+            .iter()
+            .filter(|(_, w)| w.checked.2 != 0)
+            .map(|(&index, w)| {
+                let (at, len, print, looks, uploaded) = w.checked;
+                UploadedWhole { index, write: w.write, at, len, print, looks, uploaded, live: self.live.contains(&index) }
+            })
+            .collect()
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -2117,6 +2150,12 @@ impl HostHeap {
         index: u32,
     ) -> Option<(u64, u64, u64, u8, u64, bool)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// See [`TextureQueue::uploaded_whole`].
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots_uploaded_whole(&self) -> Vec<UploadedWhole> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).uploaded_whole()
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -3229,11 +3268,26 @@ impl HostHeap {
                 .CreateConstantBufferView(Some(&desc), self.at(index))
         };
         self.put(index);
-        // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        // A program that reads it as raw bytes reads its twin. Windows' D3D12
+        // removes the device for a raw view that does not begin on 16 bytes
+        // (issue 5 of the public repository: some 8 minutes in, with
+        // `VICTORY_PORT_CONSTANTS`; found by its reporter); vkd3d-proton takes
+        // any dword. There no twin is made: a program reads zeros through it, as
+        // through any twin not made.
+        static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let wine = *WINE.get_or_init(crate::shadow::on_wine);
+        // SAFETY: a live buffer.
+        let begins = wine || gpu.checked_sub(unsafe { buffer.GetGPUVirtualAddress() }).is_some_and(|o| o % 16 == 0);
+        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0 && begins);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            // SAFETY: a live buffer.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu - base;
+            let first = offset / 4;
+            // The constant buffer's size, rounded up to 256 bytes, may reach past the
+            // buffer's end: the view stops there, as `constant_raw_at`'s does (a raw
+            // view past the end removed the device on an RTX 4070: mgrein 877d5b4, 9849f04).
+            let elements = ((u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32).max(1);
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3241,7 +3295,7 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -4617,6 +4671,9 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if address == 0 || size == 0 {
+                return None;
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
@@ -5091,30 +5148,25 @@ impl Copied<'_> {
 
     /// As [`Copied::changes`] for the `count` records of title memory at
     /// `title` (slot `first` on), 32 bytes each, read where they are, each
-    /// once ([`crate::safecopy::changed`]); `bits` is room. False when a page
-    /// of them could not be read: those before it are done, the others
+    /// once ([`crate::safecopy::changed`]); `masks` is room. False when a
+    /// page of them could not be read: those before it are done, the others
     /// stay as last seen.
     ///
     /// # Safety
     /// As [`Copied::changes`]; `title` is title memory (read by a copy that
-    /// fails where a page is not there).
-    pub(crate) unsafe fn changes_in_place(&self, first: u32, title: *const u8, count: usize, bits: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
+    /// fails where a page is not there), and [`crate::safecopy::on`] said
+    /// yes.
+    pub(crate) unsafe fn changes_in_place(&self, first: u32, title: *const u8, count: usize, masks: &mut Vec<u8>, out: &mut Vec<u32>) -> bool {
         let at = first as usize * self.step;
         let count = count.min(self.len.saturating_sub(at) / 32);
         if self.step != 32 || count == 0 {
             return true;
         }
-        bits.clear();
-        bits.resize(count.div_ceil(64), 0);
+        masks.clear();
+        masks.resize(count, 0);
         // SAFETY: within the records held; the caller's slots alone.
-        let whole = unsafe { crate::safecopy::changed(title, self.at.add(at), count, bits) };
-        for (n, &word) in bits.iter().enumerate() {
-            let mut word = word;
-            while word != 0 {
-                out.push(first + (n * 64) as u32 + word.trailing_zeros());
-                word &= word - 1;
-            }
-        }
+        let whole = unsafe { crate::safecopy::changed(title, self.at.add(at), count, masks) };
+        out.extend(crate::safecopy::changed_records(masks).map(|n| first + n as u32));
         whole
     }
 
@@ -5956,6 +6008,30 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
     }
 
+    #[test]
+    fn null_cbvs_clear_the_host_slot_and_raw_twin() {
+        use std::sync::atomic::Ordering;
+
+        let Some(host) = host() else { return };
+        probe_view_limit();
+        let heap = HostHeap::new(false, 4).expect("a view heap on the host device");
+        let (buffer, _) = host.upload_buffer(256).expect("an upload buffer");
+        // SAFETY: the upload buffer remains alive for every descriptor write.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        for view in [View::Constant(0, 0), View::Constant(0, 256), View::Constant(0x1000, 0)] {
+            heap.constant_at(0, &buffer, gpu, 256);
+            assert!(heap.kept_in(0).is_some());
+            assert!(heap.twins.first().is_none_or(|twin| twin.load(Ordering::Relaxed)));
+            assert!(make(&view, heap.cpu(1)).is_none());
+            heap.make_at(0, &view);
+            assert!(heap.kept_in(0).is_none());
+            assert!(heap.twins.first().is_none_or(|twin| !twin.load(Ordering::Relaxed)));
+            // SAFETY: a plain device query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        }
+        eprintln!("null CBVs exercised on the host device, raw twins: {}", !heap.twins.is_empty());
+    }
+
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
@@ -6212,6 +6288,43 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// The audit's listing names every slot uploaded whole with what its
+    /// recheck noted, in slot order, and leaves out one due and never
+    /// uploaded; a recheck with no fingerprint (the audit's repair) takes a
+    /// slot off it and makes it due, to be uploaded as a written one.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn slots_uploaded_whole_are_listed_with_what_their_recheck_noted() {
+        let mut q = TextureQueue::default();
+        for slot in [12, 9, 3] {
+            q.written(slot, 1, 0, false);
+        }
+        let due = q.due(1, 10);
+        let write = |slot: u32| due.iter().find(|d| d.0 == slot).map(|d| d.1).expect("due");
+        q.recheck(9, write(9), 5, (0x9000, 0x4000), 77, 2, 1, false);
+        q.recheck(3, write(3), 5, (0x3000, 0x1000), 33, 0, 1, true);
+        let whole = |index, at, len, print, looks, live| UploadedWhole {
+            index,
+            write: write(index),
+            at,
+            len,
+            print,
+            looks,
+            uploaded: 1,
+            live,
+        };
+        assert_eq!(
+            q.uploaded_whole(),
+            [whole(3, 0x3000, 0x1000, 33, 0, true), whole(9, 0x9000, 0x4000, 77, 2, false)],
+            "slot 12 is due and was never uploaded"
+        );
+        q.recheck(9, write(9), 6, (0x9000, 0x4000), 0, 2, 1, false);
+        assert_eq!(q.uploaded_whole(), [whole(3, 0x3000, 0x1000, 33, 0, true)]);
+        assert_eq!(q.checked(9), None, "no fingerprint: no look, the upload's path");
+        assert!(!q.due(5, 10).iter().any(|d| d.0 == 9), "not due before its frame");
+        assert!(q.due(6, 10).iter().any(|d| d.0 == 9), "due from its frame");
     }
 
     /// A slot rechecked as live says so when it is looked at, a plain

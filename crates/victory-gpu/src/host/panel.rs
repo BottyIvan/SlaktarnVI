@@ -28,7 +28,7 @@ const CELL: (u32, u32) = (6, 10);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 36;
 /// The rows below the head: nine pairs, a rule, three lines of the PC's own.
-const PAIRS: u32 = 9;
+const PAIRS: u32 = 12;
 const NOTES: u32 = 3;
 /// Dots of the head (the rate at twice the size) and of the rule.
 const HEAD: u32 = 2 * CELL.1 + 2;
@@ -140,7 +140,8 @@ fn scale(height: u32) -> u32 {
 /// A row of the box.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
-    /// The rate, large, and the frame's time at the right.
+    /// The rate of the frames the title renders and of those displayed
+    /// (with frame generation's), both large, each with its name.
     Head(String, String),
     /// A name (dim, left) and its value (right).
     Pair(String, String),
@@ -184,12 +185,15 @@ fn drawn(rows: &[Row]) -> Vec<u8> {
     let mut y = RIM;
     for row in rows {
         match row {
-            Row::Head(rate, time) => {
-                put(rate, RIM, y, 2, RATE);
+            Row::Head(rendered, shown) => {
                 // On the large digits' foot.
                 let foot = y + 2 * GLYPH.1 - GLYPH.1;
-                put("FPS", RIM + wide(rate, 2) + CELL.0, foot, 1, NAME);
-                put(time, right(time), foot, 1, VALUE);
+                put(rendered, RIM, y, 2, RATE);
+                let after = RIM + wide(rendered, 2) + CELL.0;
+                put(RENDERED, after, foot, 1, NAME);
+                let fg = after + wide(RENDERED, 1) + 2 * CELL.0;
+                put(shown, fg, y, 2, RATE);
+                put(DISPLAYED, fg + wide(shown, 2) + CELL.0, foot, 1, NAME);
                 y += HEAD;
             }
             Row::Pair(name, value) => {
@@ -411,7 +415,7 @@ fn pc_memory() -> (u64, u64) {
 /// the last 30 s (high, low, mean) of the rate shown, `busy` the processors'
 /// share. Only the rate on the screen is shown (with frame generation's
 /// frames, where it runs): the log has the real one beside it, as before.
-fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &Host) -> Vec<Row> {
+fn text(c: &[f64; COUNTERS], ms: f64, rates: [(f64, f64, f64); 2], busy: f64, host: &Host) -> Vec<Row> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = crate::copystat::process_memory();
     let [budget, used, ..] = host.video_memory().unwrap_or_default();
@@ -420,10 +424,14 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &
     let shown = final_fps(c[11], ms);
     let pair = |name: &str, value: String| Row::Pair(name.to_owned(), value);
     let mut rows = vec![
-        Row::Head(format!("{shown:.0}"), format!("{:.1} MS", 1e3 / shown.max(0.001))),
-        pair("30 S HIGH", format!("{:.1} FPS", rates.0)),
-        pair("30 S LOW", format!("{:.1} FPS", rates.1)),
-        pair("30 S AVG", format!("{:.1} FPS", rates.2)),
+        Row::Head(format!("{:.0}", 1e3 / ms.max(0.001)), format!("{shown:.0}")),
+        pair("UPSCALER", upscaler()),
+        pair("FRAME GEN", (if crate::framegen::enabled() { "FSR FG ON" } else { "OFF" }).to_owned()),
+        pair("FRAME TIME", format!("{ms:.1} MS")),
+        // Rendered / displayed.
+        pair("30 S HIGH", format!("{:.1} / {:.1}", rates[0].0, rates[1].0)),
+        pair("30 S LOW", format!("{:.1} / {:.1}", rates[0].1, rates[1].1)),
+        pair("30 S AVG", format!("{:.1} / {:.1}", rates[0].2, rates[1].2)),
         pair("DRAWS", format!("{:.0} / FRAME", c[10])),
         pair("FRAME CPU / GPU", format!("{:.1} / {:.1} MS", c[0] / 1e3, ms - idle)),
         pair("CPU", format!("{busy:.0}%")),
@@ -433,7 +441,43 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &
         Row::Rule,
     ];
     rows.extend(pc(host).iter().cloned().map(Row::Note));
+    // With switches that change in the run (`VICTORY_AB`): which are on now,
+    // on the last line, for whoever watches the picture.
+    #[cfg(feature = "diagnostics")]
+    if let Some(ab) = crate::ab::shown()
+        && let Some(last) = rows.last_mut()
+    {
+        *last = Row::Note(ab);
+    }
     rows
+}
+
+/// The names by the two large rates.
+const RENDERED: &str = "RENDERED";
+const DISPLAYED: &str = "DISPLAYED";
+
+/// The upscaler, short: the host's FidelityFX by its version and the
+/// render scale's preset ("FSR 4.1 QUALITY"), or the title's own.
+fn upscaler() -> String {
+    let Some(provider) = crate::external::upscaler() else {
+        return "THE TITLES OWN".into();
+    };
+    // "4.1.1 *": major and minor.
+    let version: String = provider.split(['.', ' ']).filter(|p| !p.is_empty()).take(2).collect::<Vec<_>>().join(".");
+    let scale = std::env::var("VICTORY_FFX_SCALE").ok().and_then(|v| v.trim().parse::<f64>().ok());
+    format!("FSR {version} {}", preset(scale))
+}
+
+/// FidelityFX's name for a render scale (render size over output size).
+fn preset(scale: Option<f64>) -> String {
+    let Some(scale) = scale else {
+        return "NATIVE AA".into();
+    };
+    let named = [(1.0, "NATIVE AA"), (1.0 / 1.3, "ULTRA QUALITY"), (1.0 / 1.5, "QUALITY"), (1.0 / 1.7, "BALANCED"), (0.5, "PERFORMANCE"), (1.0 / 3.0, "ULTRA PERF")];
+    named
+        .iter()
+        .find(|(s, _)| (s - scale).abs() < 0.02)
+        .map_or_else(|| format!("{scale:.2}X"), |(_, name)| (*name).to_owned())
 }
 
 /// The frame rate on the screen: `shown` frames a real frame of `ms` (with
@@ -507,7 +551,8 @@ pub(super) struct Panel {
     frames: u32,
     last: Instant,
     before: Counters,
-    rates: Rates,
+    /// Real frames' rates and those shown with frame generation's.
+    rates: [Rates; 2],
     busy: [u64; 2],
     lines: Vec<Row>,
     changed: bool,
@@ -527,7 +572,7 @@ impl Panel {
             frames: 0,
             last: now,
             before: Counters::default(),
-            rates: Rates::default(),
+            rates: [Rates::default(), Rates::default()],
             busy: [0; 2],
             lines: Vec::new(),
             changed: false,
@@ -574,7 +619,7 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
-        let rates = self.rates.note(final_fps(c[11], ms));
+        let rates = [self.rates[0].note(1e3 / ms.max(0.001)), self.rates[1].note(final_fps(c[11], ms))];
         let busy = processors_busy(&mut self.busy);
         self.lines = text(&c, ms, rates, busy, host);
         self.changed = true;
@@ -717,7 +762,7 @@ mod tests {
     }
 
     fn rows() -> Vec<Row> {
-        let mut rows = vec![Row::Head("48".into(), "20.8 MS".into())];
+        let mut rows = vec![Row::Head("48".into(), "96".into())];
         rows.extend((0..PAIRS).map(|i| Row::Pair(format!("NAME {i}"), "1.0 FPS".into())));
         rows.push(Row::Rule);
         rows.extend((0..NOTES).map(|_| Row::Note("a processor".into())));
@@ -727,6 +772,16 @@ mod tests {
     /// The rate is large and in its own colour at the upper left, names dim
     /// at the left, values at the right edge, the rule a line, and nothing
     /// is drawn into the rim.
+    /// The render scales FidelityFX names, by name; others by number.
+    #[test]
+    fn render_scales_are_named_as_fidelityfx_names_them() {
+        assert_eq!(preset(Some(0.6667)), "QUALITY");
+        assert_eq!(preset(Some(0.5)), "PERFORMANCE");
+        assert_eq!(preset(Some(0.588)), "BALANCED");
+        assert_eq!(preset(None), "NATIVE AA");
+        assert_eq!(preset(Some(0.8)), "0.80X");
+    }
+
     #[test]
     fn the_rows_are_drawn_where_they_belong() {
         let (width, height) = dots();
@@ -739,6 +794,11 @@ mod tests {
         // "4" at twice the size: its upper right stroke, two dots a dot.
         assert_eq!(at(RIM + 3 * 2, RIM), RATE);
         assert_eq!(at(RIM + 3 * 2 + 1, RIM + 1), RATE);
+        // The rate with frame generation's, as large and in the same colour,
+        // after "REAL": none of it before that.
+        let fg = RIM + (2 * CELL.0 - 1) * 2 + CELL.0 + (RENDERED.len() as u32 * CELL.0 - 1) + 2 * CELL.0;
+        assert!((RIM..RIM + HEAD).any(|y| (fg..fg + (2 * CELL.0 - 1) * 2).any(|x| at(x, y) == RATE)));
+        assert!((RIM..RIM + HEAD).all(|y| ((2 * CELL.0) * 2 + RIM..fg).all(|x| at(x, y) != RATE)));
         // No other row has the rate's colour.
         assert!((RIM + HEAD..height).all(|y| (0..width).all(|x| at(x, y) != RATE)));
         // The first pair: "N" dim at the left, "S" of FPS ends at the right edge.
