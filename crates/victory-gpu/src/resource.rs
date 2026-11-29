@@ -152,30 +152,47 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// A texture's layout in console memory, as the console's layout library
-/// gives it (`victory-hle`'s `xg` serves the same): the description's
-/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    use texture::{Dimension, Swizzle, TextureDesc};
-    const TEXTURE_1D: u32 = 2;
-    const TEXTURE_2D: u32 = 3;
+const TEXTURE_1D: u32 = 2;
+
+/// The swizzle mode of a texture's layout in console memory.
+fn swizzle(desc: &ResourceDesc) -> Option<texture::Swizzle> {
+    use texture::Swizzle;
     const RENDER_TARGET: u32 = 1;
     const DEPTH: u32 = 2;
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        TEXTURE_2D => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
+    Some(match desc.layout {
+        0 if desc.dimension == TEXTURE_1D => Swizzle::LINEAR,
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
+    })
+}
+
+/// Whether texels cannot be put in a texture's layout in console memory
+/// (`Layout::addressable`, told from the description alone: asked per draw):
+/// the XOR modes, whose addresses need the console's pipes and banks, and
+/// more than one sample.
+#[cfg(windows)]
+fn unaddressable(desc: &ResourceDesc) -> bool {
+    const FIRST_XOR: u32 = 16;
+    desc.sample_count > 1 || swizzle(desc).is_some_and(|s| s.0 >= FIRST_XOR)
+}
+
+/// A texture's layout in console memory, as the console's layout library
+/// gives it (`victory-hle`'s `xg` serves the same): the description's
+/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    use texture::{Dimension, TextureDesc};
+    const TEXTURE_2D: u32 = 3;
+    let dimension = match desc.dimension {
+        TEXTURE_1D => Dimension::Tex1d,
+        TEXTURE_2D => Dimension::Tex2d,
+        TEXTURE_3D => Dimension::Tex3d,
+        _ => return None,
     };
+    let swizzle = swizzle(desc)?;
     texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
@@ -1183,8 +1200,19 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// The uploads into it that are recorded and not submitted yet.
+    pub(crate) uploads: crate::texture::Uploads,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// The subresources ([`crate::texture::sub_bit`]) that lists submitted so
+    /// far wrote by a copy or a resolve: an upload of title memory submitted
+    /// later leaves them out, if they are `brought` too
+    /// (`crate::texture::PreludeUpload::finish_refresh`).
+    pub(crate) card_wrote: std::sync::atomic::AtomicU64,
+    /// Those that something submitted so far wrote whole: an upload, zeros, a
+    /// copy or a resolve. The others hold what lay in the block it was cut
+    /// from wherever the card did not write.
+    pub(crate) brought: std::sync::atomic::AtomicU64,
     /// Made whole from the store (`crate::texstore`): its levels below the
     /// first one title memory holds, until a list copies them; then how
     /// many levels the copy put in (its views show them).
@@ -1200,9 +1228,9 @@ pub(crate) struct HostTexture {
 }
 
 /// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// digests of the title memory it was read from.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digests)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -2471,7 +2499,8 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    /// `texture`, in the host state `state`.
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -2495,7 +2524,10 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            uploads: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            card_wrote: Default::default(),
+            brought: Default::default(),
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
@@ -2524,7 +2556,10 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            uploads: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            card_wrote: Default::default(),
+            brought: Default::default(),
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
@@ -3199,6 +3234,14 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Width, height, format, layout and flags of texture `this` if its console
+/// layout is one texels cannot be put in, for `crate::texback`.
+#[cfg(windows)]
+pub(crate) fn untileable(this: This) -> Option<[u32; 5]> {
+    let d = &resource(this).desc;
+    unaddressable(d).then_some([d.width as u32, d.height, d.format, d.layout, d.flags])
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
@@ -3248,7 +3291,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(from, held)| (*from, held.whole))
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -3490,14 +3533,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
-    let heap = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 0,
-        visible_nodes: 0,
-    };
-    let desc = ResourceDesc {
+    test_resource(&ResourceDesc {
         dimension: BUFFER,
         alignment: 0,
         width,
@@ -3509,13 +3545,24 @@ pub(crate) fn test_buffer(width: u64) -> This {
         sample_quality: 0,
         layout: 1,
         flags: 0,
+    })
+}
+
+#[cfg(test)]
+fn test_resource(desc: &ResourceDesc) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
         std::ptr::null(),
         &heap,
         0,
-        &desc,
+        desc,
         0,
         std::ptr::null(),
         &RESOURCE_IIDS[0],
@@ -3525,10 +3572,52 @@ pub(crate) fn test_buffer(width: u64) -> This {
     out
 }
 
+/// A 2D texture of the title's.
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_resource(&ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout,
+        flags,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// What tells a layout that cannot be tiled from the description alone
+    /// says what the layout itself says, for every kind copied back and every
+    /// swizzle mode; linear and the library's own pick stay.
+    #[cfg(windows)]
+    #[test]
+    fn unaddressable_layouts_are_told_from_the_description() {
+        let mut seen = [0; 2];
+        for (w, h, f) in [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)] {
+            for layout in [0, 1].into_iter().chain((0..32).map(|s| 0x100 | s)) {
+                // (1 render target, 2 depth, 4 unordered access.)
+                for (flags, samples, mips) in [(4, 1, 1), (5, 1, 1), (6, 1, 1), (4, 1, 4), (0, 4, 1), (1, 4, 1)] {
+                    let d = ResourceDesc { layout, flags, sample_count: samples, ..texture(w, h, f, mips) };
+                    let Some(t) = texture_layout(&d) else { continue };
+                    assert_eq!(unaddressable(&d), !t.planes[0].layout.addressable(), "{d:?}");
+                    seen[usize::from(unaddressable(&d))] += 1;
+                }
+            }
+            assert!(!unaddressable(&ResourceDesc { layout: 1, flags: 5, ..texture(w, h, f, 1) }));
+            assert!(!unaddressable(&ResourceDesc { flags: 4, ..texture(w, h, f, 1) }));
+            assert!(unaddressable(&ResourceDesc { flags: 5, ..texture(w, h, f, 1) }));
+        }
+        assert!(seen[0] > 50 && seen[1] > 50, "{seen:?}");
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

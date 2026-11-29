@@ -163,6 +163,7 @@ impl Notes {
         if let Ok(s) = self.0[shard].try_read() {
             return s;
         }
+        let _waiting = crate::blocked::part(crate::blocked::Part::Lock);
         let began = std::time::Instant::now();
         let s = self.0[shard].read().unwrap_or_else(|e| e.into_inner());
         port7_waited(P7_PART_WAITS, began);
@@ -222,6 +223,7 @@ impl Notes {
                 let guard = match lock.try_write() {
                     Ok(g) => g,
                     Err(_) => {
+                        let _waiting = crate::blocked::part(crate::blocked::Part::Lock);
                         let began = std::time::Instant::now();
                         let g = lock.write().unwrap_or_else(|e| e.into_inner());
                         port7_waited(P7_PART_WAITS, began);
@@ -527,6 +529,11 @@ fn port7_waited(what: usize, began: std::time::Instant) {
     let ns = began.elapsed().as_nanos() as u64;
     port7_count(what, 1);
     port7_count(what + 1, ns);
+    // (The others are in [`waited`] already.)
+    #[cfg(feature = "diagnostics")]
+    if what == P7_PART_WAITS {
+        crate::blocked::lane_ns(crate::blocked::Lane::Watch, ns);
+    }
     if what != P7_PART_WAITS && ON_LANE.with(|l| *l) {
         port7_count(P7_LANE_WAITS, 1);
         port7_count(P7_LANE_WAITS + 1, ns);
@@ -578,12 +585,14 @@ static SUBMIT_WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { 
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
+    let _waiting = crate::blocked::part(crate::blocked::Part::Lock);
     let began = std::time::Instant::now();
     let got = f();
     let ns = began.elapsed().as_nanos() as u64;
     WAITS[what][0].fetch_add(1, Relaxed);
     WAITS[what][1].fetch_add(ns, Relaxed);
-    if std::thread::current().name() == Some("victory-submit") {
+    if crate::blocked::lane() {
+        crate::blocked::lane_ns(crate::blocked::Lane::Watch, ns);
         SUBMIT_WAITS[what][0].fetch_add(1, Relaxed);
         SUBMIT_WAITS[what][1].fetch_add(ns, Relaxed);
     }
@@ -872,6 +881,7 @@ fn kernel_once(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             let ns = started.elapsed().as_nanos() as u64;
             tally(10, u64::from(failed));
             tally(11, ns);
+            crate::blocked::lane_ns(crate::blocked::Lane::Asking, ns);
             // (What the refused ones cost: what `VICTORY_VIEWS_KNOWN` saves.)
             if failed {
                 tally(13, ns);
@@ -3655,13 +3665,13 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     PROTECTED.set(block);
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let (started, _changing) = (std::time::Instant::now(), crate::blocked::part(crate::blocked::Part::Protect));
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
-        tally(8, started.elapsed().as_nanos() as u64);
+        protecting_took(started);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -3678,13 +3688,21 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     false
 }
 
+/// Protections were changed since `started`.
+#[cfg(feature = "diagnostics")]
+fn protecting_took(started: std::time::Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    tally(8, ns);
+    crate::blocked::lane_ns(crate::blocked::Lane::Protecting, ns);
+}
+
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let (started, _changing) = (std::time::Instant::now(), crate::blocked::part(crate::blocked::Part::Protect));
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -3704,7 +3722,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
-            tally(8, started.elapsed().as_nanos() as u64);
+            protecting_took(started);
         }
         done
     };
@@ -3808,7 +3826,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
 fn unguard(g: &Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let (started, _changing) = (std::time::Instant::now(), crate::blocked::part(crate::blocked::Part::Protect));
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -3832,7 +3850,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
+        protecting_took(started);
     }
 }
 
@@ -4247,6 +4265,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::host::known::gone(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
     dirtied_at(at, len);
@@ -4258,6 +4277,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::host::known::gone(at, len);
     crate::texback::remapped(at, len);
     crate::memory::title_let_go(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4284,6 +4304,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::host::known::watching() {
+        // (A release names no length: the allocation's. Not found, all from
+        // there on.)
+        let len = if len == 0 { allocation_end(at, at).saturating_sub(at) } else { len };
+        crate::host::known::gone(at, len);
+    }
     crate::memory::title_let_go(at, len);
     if len != 0 {
         let last = at.saturating_add(len).div_ceil(BLOCK);
@@ -4372,6 +4398,9 @@ fn forget_views(first: usize, last: usize) {
 /// covered.)
 #[cfg(test)]
 pub(crate) fn title_memory_made_anew(at: usize, len: usize) {
+    if len != 0 {
+        crate::host::known::gone(at, len);
+    }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len == 0 || first >= last {
         return;

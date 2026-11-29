@@ -1,6 +1,6 @@
 # SlaktarnVI
 
-**Valhalla, by Slaktarn**: a fork of [VIctory](Marvisak/VIctory), a
+**Valhalla, by Slaktarn**: a fork of VIctory by Marvisak, a
 compatibility layer that runs an Xbox Series title natively on a PC from files you supply,
 here tuned for **Linux under Proton on an AMD Radeon RX 9070 XT**.
 
@@ -15,10 +15,18 @@ Tested on one machine only (see below), with the launcher's **S70** preset:
 
 Measured on 2026-11-29 **without ray tracing** (`RT=0`), three runs of six minutes from the
 start of the title: the median frame in the world took 45 to 50 ms
-of real rendering (20 to 22 fps, frame generation not counted). Scene cuts still drop to a few
+of real rendering (20 to 22 fps, frame generation not counted). A later run the same evening, with
+the build published now, had a median of 50 ms: this update brings picture and stability fixes,
+not speed. Scene cuts still drop to a few
 fps for a second or more. The goal is a steady 30 real fps without ray tracing first, then with
 it. The S70 preset turns ray tracing on, which costs a lot more: turn it off in the
 launcher first, or run `OVERRIDE="RT=0" ./linux/s70.sh`.
+
+New in the second update of 2026-11-29: the shore's sand and the plants on the water are drawn
+(`VICTORY_MESH_ONE_DIM`, after ReTerryDavis/ReVIctory), several fixes to textures that arrived
+late or were lost, no error when pipelines are prepared on an empty cache, a crash dumper and a
+stall watch that do not hang, and counters that name what the submitting thread waits for. The
+new switches that are not proven yet are off by default.
 
 Fixed since the first version: FSR black on cards without FSR 4 (the version asked for is made),
 the old `d3dcompiler_47.dll` named in an error, a device removal on Windows (buffer views off 16
@@ -29,8 +37,8 @@ characters stretched to a point, textures picked by index left with old or empty
 scene, trees and grass popping.
 
 **Known problems**: coloured noise on some characters' faces or clothes, in some runs only;
-vegetation on the water drawn black; squares low in the sky; a water glitch by the boat's
-motors; textures that arrive late; the frame rate and the scene-cut hitch; ray tracing is slow
+squares low in the sky; a water glitch by the boat's motors when
+driving fast; textures that arrive late; the frame rate and the scene-cut hitch; ray tracing is slow
 and has picture problems. Cards other than RDNA 4, NVIDIA, Intel and Windows are not tested
 here: several fixes above come from their reporters.
 

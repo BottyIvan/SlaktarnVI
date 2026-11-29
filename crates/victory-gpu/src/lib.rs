@@ -48,6 +48,8 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(windows)]
+mod blocked;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod framegen;
 #[cfg(windows)]
@@ -100,6 +102,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod slotcopy;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -107,6 +111,10 @@ mod switch;
 mod ab;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod spread;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod stall;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use stall::watch_stalls;
 
 /// The number of `switch` among those a `VICTORY_AB` run changes, if it is
 /// one (for switches outside this crate: read once, then [`ab_on`]).
@@ -133,6 +141,10 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+// (One file for the test programs of both crates.)
+#[cfg(all(test, windows))]
+#[path = "../../victory-shader/src/test_display.rs"]
+mod test_display;
 
 #[cfg(windows)]
 pub use host::on_failure;

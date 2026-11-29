@@ -10,6 +10,13 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
+/// What stands first in the line of what the queues were given, for
+/// `crate::stall`; `None` if its lock is held.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn heads() -> Option<crate::stall::Heads> {
+    behind::heads()
+}
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -978,6 +985,7 @@ extern "system" fn present(
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
         if crate::capture::listed(frame) {
+            let _held_up = crate::stall::pause();
             before_sync();
             crate::capture::dump_targets(frame);
         }
@@ -1065,7 +1073,10 @@ extern "system" fn present(
     let _ = (planes, plane_parameters);
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
-    frame_ends();
+    {
+        crate::host::sweeps::shown();
+        frame_ends();
+    }
     S_OK
 }
 

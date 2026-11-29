@@ -80,11 +80,17 @@ impl Placed {
         self.from.is_some()
     }
 
+    /// Where its list holds the bytes it took on the CPU at submission.
+    pub(super) fn held_at(&self) -> Option<usize> {
+        self.from
+    }
+
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+    /// the bytes if it took them. `held`: what the card will copy, with what
+    /// title memory holds now ([`known`]), where its upload memory took it.
+    pub(super) fn prepare(&self, free: bool, held: &mut Option<std::sync::Arc<known::Put>>) -> Option<Vec<u8>> {
         if !free && self.from.is_none() {
             return None;
         }
@@ -95,14 +101,28 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
+        let keeps = self.from.is_some() && self.len <= known::ONE && known::watching();
         if !free {
+            if keeps {
+                let mut then = vec![0u8; self.len];
+                if read_into(self.dst as *const u8, &mut then) {
+                    *held = Some(std::sync::Arc::new(known::Put::new(self.dst, bytes.into(), then.into(), false)));
+                }
+            }
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        if !(read_into(self.dst as *const u8, &mut there) && there == bytes) {
+            return None;
+        }
+        if keeps {
+            let bytes: std::sync::Arc<[u8]> = there.into();
+            *held = Some(std::sync::Arc::new(known::Put::new(self.dst, bytes.clone(), bytes, true)));
+        }
+        Some(bytes)
     }
 }
 
