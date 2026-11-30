@@ -148,7 +148,7 @@ mod test_display;
 
 #[cfg(windows)]
 pub use host::on_failure;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use host::panel_keys;
 
 /// Gives the key guide its text: a box in the lower right corner of what is

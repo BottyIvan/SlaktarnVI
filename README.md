@@ -24,7 +24,8 @@ launcher first, or run `OVERRIDE="RT=0" ./linux/s70.sh`.
 
 New on 2026-11-30: **FSR drew a black picture in release builds** (the host's library got only
 the first part of its description; builds with diagnostics hid it): fixed. Frame generation
-works in release builds too. Keyboard and mouse play with a settings menu on F1
+works in release builds too, and so does the numbers' panel (F3). The launcher uses FSR 3.1 by
+itself on cards that are not of the RX 9000 series. Keyboard and mouse play with a settings menu on F1
 (`docs/keyboard-mouse.md`; the pad buttons behind some actions are guesses, change them there).
 Saves: a damaged newest version never costs an older whole one. Ultra Performance works at 3840x2160
 (a third) and 2560x1440 (37.5%), else as Performance. A little CPU work less per frame.
@@ -136,8 +137,8 @@ second, `linux/hw-log.py`). `linux/ab-report.py` sums up an in-run A/B
 Keyboard and mouse: the launcher turns it on (`VICTORY_KBM=1`); click into the window to hold
 the mouse, F1 for the settings menu and the keys. Without it the keyboard is a plain stand-in for
 the pad (W/A/S/D left stick, I/J/K/L right stick, Z and C the triggers, Enter A, Backspace B, X
-and Y, Q and E the shoulders, Esc menu, Tab view). In diagnostics builds F3 shows or hides the
-info panel and F4 saves the next frame (with `VICTORY_CAPTURE`).
+and Y, Q and E the shoulders, Esc menu, Tab view). F3 shows or hides the info panel; in
+diagnostics builds F4 saves the next frame (with `VICTORY_CAPTURE`).
 
 ## Windows
 

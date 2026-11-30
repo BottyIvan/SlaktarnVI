@@ -812,6 +812,22 @@ fn working(on: bool) -> bool {
     since != 0
 }
 
+/// The process's memory in bytes: in physical memory, and committed
+/// (private bytes).
+pub(crate) fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
 /// [`WORKING`] as of now: microseconds worked so far.
 fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
@@ -4479,9 +4495,7 @@ pub(crate) mod guide;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub(crate) mod known;
-#[cfg(feature = "diagnostics")]
 mod panel;
-#[cfg(feature = "diagnostics")]
 pub use panel::panel_keys;
 mod place;
 pub(crate) mod rec;
@@ -10669,7 +10683,6 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
-    #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
     guide: guide::Boxes,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
@@ -10746,7 +10759,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -11407,7 +11419,6 @@ impl Host {
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             p.guide.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -11475,7 +11486,6 @@ impl Host {
                 }
             }
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
             }
@@ -11552,7 +11562,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 guide: guide::Boxes::default(),
                 framegen,

@@ -1420,12 +1420,9 @@ mod host {
         hold::Play::new(kbm, motion, Screen { keys })
     }
 
-    /// The panel exists in diagnostics builds alone; the log has it in all.
+    /// The panel's last line; the log has it, too.
     fn panel_layer(layer: kbm::Layer) {
-        #[cfg(feature = "diagnostics")]
         victory_gpu::panel_keys(layer.name());
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = layer;
     }
 
     #[cfg(test)]

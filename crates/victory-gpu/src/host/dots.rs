@@ -196,7 +196,6 @@ pub(super) fn expand(picture: &[u8], (width, height): (u32, u32), scale: u32, co
 }
 
 /// [`expand`] into memory of its own.
-#[cfg(feature = "diagnostics")]
 pub(super) fn expanded(picture: &[u8], size: (u32, u32), scale: u32, colours: &[Vec<u8>; 4], pitch: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(pitch * (size.1 * scale) as usize);
     expand(picture, size, scale, colours, pitch, |_, row| out.extend_from_slice(row));

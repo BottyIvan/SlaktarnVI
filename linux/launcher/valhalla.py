@@ -182,6 +182,23 @@ def windows_path(p: Path) -> str:
     return "Z:" + str(p).replace("/", "\\")
 
 
+def can_fsr4(cards: str = "/sys/class/drm") -> bool:
+    """Whether a card here runs FSR 4: an AMD one of the RX 9000 series (as the runtime
+    knows them, 0x7550 to 0x75ff). With no card to be read, the setting stands."""
+    found = False
+    for card in sorted(Path(cards).glob("card[0-9]*")):
+        if "-" in card.name:
+            continue  # a connector
+        try:
+            vendor, device = (int((card / "device" / n).read_text(), 16) for n in ("vendor", "device"))
+        except (OSError, ValueError):
+            continue
+        found = True
+        if vendor == 0x1002 and 0x7550 <= device <= 0x75FF:
+            return True
+    return not found
+
+
 def launch_env(s: Settings) -> dict[str, str]:
     """The settings as run-7900.sh's environment."""
     env: dict[str, str] = {
@@ -216,8 +233,9 @@ def launch_env(s: Settings) -> dict[str, str]:
         # The upscaler version the runtime asks the DLL for: without it the DLL
         # makes its newest, FSR 4, which cards before the RX 9000 cannot run
         # (a black world under the interface: issue 7 of the public repository).
-        env["VICTORY_FSR_VERSION"] = "4" if s.fsr4 else "3"
-        if s.fsr4:
+        fsr4 = s.fsr4 and can_fsr4()
+        env["VICTORY_FSR_VERSION"] = "4" if fsr4 else "3"
+        if fsr4:
             env["FSR4_UPGRADE"] = "1"
             env["PROTON_FSR4_UPGRADE"] = "1"
         if s.frame_generation:
@@ -723,7 +741,7 @@ def run_window() -> int:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
             rows.add("FSR quality", "The share of the output the game renders before upscaling. Ultra Performance gives a third at 3840x2160, 38% at 2560x1440 and 50% below that.", self.fsr_quality)
             self.fsr4 = Toggle()
-            rows.add("FSR 4", "Machine-learning upscaling on Radeon RX 9000 cards.", self.fsr4)
+            rows.add("FSR 4", "Machine-learning upscaling on Radeon RX 9000 cards; on others FSR 3.1 is used by itself.", self.fsr4)
             self.frame_generation = Toggle()
             rows.add("Frame generation", "About twice the frames on screen. Smoother motion; the game still reacts "
                      "at its real frame rate. Best from 30 real fps up.", self.frame_generation)
@@ -961,7 +979,7 @@ def run_window() -> int:
                 value.setText(f"{bar.value() / 100:.2f}")
             for w in (self.mouse_sens, self.mouse_sens_y, self.mouse_aim, self.mouse_invert_y, self.key_guide):
                 w.setEnabled(self.keyboard_mouse.isChecked())
-            up = f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
+            up = f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
                      "SERIES S" if s.console == "series-s" else "SERIES X", s.frame_cap.upper()]
@@ -1048,7 +1066,7 @@ def run_window() -> int:
             else:
                 s = self.s
                 parts = [s.resolution,
-                         (f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
+                         (f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          ("Series S" if s.console == "series-s" else "Series X"), s.frame_cap]
                 self.status.setText("Ready")
@@ -1124,6 +1142,8 @@ def run_window() -> int:
 
 def selftest() -> int:
     """The presets and settings give the environments the runs were tested with."""
+    global can_fsr4
+    real, can_fsr4 = can_fsr4, lambda: True  # whatever card is here
     s = apply_preset(Settings(), "High")
     env = launch_env(s)
     assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_UPSCALER"] == "7", env
@@ -1144,6 +1164,24 @@ def selftest() -> int:
     assert s70["FSR4_UPGRADE"] == "1" and s70["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", s70
     assert s70["VICTORY_FSR_VERSION"] == "4", s70
     assert launch_env(Settings(upscaler="fsr", fsr4=False))["VICTORY_FSR_VERSION"] == "3"
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        def card(name: str, vendor: str, device: str) -> None:
+            (Path(d) / name / "device").mkdir(parents=True)
+            (Path(d) / name / "device" / "vendor").write_text(vendor + "\n")
+            (Path(d) / name / "device" / "device").write_text(device + "\n")
+        assert real(d), "nothing to be read: the setting stands"
+        card("card0", "0x1002", "0x13c0")
+        card("card0-DP-1", "0x1002", "0x7550")
+        assert not real(d), "an older card"
+        card("card1", "0x10de", "0x7550")
+        assert not real(d), "another maker's"
+        card("card2", "0x1002", "0x7590")
+        assert real(d)
+    can_fsr4 = lambda: False
+    older = launch_env(Settings(upscaler="fsr", fsr4=True))
+    assert older["VICTORY_FSR_VERSION"] == "3" and "PROTON_FSR4_UPGRADE" not in older, older
+    can_fsr4 = lambda: True
     assert "VICTORY_FSR_VERSION" not in launch_env(Settings(upscaler="game"))
     assert s70["VICTORY_FRAME_INTERVAL_MS"] == "16.667" and "CONSOLE" not in s70 and "VICTORY_WINDOW_PLAIN" not in s70, s70
     assert s70["RT"] == "1", s70

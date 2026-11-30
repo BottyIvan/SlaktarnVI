@@ -1,4 +1,4 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
+//! The run's numbers on the picture (`VICTORY_PANEL=1`; off by
 //! default; F3 shows and hides it while our window has the focus): white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F3, VK_F4};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F3;
 
 use super::dots::{BOX, CELL, GLYPH, NAME, RATE, VALUE, card_buffer, colours, copy_box, expanded, key_pressed, put};
 use super::{Host, HostList, transition};
@@ -170,7 +170,6 @@ const COUNTERS: usize = 12;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -182,7 +181,7 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
+            0,
             crate::draw::drawn(),
             crate::framegen::shown_total(),
         ])
@@ -298,7 +297,7 @@ fn pc_memory() -> (u64, u64) {
 /// frames, where it runs): the log has the real one beside it, as before.
 fn text(c: &[f64; COUNTERS], ms: f64, rates: [(f64, f64, f64); 2], busy: f64, host: &Host) -> Vec<Row> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = crate::copystat::process_memory();
+    let (_, private) = super::process_memory();
     let [budget, used, ..] = host.video_memory().unwrap_or_default();
     let (pc_used, pc_all) = pc_memory();
     let idle = (c[1] / 1e3).min(ms);
@@ -455,9 +454,12 @@ impl Panel {
         // F4 (with `VICTORY_CAPTURE`): the next frame saved and listed, as
         // `VICTORY_CAPTURE_FRAMES` would (its targets too, with
         // `VICTORY_DUMP_TARGETS`): what is on the screen when it is seen.
-        static F4: AtomicBool = AtomicBool::new(false);
-        if key_pressed(VK_F4, &F4) {
-            crate::capture::ask(crate::queue::presented() + 2);
+        #[cfg(feature = "diagnostics")]
+        {
+            static F4: AtomicBool = AtomicBool::new(false);
+            if key_pressed(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4, &F4) {
+                crate::capture::ask(crate::queue::presented() + 2);
+            }
         }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
@@ -509,12 +511,12 @@ impl Panel {
             return;
         }
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let changed = std::mem::take(&mut self.changed);
         if !self.failed {
             self.failed = !Self::onto(&mut self.buffers, &self.lines, changed, host, list, back, (width, height), format);
         }
-        #[cfg(feature = "diagnostics")]
         if !self.over_failed
             && let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height])
         {

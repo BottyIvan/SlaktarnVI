@@ -391,11 +391,8 @@ fn drawn(title: &str, rows: &[Entry], form: Form, room: (u32, u32), panel: (u32,
 }
 
 /// What the numbers' panel takes of a picture that high, in pixels.
-fn panel(_height: u32) -> (u32, u32) {
-    #[cfg(feature = "diagnostics")]
-    return super::panel::taken(_height);
-    #[cfg(not(feature = "diagnostics"))]
-    (0, 0)
+fn panel(height: u32) -> (u32, u32) {
+    super::panel::taken(height)
 }
 
 /// What a box was made for: the picture's size and format, what is shown and
@@ -851,6 +848,8 @@ mod tests {
     #[test]
     fn the_guide_is_drawn_on_the_card() {
         let Some(host) = card() else { return };
+        // (What waits for the UI layer is one for all tests.)
+        let _alone = crate::framegen::tests::alone();
         for size in [(1280, 720), (1920, 1080), (2560, 1440)] {
             walk(host, size, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap_or_else(|e| panic!("{size:?}: {e}"));
         }
@@ -880,6 +879,8 @@ mod tests {
     #[test]
     fn planted_mistakes_are_found_on_the_card() {
         let Some(host) = card() else { return };
+        // (What waits for the UI layer is one for all tests.)
+        let _alone = crate::framegen::tests::alone();
         for plant in [Plant::Stale, Plant::Hidden, Plant::Corner, Plant::Shifted] {
             PLANTED.set(Some(plant));
             let found = walk(host, (1920, 1080), DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -893,6 +894,8 @@ mod tests {
     #[test]
     fn keys_are_the_brightest_on_the_card() {
         let Some(host) = card() else { return };
+        // (What waits for the UI layer is one for all tests.)
+        let _alone = crate::framegen::tests::alone();
         let guide = Guide::new();
         let now = Instant::now();
         guide.set("T", &[entry("I", "I", "I")], true);
@@ -1033,6 +1036,8 @@ mod tests {
     #[test]
     fn a_box_that_was_not_made_comes_later_on_the_card() {
         let Some(host) = card() else { return };
+        // (What waits for the UI layer is one for all tests.)
+        let _alone = crate::framegen::tests::alone();
         let (guide, size, now) = (Guide::new(), (1280, 720), Instant::now());
         let mut boxes = Boxes::default();
         guide.set("T", &some_rows(), false);
@@ -1051,6 +1056,8 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED};
         use windows::core::w;
         let Some(host) = card() else { return };
+        // (What waits for the UI layer is one for all tests.)
+        let _alone = crate::framegen::tests::alone();
         let (size, format) = ((1280, 720), DXGI_FORMAT_R8G8B8A8_UNORM);
         // SAFETY: a plain window of a class of the system's, not shown.
         let window = unsafe {
@@ -1126,6 +1133,8 @@ mod tests {
                     let (ui, _) = picture(host, &list, size, layer_format);
                     // SAFETY: an open list and a live texture.
                     unsafe { list.list.ResourceBarrier(&[transition(&ui, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
+                    // (The list has not run when this goes out of scope.)
+                    list.keep(&ui);
                     fg::keep_as_ui_layer(&host.device, &list, &ui, [size.0, size.1]);
                     crate::framegen::ui_layer_ahead([size.0, size.1]).expect("a layer waits")
                 } else {
