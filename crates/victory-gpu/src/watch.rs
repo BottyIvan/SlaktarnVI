@@ -183,11 +183,15 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+        let walk = |(from, to): (usize, usize)| {
+            let s = self.read(shard_of(from));
+            s.written.range(from..to).all(|(&p, &w)| each(p, w))
+        };
+        if watch_lean() && let Some(mut pieces) = pieces_of(first, last) {
+            return pieces.all(walk);
+        }
         match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
+            Some(pieces) => pieces.into_iter().all(walk),
             None => {
                 let mut all: Vec<(usize, u64)> = Vec::new();
                 for shard in 0..SHARDS {
@@ -243,14 +247,54 @@ impl Notes {
 /// `None` for a range of more pieces than is worth walking (then each part
 /// is looked at once).
 fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
-    if first >= last {
-        return Some(Vec::new());
-    }
-    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
-    if b - a >= 4 * SHARDS {
+    #[cfg(test)]
+    LISTS_IN_TEST.set(LISTS_IN_TEST.get() + 1);
+    Some(pieces_of(first, last)?.collect())
+}
+
+/// [`pieces`], none of them kept.
+fn pieces_of(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    // (An empty range has no piece: the one past its last is its first.)
+    let (a, b) = if first < last { (first >> SHARD_SHIFT, ((last - 1) >> SHARD_SHIFT) + 1) } else { (0, 0) };
+    if b - a > 4 * SHARDS {
         return None;
     }
-    Some((a..=b).map(|piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))).collect())
+    Some((a..b).map(move |piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))))
+}
+
+/// Whether a look at the journal ([`Notes::each`]) keeps no list of the
+/// pieces of its range, and [`nothing_new`] first looks whether the copy has
+/// every page at all (`VICTORY_WATCH_LEAN=1`, off by default; A/B-able by
+/// that name). After HexNomad23/victory-rdna4-0326 ba05097d by Jefry Local.
+///
+/// 27 ns of 94 a look on one thread, 16-20 of 145 with seven looking: for
+/// 8,078 looks a frame 0.21-0.22 ms on one thread, 0.13-0.16 of all seven's
+/// time, 0.02 of each. The last is the one to expect: a long run had 7,360
+/// of its 8,078 refreshes a frame on several threads. Too little (under 0.1)
+/// to be on, or for a run of its own. Of a look at a copy that lacks a page, 3-4 ns of 10 on
+/// one thread, 22-57 of 38-73 with seven (`bench_lean`).
+fn watch_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LEAN_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_WATCH_LEAN")) {
+            return crate::ab::on(bit);
+        }
+    }
+    *ON.get_or_init(|| std::env::var("VICTORY_WATCH_LEAN").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`watch_lean`], for what this thread does.
+    static LEAN_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Lists of pieces ([`pieces`]) asked for on this thread.
+    static LISTS_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Parts of [`Notes`] held ([`Notes::hold`]).
@@ -851,7 +895,13 @@ fn one_view(start: usize, end: usize) -> bool {
 
 /// One kernel call: the pages of `[first, last)` written since the last
 /// asking, in order, each once, with their written parts, and reset; `None`
-/// if the kernel refuses the range.
+/// if the kernel refuses the range. Unpatched Wine refuses one that runs past
+/// the end of its reservation, be it by the rest of the last 64 KiB (tested;
+/// Windows' rule is that the range lies in the reservation, and its run of
+/// the tests fits that); Wine with
+/// `keep/wine-placeholder-map-and-view-write-watch.patch` answers for what is
+/// there. The title's reservations logged so far are whole pages of 64 KiB;
+/// nothing makes them so, and one that is not is hashed or copied whole.
 fn kernel_once(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -1752,8 +1802,29 @@ pub(crate) fn known(start: usize, end: usize) -> bool {
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    nothing_new_of((first, last), base, copied, ranged, || published(start, end), journal)
+}
+
+/// [`nothing_new`] of pages `[first, last)`: `published`, whether their
+/// blocks are known by their bits, `journal`, the journal.
+fn nothing_new_of<J: std::ops::Deref<Target = Journal>>(
+    (first, last): (usize, usize),
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+    published: impl FnOnce() -> bool,
+    journal: impl FnOnce() -> J,
+) -> bool {
+    let of_copy = || first.checked_sub(base).and_then(|from| copied.get(from..last - base));
+    let has_all = |taken: &[u64]| ranged != 0 || taken.iter().all(|&at| at != 0);
+    let lean = watch_lean();
+    // Pages the copy never took: whatever the bits and the journal say, the
+    // answer is no.
+    if lean && !of_copy().is_some_and(has_all) {
+        return false;
+    }
     // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
+    let known = published();
     #[cfg(feature = "diagnostics")]
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
@@ -1762,11 +1833,10 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if !known && !j.ahead.holds(first, last) {
         return false;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+    let Some(taken) = of_copy() else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    (lean || has_all(taken)) && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -6885,6 +6955,9 @@ mod port7_tests {
         assert_eq!(shards_of(5, 5 + SHARDS * P), u64::MAX);
         assert_eq!(pieces(P - 2, 2 * P + 3), Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)]));
         assert_eq!(pieces(0, 1 << 40), None);
+        assert_eq!(pieces(P - 1, 4 * SHARDS * P).map(|p| p.len()), Some(4 * SHARDS));
+        assert_eq!(pieces(P - 1, 4 * SHARDS * P + 1), None);
+        assert_eq!((pieces(5, 5), pieces(6, 5)), (Some(vec![]), Some(vec![])));
         let notes = Notes::new();
         let mut want: BTreeMap<usize, u64> = BTreeMap::new();
         let mut seed = 7;
@@ -6904,6 +6977,202 @@ mod port7_tests {
         // The whole space: each part once.
         assert_eq!(notes.range(0, usize::MAX / 2), want.iter().map(|(&p, &w)| (p, w)).collect::<Vec<_>>());
         assert_eq!(notes.hold(u64::MAX, false).range(0, usize::MAX / 2).len(), want.len());
+    }
+
+    /// [`watch_lean`] on this thread.
+    fn lean<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        LEAN_IN_TEST.set(Some(on));
+        let out = f();
+        LEAN_IN_TEST.set(None);
+        out
+    }
+
+    /// With no list of pieces kept (and none is, where the range is walked by
+    /// pieces), a range's notes are walked as with one: the same notes, in
+    /// page order, until the walker says no; over one
+    /// page, several parts, the most pieces walked and one more, empty
+    /// ranges and ones that end before they begin.
+    #[test]
+    fn the_lean_walk_is_the_walk() {
+        const P: usize = 1 << SHARD_SHIFT;
+        let most = 4 * SHARDS * P;
+        let mut notes = Notes::new();
+        let mut want: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut seed = 21;
+        for n in 1..6000u64 {
+            let page = rng(&mut seed, 2 * most);
+            notes.note(page, WHOLE, n);
+            want.insert(page, n);
+        }
+        let mut ranges = vec![(0, 0), (9, 3), (7 * P, 7 * P), (P - 1, P), (P, P + 1), (P - 1, P + 1), (0, usize::MAX / 2)];
+        for k in [0, 1, P - 1] {
+            ranges.extend([(k, k + most - P), (k, k + most - 1), (k, k + most), (k, k + most + 1), (k, k + most + P)]);
+        }
+        ranges.extend(want.keys().take(50).map(|&p| (p, p + 1)));
+        for n in 0..3000 {
+            let first = rng(&mut seed, 2 * most);
+            ranges.push((first, first + rng(&mut seed, [3, 20, 3 * P, 2 * most][n % 4])));
+        }
+        for (first, last) in ranges {
+            let expected: Vec<(usize, u64)> = if first < last { want.range(first..last).map(|(&p, &w)| (p, w)).collect() } else { Vec::new() };
+            for stop in [usize::MAX, 0, rng(&mut seed, expected.len() + 1)] {
+                let mut walks = [false, true].map(|on| {
+                    lean(on, || {
+                        let mut seen = Vec::new();
+                        let lists = LISTS_IN_TEST.get();
+                        let all = notes.each(first, last, |p, w| {
+                            seen.push((p, w));
+                            seen.len() <= stop
+                        });
+                        let by_pieces = pieces_of(first, last).is_some();
+                        assert_eq!(LISTS_IN_TEST.get() - lists, usize::from(!on || !by_pieces), "{first}..{last}, lean {on}");
+                        (all, seen)
+                    })
+                });
+                assert_eq!(walks[0], walks[1], "{first}..{last}, no after {stop}");
+                assert_eq!(walks[1].0, expected.len() <= stop, "{first}..{last}, no after {stop}");
+                walks[1].1.truncate(stop.saturating_add(1));
+                assert_eq!(walks[1].1, expected[..expected.len().min(stop.saturating_add(1))], "{first}..{last}");
+            }
+        }
+    }
+
+    /// What [`nothing_new`] answered before [`watch_lean`].
+    fn nothing_new_before((first, last): (usize, usize), base: usize, copied: &[u64], ranged: u64, published: bool, j: &Journal) -> bool {
+        if !published && !j.ahead.holds(first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0)) && j.notes.range(first, last).into_iter().all(|(page, write)| write <= taken[page - first].max(ranged))
+    }
+
+    fn random_notes(seed: &mut u64, from: usize, pages: usize, most: usize) -> Journal {
+        let mut j = Journal { notes: Notes::new(), ahead: Ahead::new(), ahead_asked: 0, kept: false };
+        for _ in 0..rng(seed, most + 1) {
+            let (page, at) = (from + rng(seed, pages), 1 + rng(seed, 20) as u64);
+            j.notes.note(page, WHOLE, at);
+        }
+        let ranges = (0..rng(seed, 4))
+            .map(|_| {
+                let first = from + rng(seed, pages);
+                (first, first + rng(seed, pages))
+            })
+            .collect();
+        j.ahead.set(ranges);
+        j
+    }
+
+    /// Over random copies and journals every answer is the one before, with
+    /// the switch and without: with it the bits and the journal are not
+    /// looked at for a copy that lacks a page, whose answer is no.
+    #[test]
+    fn nothing_new_answers_the_same_lean() {
+        // (Over the end of a part.)
+        const FROM: usize = (1 << SHARD_SHIFT) - 20;
+        let mut seed = 5;
+        // Answers yes, no; looks not made.
+        let (mut answers, mut early) = ([0; 2], 0);
+        for _ in 0..60_000 {
+            let j = random_notes(&mut seed, FROM, 40, 12);
+            let base = FROM + rng(&mut seed, 6);
+            let holes = rng(&mut seed, 3) == 0;
+            let copied: Vec<u64> = (0..rng(&mut seed, 40))
+                .map(|_| if holes && rng(&mut seed, 8) == 0 { 0 } else { 8 + rng(&mut seed, 20) as u64 })
+                .collect();
+            // (Some outside the copy.)
+            let first = FROM + rng(&mut seed, 40);
+            let last = first + rng(&mut seed, 12);
+            let ranged = if rng(&mut seed, 3) == 0 { rng(&mut seed, 25) as u64 } else { 0 };
+            let published = rng(&mut seed, 2) == 0;
+            let before = nothing_new_before((first, last), base, &copied, ranged, published, &j);
+            for on in [false, true] {
+                let looked = std::cell::Cell::new(0);
+                let asked = || {
+                    looked.set(looked.get() + 1);
+                    published
+                };
+                let journal = || {
+                    looked.set(looked.get() + 1);
+                    &j
+                };
+                let now = lean(on, || nothing_new_of((first, last), base, &copied, ranged, asked, journal));
+                assert_eq!(now, before, "lean {on}: {first}..{last} of {base} {copied:?}, {ranged}, {published}");
+                assert!(on || looked.get() == 2);
+                if looked.get() == 0 {
+                    early += 1;
+                }
+            }
+            answers[usize::from(before)] += 1;
+        }
+        assert!(answers.iter().all(|&n| n > 3000) && early > 3000, "{answers:?} {early}");
+    }
+
+    /// What looks cost with the switch and without, per look and for as many
+    /// as a frame has (8,078, of which 6,974 walk the journal to the end;
+    /// here all do, or none); ranges of about 5 pages (a frame's are 2,374 MB
+    /// in all), on one thread and on 7.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_lean() {
+        const PAGES: usize = 160_000;
+        const LOOKS: usize = 8078;
+        let mut seed = 9;
+        let mut j = Journal { notes: Notes::new(), ahead: Ahead::new(), ahead_asked: 0, kept: false };
+        for _ in 0..40_000 {
+            let page = rng(&mut seed, PAGES);
+            j.notes.note(page, WHOLE, 5);
+        }
+        j.ahead.set((0..400).map(|k| (k * PAGES / 400, (k + 1) * PAGES / 400 + 100)).collect());
+        let looks: Vec<(usize, Vec<u64>, Vec<u64>)> = (0..LOOKS)
+            .map(|_| {
+                let n = 1 + rng(&mut seed, 9);
+                let mut holed = vec![9; n];
+                holed[rng(&mut seed, n)] = 0;
+                (rng(&mut seed, PAGES - 20), vec![9; n], holed)
+            })
+            .collect();
+        let j = RwLock::new(j);
+        for threads in [1usize, 7] {
+            for what in ["all copied", "one page never copied"] {
+                let mut times = [Vec::new(), Vec::new()];
+                for round in 0..400 {
+                    let on = round % 2 == 1;
+                    let spent: u64 = std::thread::scope(|s| {
+                        let (looks, j) = (&looks, &j);
+                        let all: Vec<_> = (0..threads)
+                            .map(|t| {
+                                s.spawn(move || {
+                                    lean(on, || {
+                                        let began = std::time::Instant::now();
+                                        for (first, copied, holed) in looks[t..].iter().step_by(threads) {
+                                            let of = if what == "all copied" { copied } else { holed };
+                                            let same = nothing_new_of((*first, first + of.len()), *first, of, 0, || true, || j.read().unwrap());
+                                            assert_eq!(std::hint::black_box(same), what == "all copied");
+                                        }
+                                        began.elapsed().as_nanos() as u64
+                                    })
+                                })
+                            })
+                            .collect();
+                        all.into_iter().map(|t| t.join().unwrap()).sum()
+                    });
+                    times[usize::from(on)].push(spent as f64 / LOOKS as f64);
+                }
+                let [old, new] = times.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                });
+                println!(
+                    "{what}, {threads} threads: {old:.1} ns a look before, {new:.1} lean; {LOOKS} looks {:.3} ms of all threads before, {:.3} lean; a thread {:.3} / {:.3}",
+                    old * LOOKS as f64 / 1e6,
+                    new * LOOKS as f64 / 1e6,
+                    old * LOOKS as f64 / 1e6 / threads as f64,
+                    new * LOOKS as f64 / 1e6 / threads as f64
+                );
+            }
+        }
     }
 
     /// Noted out of order (shared noters' numbers may come in any order): a

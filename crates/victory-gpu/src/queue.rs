@@ -953,7 +953,7 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if frame.is_power_of_two() {
+    if frame.is_power_of_two() || frame.is_multiple_of(256) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {

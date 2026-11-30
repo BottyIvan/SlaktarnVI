@@ -2832,10 +2832,14 @@ mod held_tests {
             return;
         }
         let len = crate::resource::placed_bytes(&DESC).unwrap() as usize;
+        // Whole pages of 64 KiB, as the title's reservations logged so far:
+        // the texture ends within one (0x156000 bytes), and the write-watch
+        // need not answer past a reservation's end (see `watch::kernel_once`).
+        let room = len.next_multiple_of(crate::watch::PAGE);
         // SAFETY: memory of our own that stays.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }.cast::<u8>();
+        let at = unsafe { VirtualAlloc(std::ptr::null(), room, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }.cast::<u8>();
         assert!(!at.is_null());
-        crate::watch::title_memory_made_anew(at as usize, len);
+        crate::watch::title_memory_made_anew(at as usize, room);
         // SAFETY: as above.
         unsafe { (0..len).for_each(|i| at.add(i).write((i * 13 + i / 509) as u8 | 1)) };
         let texture = crate::resource::texture_at(at as u64, &DESC).unwrap();

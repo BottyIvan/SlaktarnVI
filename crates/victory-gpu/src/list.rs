@@ -214,7 +214,11 @@ impl Detached {
     /// fps (session 7900-play, 2026-11-27).
     pub(crate) fn release_tables(&mut self) {
         if early_tables() {
-            self._state.tables_done();
+            if tables_once() {
+                self._state.slots_done();
+            } else {
+                self._state.tables_done();
+            }
         }
     }
 
@@ -230,6 +234,13 @@ impl Detached {
 #[cfg(windows)]
 fn early_tables() -> bool {
     crate::toggled!("VICTORY_EARLY_TABLES")
+}
+
+/// Dynamic slots of lists that ran go back many at a time (on unless
+/// `VICTORY_TABLES_ONCE=0`: table by table, each behind the allocator's lock).
+#[cfg(windows)]
+fn tables_once() -> bool {
+    crate::toggled!("VICTORY_TABLES_ONCE")
 }
 
 /// A host list that has run and waits to be used again, and the bytes of

@@ -32,6 +32,7 @@ BASE = HERE.parent  # the folder with run-7900.sh, game/, the Proton copy
 STORE = (Path(os.environ.get("VALHALLA_HOME") or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "valhalla")
          if (BASE.parent / ".victory-root").exists() else BASE)
 SETTINGS_FILE = STORE / "victory-data" / "launcher.json"
+KEYS_FILE = STORE / "keys.txt"  # the user's own keys, if there are any
 LOG_FILE = BASE / "valhalla.log"
 # The program: bin/ in a package, else this tree's build.
 EXE = next((p for p in (BASE / "bin" / "valhalla.exe",
@@ -56,7 +57,7 @@ def shaders_prepared() -> bool:
 def key_art(game_dir: Path) -> list[Path]:
     return [game_dir / "xbs_splash.png", game_dir / "xbs_logo_480.png"]
 
-RESOLUTIONS = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"]
+RESOLUTIONS = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"]
 # Name, render scale (of the output) for AMD FSR.
 FSR_QUALITY = [
     ("Native AA", 1.0),
@@ -69,6 +70,25 @@ FSR_QUALITY = [
 # on the console. (16 ms ticks put 30 fps video on a 2-2-2-3 tick cadence:
 # Bink's logo video juddered, 2026-11-26.)
 FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), ("Unlimited", "0")]
+
+
+# Name, VICTORY_KEY_GUIDE: the box on the screen that names the keys.
+# (The layout's name: the keys mean other things on foot and in a vehicle.)
+KEY_GUIDE = [("Layout name at changes", "layout"), ("Only with F1", "0"), ("Always on", "always")]
+
+# The keys in short (docs/keyboard-mouse.md has all of them).
+KEY_LIST = [
+    ("Mouse", "Click into the game's window to hold the mouse. Esc, Alt+Tab or F2 frees it."),
+    ("On foot", "W A S D move · Shift run · Space jump · Ctrl crouch · Q cover · R reload · "
+                "Tab weapon wheel (hold) · E pick up · F interact, enter · G throw · left mouse fire · "
+                "right mouse aim"),
+    ("Vehicle", "W accelerate · S brake, reverse · A D steer · Space handbrake · Shift boost · Ctrl or H horn · "
+                "F leave"),
+    ("Both", "C look behind · P phone, out and away · M map (wheel zooms, click marks) · Esc pause · Page Up and Down mouse sensitivity · Z radar · 1 2 3 4 or arrows D-pad · Enter accept · "
+             "Backspace back"),
+    ("Layout", "F changes between on foot and vehicle. Caps Lock changes it by hand when it guessed wrong."),
+    ("F1", "The settings menu in the game: mouse sliders and every key. F1 or Esc closes it."),
+]
 
 
 @dataclass
@@ -91,6 +111,12 @@ class Settings:
     skip_intro: bool = True
     f4_capture: bool = False  # F4 saves the next frame (for bug reports)
     hw_log: bool = True
+    keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
+    mouse_sens: float = 1.0
+    mouse_sens_y: float = 1.0  # up and down, on top of mouse_sens
+    mouse_aim: float = 1.0  # while aiming, on top
+    mouse_invert_y: bool = False
+    key_guide: str = KEY_GUIDE[0][0]  # the keys on the screen (KEY_GUIDE)
     game_dir: str = ""  # the game's folder (its own files); empty: game/ beside Valhalla
 
     def game_path(self) -> Path:
@@ -146,6 +172,11 @@ def apply_preset(s: Settings, name: str) -> Settings:
     return s
 
 
+def mouse_range(v: float) -> float:
+    """A mouse sensitivity within the sliders' range."""
+    return min(5.0, max(0.2, v))
+
+
 def windows_path(p: Path) -> str:
     """The Wine drive Z: path of a Linux path."""
     return "Z:" + str(p).replace("/", "\\")
@@ -166,6 +197,16 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_CARD_BUFFERS_MIN_KB": "64",
         "GAME_DIR": str(s.game_path()),
     }
+    if s.keyboard_mouse:
+        env["VICTORY_KBM"] = "1"
+        env["VICTORY_KBM_FILE"] = windows_path(KEYS_FILE)
+        env["VICTORY_MOUSE_SENS"] = f"{mouse_range(s.mouse_sens):g}"
+        env["VICTORY_MOUSE_SENS_Y"] = f"{mouse_range(s.mouse_sens_y):g}"
+        env["VICTORY_MOUSE_AIM"] = f"{mouse_range(s.mouse_aim):g}"
+        env["VICTORY_MOUSE_INVERT_Y"] = "1" if s.mouse_invert_y else "0"
+        env["VICTORY_KEY_GUIDE"] = dict(KEY_GUIDE).get(s.key_guide, KEY_GUIDE[0][1])
+    else:
+        env["VICTORY_KBM"] = "0"
     if s.console == "series-s":
         env["CONSOLE"] = "series-s"
     if s.upscaler == "fsr":
@@ -573,7 +614,7 @@ def run_window() -> int:
             bar.addSpacing(34)
             self.stack = QStackedWidget()
             self.nav = QButtonGroup(self)
-            for i, name in enumerate(["PLAY", "GRAPHICS", "PERFORMANCE", "SYSTEM", "TOOLS"]):
+            for i, name in enumerate(["PLAY", "GRAPHICS", "PERFORMANCE", "SYSTEM", "TOOLS", "CONTROLS"]):
                 b = QPushButton(name)
                 b.setObjectName("nav")
                 b.setCheckable(True)
@@ -594,6 +635,7 @@ def run_window() -> int:
             self.build_performance()
             self.build_system()
             self.build_tools()
+            self.build_controls()
 
             self.nav.button(0).setChecked(True)
             self.show_settings()
@@ -679,7 +721,7 @@ def run_window() -> int:
             self.fsr_quality = QComboBox()
             for name, scale in FSR_QUALITY:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
-            rows.add("FSR quality", "The share of the output the game renders before upscaling.", self.fsr_quality)
+            rows.add("FSR quality", "The share of the output the game renders before upscaling. Ultra Performance gives a third at 3840x2160, 38% at 2560x1440 and 50% below that.", self.fsr_quality)
             self.fsr4 = Toggle()
             rows.add("FSR 4", "Machine-learning upscaling on Radeon RX 9000 cards.", self.fsr4)
             self.frame_generation = Toggle()
@@ -798,17 +840,57 @@ def run_window() -> int:
             v.addWidget(self.console_out, 1)
             self.stack.addWidget(area)
 
+        def build_controls(self) -> None:
+            area, v = page("Controls", "A connected controller works as before. "
+                           "Changes apply the next time the game starts.")
+            rows = group(v, "Keyboard and mouse")
+            self.keyboard_mouse = Toggle()
+            rows.add("Play with keyboard and mouse", "The game sees them as a controller.", self.keyboard_mouse)
+
+            def slider() -> tuple[QWidget, QSlider, QLabel]:
+                cell = QWidget()
+                h = QHBoxLayout(cell)
+                h.setContentsMargins(0, 0, 0, 0)
+                bar = QSlider(Qt.Horizontal)
+                bar.setRange(20, 500)
+                bar.setFixedWidth(150)
+                value = label("", "rowdesc")
+                value.setFixedWidth(34)
+                h.addWidget(bar)
+                h.addWidget(value)
+                return cell, bar, value
+
+            cell, self.mouse_sens, self.mouse_sens_label = slider()
+            rows.add("Mouse sensitivity", "How far the view turns. Lower for mice with a high DPI.", cell)
+            cell, self.mouse_sens_y, self.mouse_sens_y_label = slider()
+            rows.add("Vertical sensitivity", "Up and down, on top of the mouse sensitivity.", cell)
+            cell, self.mouse_aim, self.mouse_aim_label = slider()
+            rows.add("Aim sensitivity", "On top while the aim button (right mouse) is held.", cell)
+            self.mouse_invert_y = Toggle()
+            rows.add("Invert up and down", "Mouse up looks down.", self.mouse_invert_y)
+            rows = group(v, "Keys")
+            self.key_guide = QComboBox()
+            self.key_guide.addItems([name for name, _ in KEY_GUIDE])
+            rows.add("Key guide", "Names the keys in the lower right corner. F1 shows or hides it. The layout (on foot, vehicle) is named for 4 s when it changes.", self.key_guide)
+            for what, keys in KEY_LIST:
+                rows.add(what, keys, QWidget())
+            rows.add("Your own keys", f"Change keys in {KEYS_FILE} (how: docs/keyboard-mouse.md).", QWidget())
+            v.addStretch(1)
+            self.stack.addWidget(area)
+
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
-                    self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log]
+                    self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
+                    self.keyboard_mouse, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles() + [self.series_x, self.series_s]:
                 w.toggled.connect(self.changed)
-            self.ambient.valueChanged.connect(self.changed)
+            for w in (self.ambient, self.mouse_sens, self.mouse_sens_y, self.mouse_aim):
+                w.valueChanged.connect(self.changed)
             self.pipeline_wait.valueChanged.connect(self.changed)
 
         def show_settings(self) -> None:
@@ -831,6 +913,12 @@ def run_window() -> int:
             self.skip_intro.setChecked(s.skip_intro)
             self.f4_capture.setChecked(s.f4_capture)
             self.hw_log.setChecked(s.hw_log)
+            self.keyboard_mouse.setChecked(s.keyboard_mouse)
+            self.mouse_sens.setValue(int(round(s.mouse_sens * 100)))
+            self.mouse_sens_y.setValue(int(round(s.mouse_sens_y * 100)))
+            self.mouse_aim.setValue(int(round(s.mouse_aim * 100)))
+            self.mouse_invert_y.setChecked(s.mouse_invert_y)
+            self.key_guide.setCurrentIndex(max(0, self.key_guide.findText(s.key_guide)))
             for b in self.preset_buttons.buttons():
                 b.setChecked(b.property("preset") == s.preset)
             self.refresh()
@@ -855,6 +943,12 @@ def run_window() -> int:
             s.skip_intro = self.skip_intro.isChecked()
             s.f4_capture = self.f4_capture.isChecked()
             s.hw_log = self.hw_log.isChecked()
+            s.keyboard_mouse = self.keyboard_mouse.isChecked()
+            s.mouse_sens = self.mouse_sens.value() / 100
+            s.mouse_sens_y = self.mouse_sens_y.value() / 100
+            s.mouse_aim = self.mouse_aim.value() / 100
+            s.mouse_invert_y = self.mouse_invert_y.isChecked()
+            s.key_guide = self.key_guide.currentText()
 
         def refresh(self) -> None:
             s = self.s
@@ -862,6 +956,11 @@ def run_window() -> int:
             for w in (self.fsr_quality, self.fsr4, self.frame_generation):
                 w.setEnabled(fsr)
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
+            for bar, value in ((self.mouse_sens, self.mouse_sens_label), (self.mouse_sens_y, self.mouse_sens_y_label),
+                               (self.mouse_aim, self.mouse_aim_label)):
+                value.setText(f"{bar.value() / 100:.2f}")
+            for w in (self.mouse_sens, self.mouse_sens_y, self.mouse_aim, self.mouse_invert_y, self.key_guide):
+                w.setEnabled(self.keyboard_mouse.isChecked())
             up = f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
@@ -1048,16 +1147,36 @@ def selftest() -> int:
     assert "VICTORY_FSR_VERSION" not in launch_env(Settings(upscaler="game"))
     assert s70["VICTORY_FRAME_INTERVAL_MS"] == "16.667" and "CONSOLE" not in s70 and "VICTORY_WINDOW_PLAIN" not in s70, s70
     assert s70["RT"] == "1", s70
+    # Keyboard and mouse: on unless turned off, kept by presets, no preset's business.
+    keys = launch_env(Settings(mouse_sens=1.5, mouse_sens_y=0.8, mouse_aim=0.5, mouse_invert_y=True))
+    assert Settings().keyboard_mouse and keys["VICTORY_KBM"] == "1" and keys["VICTORY_MOUSE_SENS"] == "1.5", keys
+    assert keys["VICTORY_MOUSE_SENS_Y"] == "0.8" and keys["VICTORY_MOUSE_AIM"] == "0.5", keys
+    assert keys["VICTORY_MOUSE_INVERT_Y"] == "1" and keys["VICTORY_KBM_FILE"].endswith("\\keys.txt"), keys
+    assert launch_env(Settings(mouse_sens=99))["VICTORY_MOUSE_SENS"] == "5"
+    off = launch_env(Settings(keyboard_mouse=False))
+    assert off["VICTORY_KBM"] == "0" and not any(k.startswith("VICTORY_MOUSE") for k in off), off
+    # The key guide: the layout's name at its changes and F1 unless asked for; nothing without the keys.
+    assert keys["VICTORY_KEY_GUIDE"] == "layout" and "VICTORY_KEY_GUIDE" not in off
+    assert launch_env(Settings(key_guide="Always on"))["VICTORY_KEY_GUIDE"] == "always"
+    assert launch_env(Settings(key_guide="Only with F1"))["VICTORY_KEY_GUIDE"] == "0"
+    # (Settings saved with a name that is no more.)
+    assert launch_env(Settings(key_guide="F1 only"))["VICTORY_KEY_GUIDE"] == "layout"
+    for name in PRESETS:
+        assert apply_preset(Settings(key_guide="Always on"), name).key_guide == "Always on"
+        assert apply_preset(Settings(mouse_sens=2.0, keyboard_mouse=False), name).mouse_sens == 2.0
+        assert not apply_preset(Settings(keyboard_mouse=False), name).keyboard_mouse
     # Every variable any setting sets is read: by the runtime's sources, the
     # launch scripts, or Proton (the FSR 4 upgrade).
     every = Settings(upscaler="fsr", fsr4=True, frame_generation=True, console="series-s", ray_tracing=True,
                      safe_mode=True, low_memory=True, f4_capture=False, stats_overlay=False, skip_intro=False)
     names = set(launch_env(every)) | {"NO_HW_LOG", "VICTORY_CAPTURE", "VICTORY_DUMP_TARGETS"}
-    sources = [BASE / "run-7900.sh", BASE / "run-victory.sh"] + list((BASE / "victory7900" / "crates").rglob("*.rs")) \
-        + list((BASE / "victory7900" / "apps").rglob("*.rs"))
+    # (VALHALLA_SOURCE: another checkout, for a branch that is not merged yet.)
+    tree = Path(os.environ.get("VALHALLA_SOURCE") or BASE / "victory7900")
+    sources = [BASE / "run-7900.sh", BASE / "run-victory.sh"] + list((tree / "crates").rglob("*.rs")) \
+        + list((tree / "apps").rglob("*.rs"))
     text = "\n".join(p.read_text(errors="replace") for p in sources if p.exists())
     proton_read = {"FSR4_UPGRADE", "PROTON_FSR4_UPGRADE"}
-    if (BASE / "victory7900" / "crates").exists():  # (a package has no sources)
+    if (tree / "crates").exists():  # (a package has no sources)
         unread = sorted(n for n in names - proton_read if n not in text)
         assert not unread, f"set by the launcher, read nowhere: {unread}"
     assert "VICTORY_FRAME_INTERVAL_MS" in launch_env(Settings(frame_cap="Unlimited")) and \

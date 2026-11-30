@@ -28,6 +28,7 @@ const COPY_SOURCE: u32 = 0x800;
 
 /// Whether depth and motion are kept at the upscale.
 pub(super) fn kept() -> bool {
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FG_INPUTS_KEPT") {
         return on;
     }
@@ -254,5 +255,5 @@ impl Span {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 mod tests;

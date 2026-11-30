@@ -612,6 +612,36 @@ impl State {
         }
     }
 
+    /// The submission of a list taken from its title's list has run: its
+    /// dynamic slots go back, many at a time. What else it remembers of its
+    /// tables is dropped with it, by the thread that resets such lists, not
+    /// by the one that lands flights.
+    pub(crate) fn slots_done(&mut self) {
+        if self.tables_gone || crate::descriptor::host::reclaim_dynamic() {
+            return self.tables_done();
+        }
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(self.dynamic.len());
+        let mut of: Option<std::sync::Weak<crate::descriptor::host::HostHeap>> = None;
+        let give = |heap: Option<std::sync::Weak<crate::descriptor::host::HostHeap>>, ranges: &mut Vec<(u32, u32)>| {
+            if let Some(heap) = heap.and_then(|heap| heap.upgrade()) {
+                heap.release_many(ranges);
+            }
+            ranges.clear();
+        };
+        for (heap, first, n) in self.dynamic.drain(..) {
+            if of.as_ref().is_none_or(|of| !of.ptr_eq(&heap)) {
+                give(of.replace(heap), &mut ranges);
+            }
+            // (Made one after another, they mostly lie so.)
+            match ranges.last_mut() {
+                Some((from, len)) if *from + *len == first => *len += n,
+                _ => ranges.push((first, n)),
+            }
+        }
+        give(of, &mut ranges);
+        self.tables_gone = true;
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -3898,15 +3928,9 @@ impl State {
         }
     }
 
-    /// What a draw or dispatch runs, for the device-removed report
-    /// (diagnostics): the pipeline, then per stage the user data it gets
-    /// (with the view at that heap index, if one is), the host addresses
-    /// of its root views and the views its tables name.
-    #[cfg(feature = "diagnostics")]
     /// Frame generation: at a full-screen draw that lays the UI layer over
     /// the frame ([`crate::pipeline::host::HostPipeline::over`]), the target
     /// as it is before it ([`crate::framegen::keep_before_ui`]).
-    #[cfg(feature = "diagnostics")]
     fn keep_frame_before_ui(&self, list: &HostList) {
         const COPY_SOURCE: u32 = 0x800;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -3927,7 +3951,6 @@ impl State {
     /// Frame generation: the UI layer that draw lays over the frame goes to
     /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
     /// true if the draw is to be left out.
-    #[cfg(feature = "diagnostics")]
     fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
         const SHADER_READ: u32 = 0x40 | 0x80;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -4783,7 +4806,6 @@ impl State {
         out
     }
 
-    #[cfg(feature = "diagnostics")]
     fn record_framegen_camera(&self, list: &HostList) {
         if !crate::framegen::ml_enabled() {
             return;
@@ -4813,7 +4835,6 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        #[cfg(feature = "diagnostics")]
         if vertices == 3 && instances == 1 {
             self.keep_frame_before_ui(list);
             if self.ui_layer_to_proxy(list) {
@@ -4834,7 +4855,6 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }

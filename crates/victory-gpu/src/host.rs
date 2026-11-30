@@ -2763,17 +2763,17 @@ fn late_exact() -> bool {
 /// Frame generation's presents sent ahead as others are: under Wine
 /// unless `VICTORY_FG_SENT_AHEAD=0` (`=1` elsewhere), or as an A/B switch;
 /// diagnostics.
-#[cfg(feature = "diagnostics")]
 fn framegen_sent_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::ab::pick("VICTORY_FG_SENT_AHEAD")
-        .unwrap_or_else(|| {
-            *ON.get_or_init(|| match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
-                Ok("0") => false,
-                Ok("1") => true,
-                _ => crate::shadow::on_wine(),
-            })
-        })
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FG_SENT_AHEAD") {
+        return on;
+    }
+    *ON.get_or_init(|| match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::shadow::on_wine(),
+    })
 }
 
 pub(crate) fn late_free_present() -> bool {
@@ -4082,10 +4082,14 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
     });
+    #[cfg(feature = "diagnostics")]
+    let parts = phases::begin(line.line.len());
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
+    #[cfg(feature = "diagnostics")]
+    phases::end(parts, why == WHY_READ);
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
@@ -4138,6 +4142,8 @@ fn relay_worker() {
             let mut line = line();
             loop {
                 if line.line.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    phases::enter(phases::Phase::Idle);
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
@@ -4182,6 +4188,8 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err(target) => {
+                #[cfg(feature = "diagnostics")]
+                phases::enter(phases::Phase::Card);
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
@@ -4370,6 +4378,8 @@ fn late_line(frames: f64) {
         );
     }
     if relay() {
+        #[cfg(feature = "diagnostics")]
+        phases::report(frames);
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
             "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
@@ -4462,13 +4472,17 @@ mod alone;
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod dots;
 mod fronts;
 mod gather;
+pub(crate) mod guide;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub(crate) mod known;
 #[cfg(feature = "diagnostics")]
 mod panel;
+#[cfg(feature = "diagnostics")]
+pub use panel::panel_keys;
 mod place;
 pub(crate) mod rec;
 mod send;
@@ -4499,6 +4513,8 @@ pub(crate) mod upcheck;
 mod rtbench;
 #[cfg(test)]
 mod stockbench;
+#[cfg(feature = "diagnostics")]
+mod phases;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 mod stock;
@@ -5662,6 +5678,8 @@ impl Host {
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
+        #[cfg(feature = "diagnostics")]
+        phases::enter(phases::Phase::Fetch);
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
@@ -5717,6 +5735,8 @@ impl Host {
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
         let us = waiting.elapsed().as_micros() as u64;
+        #[cfg(feature = "diagnostics")]
+        phases::enter(phases::Phase::Merge);
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
@@ -5801,6 +5821,8 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        phases::enter(phases::Phase::Look);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         // What title memory holds where the fills of card steps read, before
         // anything of this landing goes in: their compare below comes after
@@ -5848,6 +5870,8 @@ impl Host {
                     }
                 });
                 stage.next("landing: copies in the PC's memory");
+                #[cfg(feature = "diagnostics")]
+                phases::enter(phases::Phase::Merge);
                 if let Some(put) = put.as_mut() {
                     for (from, to) in hand_back.pieces() {
                         put.wrote(from, to);
@@ -5873,6 +5897,8 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        #[cfg(feature = "diagnostics")]
+        phases::enter(phases::Phase::Rest);
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
@@ -5884,12 +5910,18 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    #[cfg(feature = "diagnostics")]
+                    phases::enter(phases::Phase::ReadBack);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
+                    #[cfg(feature = "diagnostics")]
+                    phases::enter(phases::Phase::Lists);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    phases::enter(phases::Phase::Steps);
                     if let Some(own) = flight.own {
                         // (What follows it in this landing was sent after it.)
                         own.landed(put.as_ref(), &flight.did, ahead, flight.number, items.as_slice());
@@ -5900,11 +5932,15 @@ impl Host {
                     // Nothing looks at what its prepare did any more.
                     card_steps::Prepared::landed(std::mem::take(&mut flight.did));
                     ahead = true;
+                    #[cfg(feature = "diagnostics")]
+                    phases::enter(phases::Phase::Lists);
                     // Its lists have run: their dynamic slots go back now.
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
                     landed.push((flight.lists, flight.order));
+                    #[cfg(feature = "diagnostics")]
+                    phases::enter(phases::Phase::Rest);
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -5966,6 +6002,8 @@ impl Host {
             // by the helper thread (they take locks a waiter may hold).
             *poke = true;
         }
+        #[cfg(feature = "diagnostics")]
+        phases::told();
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
     }
@@ -6704,7 +6742,6 @@ impl Host {
             list.cast().ok()
         };
         for (run, list) in runs.iter().enumerate() {
-            #[cfg(feature = "diagnostics")]
             crate::framegen::inputs::submitting(list);
             let at = run.checked_sub(usize::from(own.is_some())).filter(|_| record);
             let uploads = list.run_deferred(&mut batch, &air, at.map(|k| (&card_steps::UNDER_WAY, k)), |i| {
@@ -7682,7 +7719,6 @@ impl HostList {
 
     /// The states this list has `copy` in at its start and where it is now,
     /// if it names it.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn states_of(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<(u32, u32)> {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|(first, last, _)| (*first, *last))
@@ -7690,7 +7726,6 @@ impl HostList {
 
     /// As [`HostList::settle`], returning the barrier to record instead of
     /// recording it (frame generation batches its own).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn move_texture(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -10636,9 +10671,9 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    guide: guide::Boxes,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
-    #[cfg(feature = "diagnostics")]
     framegen: Option<crate::framegen::Presentation>,
 }
 
@@ -11065,10 +11100,7 @@ impl Meter {
         // 2026-11-27): with frame generation's frames, where it runs. The
         // log's line has the real rate and the draws, as before.
         static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        #[cfg(feature = "diagnostics")]
         let shown_now = crate::framegen::shown_total();
-        #[cfg(not(feature = "diagnostics"))]
-        let shown_now = 0u64;
         let shown = shown_now.saturating_sub(SHOWN.swap(shown_now, Ordering::Relaxed)) as f64;
         let rate = if shown > 0.0 { shown / (ms * frames / 1000.0) } else { fps };
         let _ = draws;
@@ -11182,7 +11214,6 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
             }
@@ -11246,7 +11277,6 @@ impl Host {
             // frame in a 9-minute A/B walk (2026-11-26, 4.5 minutes of it
             // sent ahead, without that crash). `VICTORY_FG_SENT_AHEAD=0`:
             // the one list again (or in `VICTORY_AB`).
-            #[cfg(feature = "diagnostics")]
             let read_now = read_now || (p.framegen.is_some() && !framegen_sent_ahead());
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
@@ -11259,7 +11289,6 @@ impl Host {
             } else {
                 None
             };
-            #[cfg(feature = "diagnostics")]
             if p.framegen.is_some() {
                 crate::framegen::inputs::empty_idle(&mut p.ahead, slot, FINISHED.load(Ordering::Acquire));
             }
@@ -11375,12 +11404,12 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             // Frame generation's HUD-less colour: the frame before the panel.
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.guide.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11403,13 +11432,10 @@ impl Host {
             }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
-            #[cfg(feature = "diagnostics")]
             let generated = match &mut p.framegen {
                 Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
                 None => false,
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let generated = false;
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -11437,11 +11463,9 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // The proxy paces generated frames against the display.
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.count_shown(&p.swap_chain);
             }
-            #[cfg(feature = "diagnostics")]
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -11475,6 +11499,16 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.presenter_on(hwnd, width, height, format)
+    }
+
+    fn presenter_on(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<Presenter> {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -11492,7 +11526,6 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            #[cfg(feature = "diagnostics")]
             let (swap_chain, framegen) = match crate::framegen::enabled()
                 .then(|| crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc))
                 .flatten()
@@ -11505,10 +11538,6 @@ impl Host {
                     None,
                 ),
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -11525,7 +11554,7 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
-                #[cfg(feature = "diagnostics")]
+                guide: guide::Boxes::default(),
                 framegen,
             })
         }

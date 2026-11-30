@@ -3174,6 +3174,27 @@ impl HostHeap {
         }
     }
 
+    /// As [`Self::release`] of each of `ranges`, not confirmed, with the
+    /// allocator's lock taken once for many of them.
+    pub(crate) fn release_many(&self, ranges: &[(u32, u32)]) {
+        for some in ranges.chunks(256) {
+            let mut given = 0;
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(first, n) in some {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    given += slots.iter().filter(|taken| **taken).count() as u32;
+                    slots.fill(false);
+                }
+            }
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn note_release_view(&self, index: u32, dimension: u8) {
         if let Some(slot) = self.release_views.get(index.wrapping_sub(self.count) as usize) {
             slot.store(dimension, std::sync::atomic::Ordering::Relaxed);
@@ -7857,6 +7878,31 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let release: extern "system" fn(crate::object::This) -> u32 = crate::object::slot(texture, 16);
         release(texture);
         assert_eq!(device_removed(), None);
+    }
+
+    /// Many ranges at once leave the allocator as one after another does:
+    /// what is free, what is taken, and what it gives next; also ranges that
+    /// end past its end, that are its neighbours and that are free already.
+    #[test]
+    fn many_ranges_go_back_as_one_by_one() {
+        let heaps = || Some((HostHeap::new(false, 4)?, HostHeap::new(false, 4)?));
+        let Some((one, many)) = heaps() else { return };
+        for heap in [&one, &many] {
+            assert_eq!(heap.dynamic(2000), Some(4));
+        }
+        let ranges: Vec<(u32, u32)> = (0..600).map(|i| (4 + i * 3, 1 + i % 3)).chain([(0, 2), (40, 5), (4 + one.dynamic - 2, 9)]).collect();
+        for &(first, n) in &ranges {
+            one.release(first, n, false);
+        }
+        many.release_many(&ranges);
+        let state = |heap: &HostHeap| {
+            let taken: Vec<bool> = heap.next.lock().unwrap().1.iter().copied().take(4000).collect();
+            (heap.free.load(std::sync::atomic::Ordering::Relaxed), taken)
+        };
+        assert!(state(&one) == state(&many));
+        for n in [1, 2, 3, 1, 7] {
+            assert_eq!(one.dynamic(n), many.dynamic(n));
+        }
     }
 
     #[test]

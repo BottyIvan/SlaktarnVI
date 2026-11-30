@@ -217,6 +217,7 @@ impl PacingTuning {
 /// Whether the proxy's threads wait on fence events instead of spinning
 /// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured; A/B-able).
 fn fence_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FG_FENCE_WAIT") {
         return on;
     }
@@ -531,6 +532,7 @@ impl Ahead {
 /// or as an A/B switch; off by default: the order it rests on is not proven).
 /// Off, they stay for a later present. The counters count either way.
 fn ui_drop() -> bool {
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FG_UI_DROP") {
         return on;
     }
@@ -1098,6 +1100,7 @@ impl Presentation {
         }
         // `VICTORY_AB=<s>,VICTORY_FIDELITYFX_FRAMEGEN`: generation off in
         // the A phases (the proxy still presents), for its cost in one run.
+        #[cfg(feature = "diagnostics")]
         if crate::ab::pick("VICTORY_FIDELITYFX_FRAMEGEN") == Some(false) {
             let _ = take_inputs();
             return self.not_generated(chain);
@@ -1334,7 +1337,7 @@ fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barrier
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1466,9 +1469,20 @@ mod tests {
     }
 
     /// The tests that use this module's statics, one at a time.
-    pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
         static ALONE: Mutex<()> = Mutex::new(());
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `from` as the title's UI layer, for tests of what is drawn onto it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_as_ui_layer(device: &ID3D12Device, list: &HostList, from: &ID3D12Resource, size: [u32; 2]) {
+        assert!(copy_layer(&UI_LAYER, UI_READ, device, list, from, size));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn no_ui_layer() {
+        *UI_LAYER.lock().unwrap() = None;
     }
 
     /// What the stand-in library was last told of a UI resource, and the
