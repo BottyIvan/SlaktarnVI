@@ -299,16 +299,24 @@ mod tests {
     use super::*;
 
     /// A texture of a kind copied back is left out where its layout cannot be
-    /// tiled (here the library's pick for a render target), before anything
+    /// tiled (here the library's pick for a render target, but for the one
+    /// whose addresses are known: the ocean's height map), before anything
     /// is recorded; each kind is said once.
     #[test]
     fn a_layout_that_cannot_be_tiled_is_not_copied_back() {
-        let made = |layout, flags| crate::resource::test_texture(256, 256, 41, layout, flags);
+        let made = |format, layout, flags| crate::resource::test_texture(256, 256, format, layout, flags);
         // The library's pick without and with the render target flag (4:
         // unordered access), linear, 64 KiB standard and its XOR form.
-        for (layout, flags, want) in [(0, 4, true), (0, 5, false), (1, 5, true), (0x109, 4, true), (0x119, 4, false)] {
-            let texture = made(layout, flags);
-            assert_eq!(wanted(texture), want, "layout {layout:#x} flags {flags}");
+        for (format, layout, flags, want) in [
+            (41, 0, 4, true),
+            (41, 0, 5, true),
+            (16, 0, 5, false),
+            (41, 1, 5, true),
+            (41, 0x109, 4, true),
+            (41, 0x119, 4, false),
+        ] {
+            let texture = made(format, layout, flags);
+            assert_eq!(wanted(texture), want, "format {format} layout {layout:#x} flags {flags}");
             assert_eq!(wanted(texture), want);
         }
         assert!(note_left_out([1, 2, 3, 4, 5]));

@@ -49,6 +49,19 @@ without ray tracing first, then with it.
 <details>
 <summary><b>What is new</b></summary>
 
+**2026-11-30, third update: picture fixes found in other forks** (not faster)
+- BC7 textures of one kind were read one step off: coloured specks (confetti) on faces and clothes.
+- Clothes' and faces' decorations are baked after the uploads they need (`VICTORY_THIN_BAKE`): against
+  blocks of coloured noise. Not yet seen in the scene where it showed.
+- The ocean's height map is in memory for the title to read, which is what boats float on
+  (`VICTORY_RENDER_XOR`); the terrain's page table is made in time (`VICTORY_UNORDERED_NOW_KB`).
+- Ray tracing (off in the presets): sizes and replaced structures are right
+  (`VICTORY_BVH_SIZE_COPY`, `VICTORY_BVH_KEEP_REPLACED`); not run here yet.
+- Off unless asked for: `VICTORY_PARTICLE_KNEE=0.012` softens bright dust in rooms,
+  `VICTORY_REHYDRATE_PREP=1` for ray tracing.
+- Release builds use thin link-time optimization and AVX2. They took the place of the plain build;
+  no difference in speed was measured.
+
 **2026-11-30, second update: starts that failed without a word**
 - **The launcher has logs** (Tools): its own and the game's, and "Copy a report" for a bug report.
   When the game does not start or ends by itself it says why.
@@ -402,6 +415,6 @@ through the checks in `.github/workflows`. More: [docs/architecture.md](docs/arc
 ## Credits and license
 
 GPL-3.0-or-later, as VIctory (see [LICENSE](LICENSE)). This fork builds on VIctory by Marvisak and takes
-changes from the forks of fxceless, DexNom, myokex, avatarmanz, Belobug, ivall, ReTerryDavis, HexNomad23
-and others, each noted where it is used in the code. Thank you to everyone who reports, measures and
+changes from the forks of fxceless, DexNom, myokex, avatarmanz, Belobug, ivall, ReTerryDavis, HexNomad23,
+fcompanies, MJ26gaming, borntofrag34, readmet3xt-lab, trustno1-coder and others, each noted where it is used in the code. Thank you to everyone who reports, measures and
 sends patches.

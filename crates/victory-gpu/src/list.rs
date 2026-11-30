@@ -906,6 +906,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     }
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
+    } else if crate::host::HostList::late_size_copy(to as usize, from as usize, len) {
+        list.defer_write(to, crate::queue::Written::From(from as u64), len);
     } else {
         list.defer_copy(to, from, len);
     }
