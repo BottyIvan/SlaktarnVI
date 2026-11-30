@@ -217,11 +217,11 @@ On in the launcher (**Controls**). **Click into the window** to hold the mouse; 
 
 | Ours | |
 |---|---|
-| **F1** | Settings menu: mouse sliders, invert, every key. Arrows or wheel choose, Enter changes, F1 or Esc closes |
+| **F1** | [Settings menu](#the-f1-menu): mouse and keys |
 | **F2** | Holds or frees the mouse |
 | **F3** | Numbers on the picture |
 | **Caps Lock** | Changes between the on foot and vehicle keys by hand |
-| **Page Up, Page Down** | Mouse sensitivity |
+| **Page Up, Page Down** | [Mouse sensitivity](#mouse-sensitivity) |
 
 | Key | On foot | In a vehicle |
 |---|---|---|
@@ -245,6 +245,52 @@ On in the launcher (**Controls**). **Click into the window** to hold the mouse; 
 | **1 2 3 4** | D-pad up, down, left, right | the same |
 | **Esc** | Pause | Pause |
 | **Enter, Backspace, arrows** | A, B, D-pad (menus) | the same |
+
+### The F1 menu
+
+Press **F1** while playing: a menu opens in the lower right corner.
+
+```text
+Settings, on foot
+>Mouse               Sensitivity [##--------] 100%
+ Mouse               Up and down [##--------] 100%
+ Mouse               While aiming [##--------] 100%
+ Mouse               Up looks down: no
+ Keys                All to the defaults
+ RT      LMB         Fire
+ LT      RMB         Aim
+ ...
+                     F1 or Esc closes, Caps Lock: layout
+```
+
+| In the menu | |
+|---|---|
+| **Choose a line** | Up and down arrows, or the mouse wheel |
+| **Move a slider** | Left and right arrows |
+| **Change a key** | Enter or a click, then press the new key, mouse button or wheel; Esc for no change |
+| **Invert** (up looks down) | Left, right or Enter |
+| **All keys to the defaults** | Enter, and Enter once more |
+| **The other layout** (on foot, vehicle) | Caps Lock |
+| **Close** | F1 or Esc |
+
+Changes count at once and are kept for the next start. A key that had another job is named in the last
+line. The title gets no keys and no mouse while the menu is open, but **it is not paused**, and a
+controller plays on. W A S D are changed in `keys.txt` alone; Esc, Enter, Backspace, the arrows, Caps Lock,
+F1 and F2 stay as they are.
+
+### Mouse sensitivity
+
+| Where | How |
+|---|---|
+| **While playing, quickest** | **Page Up** for more, **Page Down** for less, 10% a press; hold to slide. The value shows for 4 seconds |
+| **While playing, all of it** | **F1**: sensitivity, up and down, while aiming, invert |
+| **Before starting** | Launcher, **Controls**: sliders from 20% to 500% |
+
+The value in the game (10% to 500%, kept in `mouse.txt`) is **on top of** the launcher's: 200% there and
+150% here make 300%. If fast turns stay slow at a high value, raise the **camera speed in the title's own
+settings**: the title turns the view as with a pad's stick, and no faster than that.
+
+### The key file
 
 Some of these button meanings are **guesses**: the title knows only a pad. Change them with F1, or in
 `keys.txt` (changes count while it runs). All of it: [docs/keyboard-mouse.md](docs/keyboard-mouse.md).
