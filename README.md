@@ -176,10 +176,11 @@ flowchart LR
 - **Built on Linux:** `cargo xwin` makes the Windows program here; no Windows is needed.
 - **Proton:** the launcher takes `linux/proton-patched/` if it is there, else `PROTON=`, else Steam's
   Proton Experimental.
-- **The wineserver patch (recommended):** the console's memory tricks make thousands of memory views,
-  and Wine looks them up slowly. `linux/wineserver-view-tree.patch` finds them by address; without it
-  streaming is much slower. Build the `wineserver` of **your** Proton version with it, put that copy of
-  Proton in `linux/proton-patched/`, and leave Steam's own untouched.
+- **Two Proton patches** (the first is recommended), always on a copy in `linux/proton-patched/`, never on
+  Steam's own. The console's memory tricks make thousands of memory views, and Wine looks them up slowly:
+  `linux/wineserver-view-tree.patch` finds them by address, and without it streaming is much slower. The
+  second, for `ntdll.so`, fixes memory that Wine can lose for a moment. Steps and how to undo them:
+  **[docs/proton-patches.md](docs/proton-patches.md)**.
 - **Where things go:** caches, saves, the launcher's settings and the Proton prefix are in
   `~/.local/share/valhalla/` (`VALHALLA_HOME=` for another place), never in the source folder.
 - **FSR 4 under Proton:** Proton swaps the upscaler for FSR 4 (`PROTON_FSR4_UPGRADE`, set by the
@@ -301,7 +302,7 @@ Some of these button meanings are **guesses**: the title knows only a pad. Chang
 |---|---|
 | Sound, menus, **no picture**, with FSR | Update and build again: release builds before 2026-11-30 had this fault |
 | World black, log says `unrecognized compiler target` | The 10.0.x `d3dcompiler_47.dll` (step 2) |
-| Very slow while driving | The wineserver patch; ray tracing off |
+| Very slow while driving | The [wineserver patch](docs/proton-patches.md); ray tracing off |
 | Mouse stuck, or the wrong keys | Alt+Tab or F2; F1, then "All to the defaults"; Caps Lock for the other layout |
 | W fires on foot | The vehicle keys are in use: Caps Lock |
 | Something looks wrong | "Safe mode" in the launcher, and say whether it helps |
@@ -319,7 +320,7 @@ paths, which may hold your user name). **No game files or links to them, please.
 | Firmware | `linux-firmware 20261019` |
 | CPU | AMD Ryzen 7 9800X3D (8 cores) |
 | RAM | 32 GB (30 GB usable); about 22 GB are in use in all while it runs |
-| Proton | Proton Experimental `experimental-11.0-20261112`, with `linux/wineserver-view-tree.patch` |
+| Proton | Proton Experimental `experimental-11.0-20261112`, with both [patches](docs/proton-patches.md) |
 | Rust | 1.98.1 (`rust-toolchain.toml`), target `x86_64-pc-windows-msvc`, `cargo-xwin 0.24.1` |
 | Python | 3.14 with PySide6 6.12 (the launcher) |
 
