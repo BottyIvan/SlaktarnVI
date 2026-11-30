@@ -1114,7 +1114,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !gpu_only(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -1421,7 +1421,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let mut held_ahead = Ahead::new();
     held_ahead.set(std::mem::take(&mut ahead));
     for &(start, end) in ranges {
-        if start >= end || published(start, end) || refused_as_view(start, end) {
+        if start >= end || published(start, end) || refused_as_view(start, end) || gpu_only(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -1609,6 +1609,10 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    // Only the GPU uses it: watched, and never written by the title.
+    if gpu_only(start, end) {
+        return Some((next_asking(), Vec::new()));
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -1909,7 +1913,7 @@ pub(crate) fn light() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
 }
 
-/// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default; read here, and
+/// Renderer port #6 (on by default; `VICTORY_PORT_GUARD=0`: off; read here, and
 /// A/B-able in one run with `VICTORY_AB=<s>,VICTORY_PORT_GUARD`): the guards'
 /// one lock no longer makes the title's write faults, and the refreshes'
 /// looks at view memory, wait for one another.
@@ -1955,7 +1959,12 @@ pub(crate) fn port_guard() -> bool {
     }
     // Read here: the switch of renderer port #6.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
+    // (Tests keep it off unless they turn it on.)
+    *ON.get_or_init(|| match std::env::var("VICTORY_PORT_GUARD") {
+        Ok(v) if cfg!(test) => v.trim() == "1",
+        Ok(v) => v.trim() != "0",
+        Err(_) => !cfg!(test),
+    })
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes
@@ -2086,7 +2095,7 @@ pub(crate) fn port_guard_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "renderer port 6 (VICTORY_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
+        "renderer port 6 (VICTORY_PORT_GUARD=0: off) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
          refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}; \
          blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}",
         n[P6_FAULTS],
@@ -2440,6 +2449,8 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// and of its page's other views are waited for, in order: the block's state
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
+    #[cfg(feature = "diagnostics")]
+    pool_used(PoolUse::Fault, at, 1);
     let block = at / BLOCK;
     let began = std::time::Instant::now();
     if !port_guard() {
@@ -2745,6 +2756,121 @@ fn unguarded_within(first: usize, last: usize) -> Vec<(usize, usize)> {
 fn unguarded(block: usize) -> bool {
     let list = UNGUARDED.read().unwrap_or_else(|e| e.into_inner());
     !list.is_empty() && list.iter().any(|&(first, end)| (first..end).contains(&block))
+}
+
+/// Title memory the title reserved for its GPU alone ([`title_memory_gpu_only`]).
+static GPU_ONLY: Bits = Bits::new();
+/// Whether there is any: the hot paths' way out.
+static ANY_GPU_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Those ranges, for freeing them by their start.
+static GPU_ONLY_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Whether that memory is left to the GPU (`VICTORY_GPU_ONLY=1`; off by
+/// default): no guard, no asking, no refresh, snapshot, compare, fetch or
+/// landing for it, the host copy is all there is of it.
+///
+/// After ReTerryDavis/ReVIctory (main 925ac0a3, GPL-3.0, as this).
+fn gpu_only_on() -> bool {
+    #[cfg(test)]
+    if GPU_ONLY_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_ONLY"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GPU_ONLY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The title reserved `[at, at + len)` with the protection, kind and flags of
+/// its render-target aliasing pool, which only its GPU reads and writes.
+pub fn title_memory_gpu_only(at: usize, len: usize) {
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = len >> 20,
+        on = gpu_only_on(),
+        "title memory only the GPU uses (VICTORY_GPU_ONLY=1 leaves it to the GPU)"
+    );
+    // Whole blocks only: one shared with other memory stays watched.
+    for block in at.div_ceil(BLOCK)..at.saturating_add(len) / BLOCK {
+        GPU_ONLY.set(block);
+    }
+    GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
+    ANY_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether all of `[start, end)` is such memory, and left to the GPU.
+pub(crate) fn gpu_only(start: usize, end: usize) -> bool {
+    ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) && gpu_only_on() && GPU_ONLY.all(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// `[at, at + len)` was freed (`len` 0: the whole reservation at `at`).
+fn gpu_only_freed(at: usize, len: usize) {
+    if !ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut ranges = GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let len = if len == 0 { ranges.iter().find(|r| r.0 == at).map_or(0, |r| r.1) } else { len };
+    ranges.retain(|r| !(r.0 >= at && r.0 + r.1 <= at + len));
+    for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
+        GPU_ONLY.clear(block);
+    }
+}
+
+/// What touches that memory on the CPU (diagnostics, the switch on or off).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+pub(crate) enum PoolUse {
+    /// A write of the title's faulted at a guard there.
+    Fault,
+    /// The kernel writes it for the title (a file read in).
+    Kernel,
+    /// A title buffer copy done on the CPU reads it, writes it.
+    CopyFrom,
+    CopyTo,
+    /// A fill (constants) reads it.
+    Fill,
+    /// A texture is filled from it.
+    Texture,
+    /// A texture is read back into it.
+    Back,
+}
+
+#[cfg(feature = "diagnostics")]
+static POOL_USES: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 7] =
+    [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 7];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_used(what: PoolUse, at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 || !ANY_GPU_ONLY.load(Relaxed) || !GPU_ONLY.any(at / BLOCK, (at + len - 1) / BLOCK + 1) {
+        return;
+    }
+    POOL_USES[what as usize].1.fetch_add(len as u64, Relaxed);
+    if POOL_USES[what as usize].0.fetch_add(1, Relaxed) < 24 {
+        tracing::info!(what = what as usize, at = format_args!("{at:#x}"), len, "the GPU's own memory used on the CPU");
+    }
+}
+
+/// With the frame line: [`POOL_USES`] since the start, and the blocks there
+/// made read-only by us now.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_line() {
+    if !ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let of = |i: usize| {
+        let (n, bytes) = &POOL_USES[i];
+        format!("{} ({:.1} MB)", n.load(std::sync::atomic::Ordering::Relaxed), bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
+    };
+    tracing::info!(
+        on = gpu_only_on(),
+        "the GPU's own memory (VICTORY_GPU_ONLY), used on the CPU since the start: {} write faults of the title's, {} written by the kernel, \
+         title copies from it {}, into it {}, fills from it {}, textures filled from it {}, read back into it {}",
+        of(0), of(1), of(2), of(3), of(4), of(5), of(6)
+    );
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -3956,6 +4082,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    #[cfg(feature = "diagnostics")]
+    pool_used(PoolUse::Kernel, at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -4374,6 +4502,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    gpu_only_freed(at, len);
     if crate::host::known::watching() {
         // (A release names no length: the allocation's. Not found, all from
         // there on.)

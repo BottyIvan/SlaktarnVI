@@ -49,6 +49,24 @@ without ray tracing first, then with it.
 <details>
 <summary><b>What is new</b></summary>
 
+**2026-11-30, second update: starts that failed without a word**
+- **The launcher has logs** (Tools): its own and the game's, and "Copy a report" for a bug report.
+  When the game does not start or ends by itself it says why.
+- What is missing or wrong is named instead of a black screen or nothing: the game's folder, Proton
+  (now also found in Flatpak and Snap Steam and on other drives), the build, `d3dcompiler_47.dll`
+  missing or too old. One put there later replaces an old copy.
+- `GAME_EXE` is not needed any more: the executable is found by itself.
+- Without AMD's DLLs the title's own upscaler is used.
+- Settings that ruined the game are gone or mended: no Series S profile (the title stopped at its
+  start on some PCs), low memory mode, pipeline wait, 120 fps and unlimited caps; **ray tracing is off
+  in every preset** (it stays a switch); safe mode no longer stretches characters; "Skip the intro"
+  works in release builds. Settings you saved before are mended by themselves.
+- In generated frames the car is no longer painted on the road behind it (its shadow still can be).
+- Phone calls, TVs and other filtered sound are heard (after ReTerryDavis/ReVIctory and zeex64).
+- About 8 ms a frame less on the tested PC (title memory on the card, the render-target pool left
+  to the GPU, guards shared).
+- Windows: `scripts/play.ps1` writes a log of each run. Not tested here.
+
 **2026-11-30**
 - **FSR drew a black picture in release builds: fixed.** If you had sound and menus but no
   picture with FSR, update and build again.
@@ -125,24 +143,24 @@ the Windows SDK package on nuget.org.
 **4. Start the launcher**
 
 ```bash
-GAME_EXE=<the executable's name> ./linux/valhalla.sh
+./linux/valhalla.sh
 ```
 
-Choose the title's folder (anywhere outside this repository), choose a preset, **turn ray tracing
-off**, press Play. The first start after a new build is slow for some seconds: the driver builds
+Choose the title's folder (anywhere outside this repository), choose a preset, press Play. The first start after a new build is slow for some seconds: the driver builds
 its cache. Pipelines are recorded while you play, so "Prepare" has something to do after one session.
 
 ### Presets
 
 | Preset | Output | FSR | Frame generation | Settings | Ray tracing |
 |---|---|---|---|---|---|
-| **Low** | 1080p | 3.1 Performance | on | Series S, 30 fps cap | off |
+| **Low** | 1080p | 3.1 Performance | on | Series X, 30 fps cap | off |
 | **Medium** | 1080p | 4 Quality | off | Series X | off |
 | **High** | 1440p | 4 Quality | on | Series X | off |
-| **S70** | 1440p | 4 Quality | on | Series X; the tested one | **on**: turn it off |
+| **S70** | 1440p | 4 Quality | on | Series X; the tested one | off |
 | **Ultra** | 4K | 4 Quality | on | Series X | off |
 
-On cards that are not of the RX 9000 series, "4" is 3.1.
+On cards that are not of the RX 9000 series, "4" is 3.1. Each preset was run for two minutes in a
+release build on the tested PC (2026-11-30): 12 to 21 real fps, the picture right, no crash.
 
 ### Without the launcher
 
@@ -150,7 +168,7 @@ Run from anywhere; `linux/` finds the build by itself in `target/` (diag first, 
 `EXE=` names another):
 
 ```bash
-GAME_EXE=<the executable's name> OVERRIDE="RT=0 GAME_DIR=<its folder, without spaces>" ./linux/s70.sh
+OVERRIDE="GAME_DIR=<its folder, without spaces>" ./linux/s70.sh
 ```
 
 `linux/run-7900.sh` lists the switches it sets and the options for unattended runs (`SECS`,
@@ -300,15 +318,16 @@ Some of these button meanings are **guesses**: the title knows only a pad. Chang
 
 | What you see | Try |
 |---|---|
-| Sound, menus, **no picture**, with FSR | Update and build again: release builds before 2026-11-30 had this fault |
+| Sound, menus, **no picture**, with FSR | Update and build again: release builds before 2026-11-30 (3b5c751) had this fault |
+| It does not start | The launcher says why; also Tools, "The launcher's log" |
 | World black, log says `unrecognized compiler target` | The 10.0.x `d3dcompiler_47.dll` (step 2) |
 | Very slow while driving | The [wineserver patch](docs/proton-patches.md); ray tracing off |
 | Mouse stuck, or the wrong keys | Alt+Tab or F2; F1, then "All to the defaults"; Caps Lock for the other layout |
 | W fires on foot | The vehicle keys are in use: Caps Lock |
 | Something looks wrong | "Safe mode" in the launcher, and say whether it helps |
 
-Reports are welcome: card, processor, system, what you did, and the log (read it first: it holds
-paths, which may hold your user name). **No game files or links to them, please.**
+Reports are welcome: say what you did and add "Copy a report" from the launcher's Tools (read it
+first; your home folder's name is left out). The whole logs are in `~/.local/share/valhalla/logs`. **No game files or links to them, please.**
 
 ## Tested system
 

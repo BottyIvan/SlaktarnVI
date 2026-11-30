@@ -4807,7 +4807,7 @@ impl State {
     }
 
     fn record_framegen_camera(&self, list: &HostList) {
-        if !crate::framegen::ml_enabled() {
+        if !crate::framegen::camera_wanted() {
             return;
         }
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };

@@ -33,7 +33,9 @@ STORE = (Path(os.environ.get("VALHALLA_HOME") or Path(os.environ.get("XDG_DATA_H
          if (BASE.parent / ".victory-root").exists() else BASE)
 SETTINGS_FILE = STORE / "victory-data" / "launcher.json"
 KEYS_FILE = STORE / "keys.txt"  # the user's own keys, if there are any
-LOG_FILE = BASE / "valhalla.log"
+LOG_DIR = STORE / "logs"
+LOG_FILE = LOG_DIR / "valhalla.log"  # the game's (the run before: valhalla-previous.log)
+LAUNCHER_LOG = LOG_DIR / "launcher.log"  # this program's, with what the start scripts say
 # The program: bin/ in a package, else this tree's build.
 EXE = next((p for p in (BASE / "bin" / "valhalla.exe",
                         BASE / "target-7900" / "x86_64-pc-windows-msvc" / "diag" / "valhalla.exe",
@@ -41,10 +43,113 @@ EXE = next((p for p in (BASE / "bin" / "valhalla.exe",
                           for d in ("x86_64-pc-windows-msvc/diag", "x86_64-pc-windows-msvc/release", "diag", "release")))
             if p.exists()),
            BASE / "bin" / "valhalla.exe")
-GAME_EXE_NAME = os.environ.get("GAME_EXE", "game.exe")
 FIDELITYFX = BASE / "keep" / "fidelityfx"
-CAPTURES = BASE / "captures"
 SHADER_CACHE = STORE / "victory-data" / "cache-7900" / "shaders"
+
+
+def game_exe(folder: Path) -> Path | None:
+    """The game's executable in `folder`, as run-7900.sh picks it: GAME_EXE names it, else the
+    biggest one there."""
+    if named := os.environ.get("GAME_EXE"):
+        return folder / named if (folder / named).is_file() else None
+    try:
+        found = [p for p in folder.iterdir() if p.suffix.lower() == ".exe" and p.stat().st_size > 4096 << 10]
+    except OSError:
+        return None
+    return max(found, key=lambda p: p.stat().st_size, default=None)
+
+
+def private(text: str) -> str:
+    """`text` without the user's folder, which holds their name."""
+    home = str(Path.home())
+    for form in (home, home.replace("/", "\\")):
+        text = text.replace(form, "~")
+    return text
+
+
+def log(text: str) -> None:
+    """A line of the launcher's log (never an error of its own)."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LAUNCHER_LOG, "a", encoding="utf-8") as f:
+            for line in private(text).rstrip().splitlines() or [""]:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n")
+    except OSError:
+        pass
+
+
+def begin_log() -> None:
+    """At the launcher's start: the log before is kept once, what is here is said, and an
+    error of ours is written down before it ends the program."""
+    try:
+        if LAUNCHER_LOG.exists() and LAUNCHER_LOG.stat().st_size > 1 << 20:
+            LAUNCHER_LOG.replace(LAUNCHER_LOG.with_name("launcher-previous.log"))
+    except OSError:
+        pass
+    log("launcher started")
+    for what, found, ok in system_info():
+        log(f"  {'ok     ' if ok else 'MISSING'} {what}: {found}")
+
+    def failed(kind, value, trace) -> None:
+        import traceback
+        log("the launcher failed:\n" + "".join(traceback.format_exception(kind, value, trace)))
+        sys.__excepthook__(kind, value, trace)
+    sys.excepthook = failed
+
+
+def read_tail(path: Path, size: int = 200_000) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def why_it_ended(tail: str) -> str:
+    """What to tell the user of a game that ended by itself, from its log's end."""
+    said = re.findall(r"^VALHALLA: (.*)$", tail, re.M)
+    if said:
+        return said[-1]
+    if m := re.findall(r"VIctory: (unhandled exception .*|host GPU failure.*|fatal.*)", tail):
+        return "The game crashed: " + m[-1][:300]
+    lines = [line for line in tail.splitlines() if line.strip() and not re.match(r"(info|fixme|warn):", line)]
+    return "The game ended by itself. The last lines of its log:\n\n" + "\n".join(line[:200] for line in lines[-6:])
+
+
+def report(s: "Settings") -> str:
+    """All a bug report needs, for the clipboard: the PC, the settings, and the logs' ends."""
+    out = ["### PC"] + [f"{'ok     ' if ok else 'MISSING'} {what}: {found}" for what, found, ok in system_info()]
+    out += ["", "### Settings"] + [f"{k}={v}" for k, v in sorted(asdict(s).items()) if k != "game_dir"]
+    out += ["", "### Launcher log (end)", read_tail(LAUNCHER_LOG, 6_000)]
+    game = read_tail(LOG_FILE, 12_000)
+    head = ""
+    try:
+        with open(LOG_FILE, "rb") as f:
+            head = f.read(6_000).decode(errors="replace")
+    except OSError:
+        pass
+    out += ["", "### Game log (start)", head, "", "### Game log (end)", game]
+    return private("\n".join(out))
+
+
+def fsr_there() -> bool:
+    """AMD's upscaler is in keep/fidelityfx."""
+    return (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
+
+
+def shader_compiler() -> tuple[str, bool]:
+    """Microsoft's shader compiler, without which the world is black: what is there, and whether it will do."""
+    for folder in (BASE / "keep" / "ms-d3d", EXE.parent):
+        try:
+            data = (folder / "d3dcompiler_47.dll").read_bytes()
+        except OSError:
+            continue
+        if "6.3.9600".encode("utf-16-le") in data:
+            return "too old (6.3.9600): the world would be black; use a Windows 10 or 11 SDK's", False
+        return "found", True
+    return "missing: the world would be black (put d3dcompiler_47.dll in keep/ms-d3d)", False
 
 
 def shaders_prepared() -> bool:
@@ -69,7 +174,7 @@ FSR_QUALITY = [
 # Name, frame interval the title is paced at (ms): whole vblanks of 60 Hz, as
 # on the console. (16 ms ticks put 30 fps video on a 2-2-2-3 tick cadence:
 # Bink's logo video juddered, 2026-11-26.)
-FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), ("Unlimited", "0")]
+FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667")]
 
 
 # Name, VICTORY_KEY_GUIDE: the box on the screen that names the keys.
@@ -100,16 +205,12 @@ class Settings:
     fsr4: bool = True  # FSR 4 (machine learning, RDNA 4) in place of FSR 3.1
     frame_generation: bool = True
     frame_cap: str = "60 fps"
-    console: str = "series-x"  # or "series-s": lighter settings, lower resolution
     reflections_hold: bool = True
     ambient: float = 0.8
     ray_tracing: bool = False  # experimental, about a third slower
     safe_mode: bool = False  # without the newest, faster ways
-    low_memory: bool = False  # for PCs with 16 GB
-    pipeline_wait_ms: int = 30
     stats_overlay: bool = True
     skip_intro: bool = True
-    f4_capture: bool = False  # F4 saves the next frame (for bug reports)
     hw_log: bool = True
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
     mouse_sens: float = 1.0
@@ -129,7 +230,15 @@ class Settings:
         except (OSError, ValueError):
             return Settings()
         known = {f.name for f in fields(Settings)}
-        return Settings(**{k: v for k, v in data.items() if k in known})
+        s = Settings(**{k: v for k, v in data.items() if k in known})
+        # Choices that are no more (a frame cap that was taken out) are the usual ones again, and a
+        # preset is what it is now, not what it was when it was chosen.
+        for name, choices in (("frame_cap", FRAME_CAPS), ("fsr_quality", FSR_QUALITY)):
+            if getattr(s, name) not in dict(choices):
+                setattr(s, name, getattr(Settings(), name))
+        if s.resolution not in RESOLUTIONS:
+            s.resolution = Settings().resolution
+        return apply_preset(s, s.preset)
 
     def save(self) -> None:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -137,26 +246,27 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
-    # A lower-spec PC: the title's Series S settings, 1080p, FSR Performance,
-    # frame generation for smoothness, 30 fps pacing. (Not low memory mode:
-    # under Wine it made every window wait for card memory, 4-5 fps.)
+    # A lower-spec PC: 1080p, FSR Performance, frame generation for smoothness,
+    # 30 fps pacing. (The Series S profile and low memory mode are no choices
+    # here any more: with the first the title stops itself at its start on some
+    # PCs, issue 13; the second made every window wait for card memory, 4-5 fps.)
     "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=False,
-                frame_generation=True, frame_cap="30 fps", console="series-s", low_memory=False,
+                frame_generation=True, frame_cap="30 fps",
                 ray_tracing=False, safe_mode=False),
     "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                   frame_generation=False, frame_cap="60 fps", console="series-x", low_memory=False,
+                   frame_generation=False, frame_cap="60 fps",
                    ray_tracing=False, safe_mode=False),
     "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                 frame_generation=True, frame_cap="60 fps", console="series-x", low_memory=False,
+                 frame_generation=True, frame_cap="60 fps",
                  ray_tracing=False, safe_mode=False),
-    # S70: exactly the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D); ray tracing on
-    # since 2026-11-27.
+    # S70: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). Ray tracing off since
+    # 2026-11-30: it is slow and has picture problems (it stays a switch of its own).
     "S70": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                frame_generation=True, frame_cap="60 fps", console="series-x", low_memory=False,
-                ray_tracing=True, safe_mode=False, reflections_hold=True, ambient=0.8,
-                pipeline_wait_ms=30, stats_overlay=True, skip_intro=True),
+                frame_generation=True, frame_cap="60 fps",
+                ray_tracing=False, safe_mode=False, reflections_hold=True, ambient=0.8,
+                stats_overlay=True, skip_intro=True),
     "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                  frame_generation=True, frame_cap="60 fps", console="series-x", low_memory=False,
+                  frame_generation=True, frame_cap="60 fps",
                   ray_tracing=False, safe_mode=False),
 }
 
@@ -208,7 +318,7 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_FRAME_INTERVAL_MS": dict(FRAME_CAPS).get(s.frame_cap, "16.667"),
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
-        "VICTORY_PIPELINE_WAIT_MS": str(int(s.pipeline_wait_ms)),
+        "VICTORY_PIPELINE_WAIT_MS": "30",
         "VICTORY_PANEL": "1" if s.stats_overlay else "0",
         "SKIP_INTRO": "1" if s.skip_intro else "0",
         "VICTORY_CARD_BUFFERS_MIN_KB": "64",
@@ -224,9 +334,8 @@ def launch_env(s: Settings) -> dict[str, str]:
         env["VICTORY_KEY_GUIDE"] = dict(KEY_GUIDE).get(s.key_guide, KEY_GUIDE[0][1])
     else:
         env["VICTORY_KBM"] = "0"
-    if s.console == "series-s":
-        env["CONSOLE"] = "series-s"
-    if s.upscaler == "fsr":
+    # (Without AMD's DLL the title's own upscaler: there is none to draw with.)
+    if s.upscaler == "fsr" and fsr_there():
         env["VICTORY_FIDELITYFX_DIR"] = windows_path(FIDELITYFX)
         env["VICTORY_UPSCALER"] = "7"
         env["VICTORY_FFX_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
@@ -244,12 +353,6 @@ def launch_env(s: Settings) -> dict[str, str]:
         env["RT"] = "1"
     if s.safe_mode:
         env["SAFE"] = "1"
-    if s.low_memory:
-        env["VICTORY_WINDOW_PLAIN"] = "1"
-    if s.f4_capture:
-        CAPTURES.mkdir(parents=True, exist_ok=True)
-        env["VICTORY_CAPTURE"] = str(CAPTURES)
-        env["VICTORY_DUMP_TARGETS"] = "1"
     return env
 
 
@@ -287,10 +390,25 @@ def last_fps() -> str | None:
 
 def proton_dir() -> Path | None:
     """The Proton the scripts run: our patched copy, PROTON, or Steam's Proton Experimental."""
-    steam = Path.home() / ".steam" / "steam" / "steamapps" / "common" / "Proton - Experimental"
-    for p in (BASE / "proton-patched", Path(os.environ["PROTON"]) if os.environ.get("PROTON") else None, steam):
-        if p is not None and (p / "files" / "bin" / "wine").exists():
-            return p
+    if os.environ.get("PROTON"):
+        own = Path(os.environ["PROTON"])
+        return own if (own / "files" / "bin" / "wine").exists() else None
+    if os.environ.get("PATCHED", "1") == "1" and (BASE / "proton-patched" / "files" / "bin" / "wineserver").exists():
+        return BASE / "proton-patched"
+    home = Path.home()
+    for steam in (home / ".steam/steam", home / ".steam/root", home / ".local/share/Steam",
+                  home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+                  home / ".var/app/com.valvesoftware.Steam/data/Steam", home / "snap/steam/common/.local/share/Steam"):
+        libraries = [steam]
+        try:
+            text = (steam / "steamapps" / "libraryfolders.vdf").read_text(errors="replace")
+            libraries += [Path(p) for p in re.findall(r'"path"\s+"(.*?)"', text)]
+        except OSError:
+            pass
+        for library in libraries:
+            p = library / "steamapps" / "common" / "Proton - Experimental"
+            if (p / "files" / "bin" / "wine").exists():
+                return p
     return None
 
 
@@ -328,11 +446,14 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
     rows.append(("Graphics card", gpu, gpu != "?"))
     proton = proton_dir()
     rows.append(("Proton", str(proton) if proton else "missing (Proton Experimental from Steam, or PROTON=)", proton is not None))
-    game = (game_dir or Settings.load().game_path()) / GAME_EXE_NAME
-    rows.append(("Game files", str(game.parent) if game.exists() else f"missing in {game.parent}", game.exists()))
+    folder = game_dir or Settings.load().game_path()
+    game = game_exe(folder)
+    rows.append(("Game files", str(folder) if game else f"no executable in {folder}", game is not None))
     rows.append(("Valhalla build", "found" if EXE.exists() else "missing (build it first)", EXE.exists()))
-    fsr = (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
-    rows.append(("AMD FidelityFX", "found" if fsr else "missing (FSR off)", fsr))
+    compiler, ok = shader_compiler()
+    rows.append(("Shader compiler", compiler, ok))
+    fsr = fsr_there()
+    rows.append(("AMD FidelityFX", "found" if fsr else "missing: the game's own upscaler is used", fsr))
     rows.append(("Launch script", "found" if (BASE / "run-7900.sh").exists() else "missing", (BASE / "run-7900.sh").exists()))
     return rows
 
@@ -405,13 +526,14 @@ def run_window() -> int:
     from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap
     from PySide6.QtWidgets import (
         QAbstractButton, QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-        QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
+        QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
         QStackedWidget, QVBoxLayout, QWidget,
     )
 
     app = QApplication(sys.argv)
     app.setApplicationName("Valhalla")
     app.setStyleSheet(STYLE)
+    begin_log()
 
     class Backdrop(QWidget):
         """The title's key art over the whole window in two layers: a soft,
@@ -615,6 +737,7 @@ def run_window() -> int:
             self.loading = True
             self.started_at = 0.0
             self.game: subprocess.Popen | None = None
+            self.stopping = False
             self.tool: QProcess | None = None
             self.setWindowTitle("Valhalla")
             self.resize(1120, 740)
@@ -767,40 +890,16 @@ def run_window() -> int:
             self.stack.addWidget(area)
 
         def build_performance(self) -> None:
-            area, v = page("Performance", "The console the game believes it runs on, and how Valhalla works.")
-            rows = group(v, "Console profile")
-            pick = QWidget()
-            ph = QVBoxLayout(pick)
-            ph.setContentsMargins(0, 0, 0, 0)
-            self.series_x = QRadioButton("Xbox Series X")
-            self.series_s = QRadioButton("Xbox Series S")
-            g = QButtonGroup(self)
-            g.addButton(self.series_x)
-            g.addButton(self.series_s)
-            ph.addWidget(self.series_x)
-            ph.addWidget(self.series_s)
-            rows.add("Console", "The game picks its resolution, memory budgets and effects by it. "
-                     "Series S suits weaker graphics cards.", pick)
+            area, v = page("Performance", "How Valhalla works.")
             rows = group(v, "Engine")
             self.safe_mode = Toggle()
             rows.add("Safe mode", "Without the newest, faster ways, if something looks wrong.", self.safe_mode)
-            self.low_memory = Toggle()
-            rows.add("Low memory mode", "For PCs with 16 GB: less memory shared with the graphics card. "
-                     "Experimental under Linux: it can make the game much slower.", self.low_memory)
-            self.pipeline_wait = QSpinBox()
-            self.pipeline_wait.setRange(0, 500)
-            self.pipeline_wait.setSuffix(" ms")
-            rows.add("Pipeline wait", "How long a frame waits for a pipeline still being built. "
-                     "Higher: fewer pop-ins, more stutter.", self.pipeline_wait)
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
             rows.add("Stats overlay", "Real and final fps and the frame's parts. F3 shows and hides it.",
                      self.stats_overlay)
             self.skip_intro = Toggle()
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
-            self.f4_capture = Toggle()
-            rows.add("F4 frame capture", "F4 saves the next frame with all its draws, for bug reports.",
-                     self.f4_capture)
             self.hw_log = Toggle()
             rows.add("Hardware log", "GPU and CPU once a second, beside the game's log.", self.hw_log)
             v.addStretch(1)
@@ -818,7 +917,7 @@ def run_window() -> int:
             change.setObjectName("ghost")
             change.clicked.connect(self.choose_game_dir)
             ch.addWidget(change)
-            rows.add("Game folder", "Your own copy of the game (the folder with its executable; set GAME_EXE to that file's name). "
+            rows.add("Game folder", "Your own copy of the game (the folder with its executable). "
                      "Valhalla ships without any game files.", cell)
             rows = group(v, "This PC")
             for what, found, ok in system_info():
@@ -848,8 +947,13 @@ def run_window() -> int:
             rows.add("The game's log", str(LOG_FILE), b)
             b = QPushButton("Open")
             b.setObjectName("ghost")
-            b.clicked.connect(lambda: self.open_path(CAPTURES))
-            rows.add("Captures", str(CAPTURES), b)
+            b.clicked.connect(lambda: self.open_path(LAUNCHER_LOG))
+            rows.add("The launcher's log", str(LAUNCHER_LOG), b)
+            b = QPushButton("Copy a report")
+            b.setObjectName("ghost")
+            b.clicked.connect(self.copy_report)
+            rows.add("For a bug report", "This PC, the settings and the ends of both logs, on the clipboard. "
+                     "Your folder's name is left out; read it before you post it.", b)
             v.addSpacing(10)
             v.addWidget(label("OUTPUT", "group"))
             self.console_out = QPlainTextEdit()
@@ -899,17 +1003,16 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
-                    self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
+                    self.stats_overlay, self.skip_intro, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
             for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide):
                 w.currentIndexChanged.connect(self.changed)
-            for w in self.toggles() + [self.series_x, self.series_s]:
+            for w in self.toggles():
                 w.toggled.connect(self.changed)
             for w in (self.ambient, self.mouse_sens, self.mouse_sens_y, self.mouse_aim):
                 w.valueChanged.connect(self.changed)
-            self.pipeline_wait.valueChanged.connect(self.changed)
 
         def show_settings(self) -> None:
             s = self.s
@@ -923,13 +1026,9 @@ def run_window() -> int:
             self.fsr_quality.setCurrentIndex(max(0, self.fsr_quality.findData(s.fsr_quality)))
             self.fsr4.setChecked(s.fsr4)
             self.frame_generation.setChecked(s.frame_generation)
-            (self.series_s if s.console == "series-s" else self.series_x).setChecked(True)
             self.safe_mode.setChecked(s.safe_mode)
-            self.low_memory.setChecked(s.low_memory)
-            self.pipeline_wait.setValue(int(s.pipeline_wait_ms))
             self.stats_overlay.setChecked(s.stats_overlay)
             self.skip_intro.setChecked(s.skip_intro)
-            self.f4_capture.setChecked(s.f4_capture)
             self.hw_log.setChecked(s.hw_log)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
             self.mouse_sens.setValue(int(round(s.mouse_sens * 100)))
@@ -953,13 +1052,9 @@ def run_window() -> int:
             s.fsr_quality = self.fsr_quality.currentData()
             s.fsr4 = self.fsr4.isChecked()
             s.frame_generation = self.frame_generation.isChecked()
-            s.console = "series-s" if self.series_s.isChecked() else "series-x"
             s.safe_mode = self.safe_mode.isChecked()
-            s.low_memory = self.low_memory.isChecked()
-            s.pipeline_wait_ms = self.pipeline_wait.value()
             s.stats_overlay = self.stats_overlay.isChecked()
             s.skip_intro = self.skip_intro.isChecked()
-            s.f4_capture = self.f4_capture.isChecked()
             s.hw_log = self.hw_log.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
             s.mouse_sens = self.mouse_sens.value() / 100
@@ -970,7 +1065,7 @@ def run_window() -> int:
 
         def refresh(self) -> None:
             s = self.s
-            fsr = self.upscaler.currentData() == "fsr" and (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
+            fsr = self.upscaler.currentData() == "fsr" and fsr_there()
             for w in (self.fsr_quality, self.fsr4, self.frame_generation):
                 w.setEnabled(fsr)
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
@@ -982,7 +1077,7 @@ def run_window() -> int:
             up = f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
-                     "SERIES S" if s.console == "series-s" else "SERIES X", s.frame_cap.upper()]
+                     "SERIES X", s.frame_cap.upper()]
             for c, text in zip(self.chip_labels, chips):
                 c.setText(text)
             bad = [what for what, _, ok in system_info() if not ok]
@@ -1016,10 +1111,11 @@ def run_window() -> int:
             if game_pids():
                 QMessageBox.information(self, "Valhalla", "The game is running already.")
                 return
-            missing = [what for what, _, ok in system_info() if not ok and what in
-                       ("Proton", "Game files", "Valhalla build", "Launch script")]
+            missing = [f"{what}: {found}" for what, found, ok in system_info() if not ok and what in
+                       ("Proton", "Game files", "Valhalla build", "Launch script", "Shader compiler")]
             if missing:
-                QMessageBox.warning(self, "Valhalla", "Missing: " + ", ".join(missing))
+                log("Play: not started, " + "; ".join(missing))
+                QMessageBox.warning(self, "Valhalla", "The game cannot start yet.\n\n" + "\n".join(missing))
                 return
             self.read_settings()
             self.s.save()
@@ -1034,16 +1130,49 @@ def run_window() -> int:
                 self.prepare()
                 return
             env = dict(os.environ)
-            env.update(launch_env(self.s))
+            own = launch_env(self.s)
+            env.update(own)
             if not self.s.hw_log:
                 env["NO_HW_LOG"] = "1"
-            self.game = subprocess.Popen(["bash", str(BASE / "run-7900.sh")], cwd=BASE, env=env,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         start_new_session=True)
+            log("Play: preset " + self.s.preset + "\n" + "\n".join(f"  {k}={v}" for k, v in sorted(own.items())))
+            # What the script and Proton say goes to the launcher's log, the game's own to its log.
+            try:
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                said = open(LAUNCHER_LOG, "ab")
+            except OSError:
+                said = subprocess.DEVNULL
+            try:
+                self.game = subprocess.Popen(["bash", str(BASE / "run-7900.sh")], cwd=BASE, env=env,
+                                             stdout=said, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as e:
+                log(f"the start script did not start: {e}")
+                QMessageBox.warning(self, "Valhalla", f"The start script did not start: {e}")
+                return
+            finally:
+                if said is not subprocess.DEVNULL:
+                    said.close()
             self.started_at = time.time()
+            self.stopping = False
             self.tick()
 
+        def ended(self, code: int) -> None:
+            """The game's script ended: said in the log, and to the user when nobody asked for it."""
+            secs = int(time.time() - self.started_at)
+            log(f"the game ended after {secs} s, code {code}" + (" (stopped here)" if self.stopping else ""))
+            if code == 0 or self.stopping:
+                return
+            tail = read_tail(LOG_FILE) if LOG_FILE.exists() and LOG_FILE.stat().st_mtime >= self.started_at - 1 else ""
+            why = why_it_ended(tail + read_tail(LAUNCHER_LOG, 2_000) if "VALHALLA:" not in tail else tail)
+            log("  " + why)
+            QMessageBox.warning(self, "Valhalla", private(why) + f"\n\nThe logs: {private(str(LOG_DIR))}  (Tools, "
+                                "\u201cCopy a report\u201d puts all that a bug report needs on the clipboard)")
+
+        def copy_report(self) -> None:
+            QApplication.clipboard().setText(report(self.s))
+            self.console_out.appendPlainText("The report is on the clipboard. Read it before you post it.")
+
         def stop(self) -> None:
+            self.stopping = True
             for pid in game_pids():
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -1052,6 +1181,9 @@ def run_window() -> int:
             self.tick()
 
         def tick(self) -> None:
+            if self.game is not None and (code := self.game.poll()) is not None:
+                self.game = None
+                self.ended(code)
             running = bool(game_pids()) or (self.game is not None and self.game.poll() is None)
             self.play_button.setEnabled(not running)
             self.stop_button.setEnabled(running)
@@ -1068,7 +1200,7 @@ def run_window() -> int:
                 parts = [s.resolution,
                          (f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
-                         ("Series S" if s.console == "series-s" else "Series X"), s.frame_cap]
+                         "Series X", s.frame_cap]
                 self.status.setText("Ready")
                 self.side_status.setText("")
 
@@ -1106,10 +1238,18 @@ def run_window() -> int:
                 penv.insert(k, v)
             proc.setProcessEnvironment(penv)
             proc.setProcessChannelMode(QProcess.MergedChannels)
-            proc.readyReadStandardOutput.connect(
-                lambda: self.console_out.appendPlainText(
-                    re.sub(r"\x1b\[[0-9;]*m", "", bytes(proc.readAllStandardOutput()).decode(errors="replace")).rstrip()))
-            proc.finished.connect(lambda *_: self.run_steps(steps[1:], env))
+
+            def said() -> None:
+                text = re.sub(r"\x1b\[[0-9;]*m", "", bytes(proc.readAllStandardOutput()).decode(errors="replace")).rstrip()
+                self.console_out.appendPlainText(text)
+                log(text)
+            proc.readyReadStandardOutput.connect(said)
+
+            def done(code: int, *_: object) -> None:
+                log(f"ended, code {code}: {' '.join(steps[0][1:])}")
+                self.run_steps(steps[1:], env)
+            proc.finished.connect(done)
+            log("$ " + " ".join(steps[0][1:]))
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
             self.tool = proc
             proc.start(steps[0][0], steps[0][1:])
@@ -1119,8 +1259,9 @@ def run_window() -> int:
             chosen = QFileDialog.getExistingDirectory(self, "The game's folder", str(self.s.game_path()))
             if not chosen:
                 return
-            if not (Path(chosen) / GAME_EXE_NAME).exists():
-                QMessageBox.warning(self, "Valhalla", f"{GAME_EXE_NAME} is not in that folder.")
+            if game_exe(Path(chosen)) is None:
+                QMessageBox.warning(self, "Valhalla", "There is no game executable in that folder"
+                                    + (f" ({os.environ['GAME_EXE']}, named by GAME_EXE)." if os.environ.get("GAME_EXE") else "."))
                 return
             self.s.game_dir = chosen
             self.s.save()
@@ -1144,14 +1285,38 @@ def selftest() -> int:
     """The presets and settings give the environments the runs were tested with."""
     global can_fsr4
     real, can_fsr4 = can_fsr4, lambda: True  # whatever card is here
+    global fsr_there
+    there, fsr_there = fsr_there, lambda: True  # and whether AMD's DLL is
     s = apply_preset(Settings(), "High")
     env = launch_env(s)
     assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_UPSCALER"] == "7", env
     assert env["VICTORY_FFX_SCALE"] == "0.6667" and env["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", env
     assert env["FSR4_UPGRADE"] == "1" and env["VICTORY_FRAME_INTERVAL_MS"] == "16.667", env
-    assert "CONSOLE" not in env and "RT" not in env, env
+    assert "RT" not in env and env["VICTORY_PIPELINE_WAIT_MS"] == "30", env
     low = launch_env(apply_preset(Settings(), "Low"))
-    assert low["CONSOLE"] == "series-s" and "VICTORY_WINDOW_PLAIN" not in low, low
+    # No preset has ray tracing on, and nothing here sets the Series S profile, low memory mode or
+    # captures: 1 fps, starts that fail, 4 fps.
+    for name, values in PRESETS.items():
+        assert not values["ray_tracing"], name
+        assert not {"CONSOLE", "VICTORY_WINDOW_PLAIN", "VICTORY_CAPTURE", "RT"} & set(launch_env(apply_preset(Settings(), name))), name
+    # Settings saved before: what is no more is left out, and a preset is what it is now.
+    global SETTINGS_FILE
+    import tempfile
+    kept, folder = SETTINGS_FILE, tempfile.TemporaryDirectory()
+    SETTINGS_FILE = Path(folder.name) / "launcher.json"
+    SETTINGS_FILE.write_text(json.dumps(dict(preset="S70", ray_tracing=True, console="series-s", low_memory=True,
+                                             frame_cap="Unlimited", pipeline_wait_ms=500, resolution="1x1")))
+    old = Settings.load()
+    assert not old.ray_tracing and old.frame_cap == "60 fps" and old.resolution == "2560x1440", old
+    SETTINGS_FILE.write_text(json.dumps(dict(preset="Custom", ray_tracing=True, frame_cap="Unlimited", resolution="1x1")))
+    old = Settings.load()
+    assert old.ray_tracing and old.frame_cap == "60 fps" and old.resolution == "2560x1440" and old.preset == "Custom", old
+    SETTINGS_FILE, _ = kept, folder.cleanup()
+    # Without AMD's DLL, whatever is chosen: the title's own upscaler.
+    fsr_there = lambda: False
+    without = launch_env(apply_preset(Settings(), "S70"))
+    assert not {"VICTORY_UPSCALER", "VICTORY_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_FRAMEGEN"} & set(without), without
+    fsr_there = lambda: True
     assert low["VICTORY_FRAME_INTERVAL_MS"] == "33.333" and low["VICTORY_FFX_SCALE"] == "0.5", low
     own = Settings(upscaler="game", frame_generation=True)
     assert "VICTORY_UPSCALER" not in launch_env(own) and "VICTORY_FIDELITYFX_FRAMEGEN" not in launch_env(own)
@@ -1159,7 +1324,7 @@ def selftest() -> int:
     s2 = apply_preset(Settings(), "Medium")
     assert s2.preset == "Medium" and apply_preset(s2, "nope").preset == "Custom"
     assert windows_path(Path("/a/b")) == "Z:\\a\\b"
-    s70 = launch_env(apply_preset(Settings(low_memory=True, console="series-s"), "S70"))
+    s70 = launch_env(apply_preset(Settings(), "S70"))
     assert s70["VICTORY_OUTPUT"] == "2560x1440" and s70["VICTORY_FFX_SCALE"] == "0.6667", s70
     assert s70["FSR4_UPGRADE"] == "1" and s70["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", s70
     assert s70["VICTORY_FSR_VERSION"] == "4", s70
@@ -1183,8 +1348,8 @@ def selftest() -> int:
     assert older["VICTORY_FSR_VERSION"] == "3" and "PROTON_FSR4_UPGRADE" not in older, older
     can_fsr4 = lambda: True
     assert "VICTORY_FSR_VERSION" not in launch_env(Settings(upscaler="game"))
-    assert s70["VICTORY_FRAME_INTERVAL_MS"] == "16.667" and "CONSOLE" not in s70 and "VICTORY_WINDOW_PLAIN" not in s70, s70
-    assert s70["RT"] == "1", s70
+    assert s70["VICTORY_FRAME_INTERVAL_MS"] == "16.667", s70
+    assert "RT" not in s70 and launch_env(Settings(ray_tracing=True))["RT"] == "1", s70
     # Keyboard and mouse: on unless turned off, kept by presets, no preset's business.
     keys = launch_env(Settings(mouse_sens=1.5, mouse_sens_y=0.8, mouse_aim=0.5, mouse_invert_y=True))
     assert Settings().keyboard_mouse and keys["VICTORY_KBM"] == "1" and keys["VICTORY_MOUSE_SENS"] == "1.5", keys
@@ -1199,15 +1364,29 @@ def selftest() -> int:
     assert launch_env(Settings(key_guide="Only with F1"))["VICTORY_KEY_GUIDE"] == "0"
     # (Settings saved with a name that is no more.)
     assert launch_env(Settings(key_guide="F1 only"))["VICTORY_KEY_GUIDE"] == "layout"
+    # What a game that ended by itself is told by.
+    assert why_it_ended("a\nVALHALLA: no dll\nexit 1") == "no dll"
+    stop = "VIctory: unhandled exception 0x80000003 at victory-image.dll+0x1"
+    assert "crashed" in why_it_ended("20 fps, 9000 draws/frame\n" + stop)
+    assert "three" in why_it_ended("info:  x\none\ntwo\nthree")
+    assert private(f"{Path.home()}/x " + str(Path.home()).replace("/", "\\")) == "~/x ~"
+    with tempfile.TemporaryDirectory() as d:
+        assert game_exe(Path(d)) is None and game_exe(Path(d) / "no") is None
+        (Path(d) / "small.exe").write_bytes(b"0")
+        assert game_exe(Path(d)) is None, "a helper program"
+        with open(Path(d) / "The Title.EXE", "wb") as f:
+            f.truncate(5 << 20)
+        if not os.environ.get("GAME_EXE"):
+            assert game_exe(Path(d)).name == "The Title.EXE"
     for name in PRESETS:
         assert apply_preset(Settings(key_guide="Always on"), name).key_guide == "Always on"
         assert apply_preset(Settings(mouse_sens=2.0, keyboard_mouse=False), name).mouse_sens == 2.0
         assert not apply_preset(Settings(keyboard_mouse=False), name).keyboard_mouse
     # Every variable any setting sets is read: by the runtime's sources, the
     # launch scripts, or Proton (the FSR 4 upgrade).
-    every = Settings(upscaler="fsr", fsr4=True, frame_generation=True, console="series-s", ray_tracing=True,
-                     safe_mode=True, low_memory=True, f4_capture=False, stats_overlay=False, skip_intro=False)
-    names = set(launch_env(every)) | {"NO_HW_LOG", "VICTORY_CAPTURE", "VICTORY_DUMP_TARGETS"}
+    every = Settings(upscaler="fsr", fsr4=True, frame_generation=True, ray_tracing=True,
+                     safe_mode=True, stats_overlay=False, skip_intro=False)
+    names = set(launch_env(every)) | {"NO_HW_LOG"}
     # (VALHALLA_SOURCE: another checkout, for a branch that is not merged yet.)
     tree = Path(os.environ.get("VALHALLA_SOURCE") or BASE / "victory7900")
     sources = [BASE / "run-7900.sh", BASE / "run-victory.sh"] + list((tree / "crates").rglob("*.rs")) \
@@ -1217,8 +1396,6 @@ def selftest() -> int:
     if (tree / "crates").exists():  # (a package has no sources)
         unread = sorted(n for n in names - proton_read if n not in text)
         assert not unread, f"set by the launcher, read nowhere: {unread}"
-    assert "VICTORY_FRAME_INTERVAL_MS" in launch_env(Settings(frame_cap="Unlimited")) and \
-        launch_env(Settings(frame_cap="Unlimited"))["VICTORY_FRAME_INTERVAL_MS"] == "0"
     print("selftest ok")
     return 0
 

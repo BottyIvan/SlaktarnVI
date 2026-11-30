@@ -40,6 +40,7 @@ use crate::host::HostList;
 use crate::resource::HostTexture;
 
 pub(crate) mod camera;
+pub(crate) mod depth;
 pub(crate) mod inputs;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -427,6 +428,11 @@ pub(crate) fn enabled() -> bool {
     API.get().is_some()
 }
 
+/// Whether the title's camera is looked for at its velocity pass.
+pub(crate) fn camera_wanted() -> bool {
+    enabled() && (ml_enabled() || depth::on())
+}
+
 pub(crate) fn ml_enabled() -> bool {
     api().is_some_and(|api| api.legacy_providers.is_none())
 }
@@ -456,6 +462,7 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 static GENERATED_FOR: AtomicU64 = AtomicU64::new(0);
+static CAMERAS: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static WAITED_US: AtomicU64 = AtomicU64::new(0);
 /// Presents whose HUD-less colour was the frame before the UI layer.
@@ -743,7 +750,7 @@ fn record_as(list: &HostList, mut inputs: Inputs, keep: bool) {
     list.defer_host(move || {
         inputs::watch(sources.clone());
         let mut submitted = inputs.clone();
-        if ml_enabled() {
+        if camera_wanted() {
             submitted.pose = camera::take_matching(submitted.frame.render, submitted.frame.jitter);
         }
         if SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).replace(submitted).is_some() {
@@ -842,6 +849,17 @@ struct Generator {
     error: AtomicU32,
 }
 
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`.
+const DRAW_DEBUG_VIEW: u32 = 1 << 2;
+
+/// `VICTORY_FG_DEBUG_VIEW=1`: each generated frame is the generator's own
+/// view of what it was given (motion, depth priority, what it takes to have
+/// been covered), for looking into its pictures.
+fn debug_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_DEBUG_VIEW").is_some_and(|v| v == "1"))
+}
+
 /// The proxy's call during Present: generate the frames.
 unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
@@ -893,6 +911,7 @@ pub(crate) struct Presentation {
     title_ms: inputs::Span,
     present_ms: inputs::Span,
     last_prepare: Option<std::time::Instant>,
+    depth_before: depth::Before,
 }
 
 impl Presentation {
@@ -958,7 +977,7 @@ impl Presentation {
         PACED.store(waits, Ordering::Relaxed);
         Some((
             swap_chain,
-            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false, ui_drop, title_ms: inputs::Span::new(), present_ms: inputs::Span::new(), last_prepare: None },
+            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false, ui_drop, title_ms: inputs::Span::new(), present_ms: inputs::Span::new(), last_prepare: None, depth_before: depth::Before::default() },
         ))
     }
 
@@ -1021,7 +1040,7 @@ impl Presentation {
                 },
                 _ => Resource { resource: null_mut(), description: [0; 8], state: 0 },
             },
-            flags: 0,
+            flags: if debug_view() { DRAW_DEBUG_VIEW } else { 0 },
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
@@ -1089,6 +1108,8 @@ impl Presentation {
                 ui_layers = take(&UI_LAYERS),
                 ui_lost = take(&UI_LOST),
                 ui_early = take(&UI_EARLY),
+                cameras = take(&CAMERAS),
+                depth_seen_stands_moved = ?depth::counted(),
                 inputs_named_later = take(&inputs::NAMED),
                 inputs_bound_for_writing_later = take(&inputs::BOUND),
                 inputs_kept = take(&inputs::KEPT),
@@ -1105,7 +1126,7 @@ impl Presentation {
             let _ = take_inputs();
             return self.not_generated(chain);
         }
-        if ml_enabled() {
+        if camera_wanted() {
             camera::clear();
         }
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
@@ -1166,7 +1187,7 @@ impl Presentation {
         self.title_ms.add(input.frame.frame_time_ms);
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
         let mut barriers = Vec::new();
-        let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+        let mut depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
         if !barriers.is_empty() {
             // SAFETY: an open list and textures the inputs hold.
@@ -1174,6 +1195,13 @@ impl Presentation {
         }
         list.keep(&input.depth.texture);
         list.keep(&input.motion.texture);
+        // The depth as it was a frame ago, where the camera left it behind.
+        if depth::on() {
+            CAMERAS.fetch_add(u64::from(input.pose.is_some()), Ordering::Relaxed);
+            if let Some(texture) = self.depth_before.record(device, list, [&input.depth, &input.motion], &input.frame, input.pose, reset) {
+                depth.resource = texture.as_raw();
+            }
+        }
         let mut prepare = Prepare {
             header: header(PREPARE),
             id: self.next_id,
@@ -1545,6 +1573,7 @@ pub(crate) mod tests {
             title_ms: inputs::Span::new(),
             present_ms: inputs::Span::new(),
             last_prepare: None,
+            depth_before: depth::Before::default(),
         }
     }
 

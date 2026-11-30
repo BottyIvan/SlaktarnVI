@@ -3117,6 +3117,8 @@ struct Line {
     /// submission lock ([`land`]: a settle may run under a caller's own
     /// locks).
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    /// With [`wake_first`]: what the helper thread gives back.
+    after: After,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -3130,6 +3132,32 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
+/// Of landings ([`wake_first`]): the lists, whose tables go back before they
+/// go to [`Line::landed`], the plans done with, and the last flight's number.
+struct After {
+    lists: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    plans: Vec<CardPlan>,
+    last: u64,
+}
+
+/// [`After`], on the helper thread: what it holds is given back.
+fn give_back_after(host: &Host) {
+    let mut after = {
+        let mut line = line();
+        std::mem::replace(&mut line.after, After { lists: Vec::new(), plans: Vec::new(), last: 0 })
+    };
+    for (lists, _) in &mut after.lists {
+        lists.iter_mut().for_each(|detached| detached.release_tables());
+    }
+    after.plans.into_iter().for_each(|plan| host.card_done(plan));
+    if after.last > 0 {
+        bury(after.last);
+    }
+    if !after.lists.is_empty() {
+        line().landed.append(&mut after.lists);
+    }
+}
+
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Written(None),
@@ -3139,6 +3167,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     settling: false,
     poke: false,
     landed: Vec::new(),
+    after: After { lists: Vec::new(), plans: Vec::new(), last: 0 },
     in_hand: Vec::new(),
     landing: Vec::new(),
     landing_known: Vec::new(),
@@ -4020,6 +4049,7 @@ fn late_helper() {
         };
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
+            give_back_after(host);
             land();
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
@@ -4450,6 +4480,10 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::watch::pool_line();
+    #[cfg(feature = "diagnostics")]
+    refresh_early::line(frames);
     crate::port_journal::line(frames);
     #[cfg(feature = "diagnostics")]
     {
@@ -4499,6 +4533,7 @@ mod panel;
 pub use panel::panel_keys;
 mod place;
 pub(crate) mod rec;
+mod refresh_early;
 mod send;
 mod upq;
 
@@ -4855,6 +4890,16 @@ fn hand_back(back: &[Declared]) {
         }
         shadow.copy_back_done(declared);
     }
+}
+
+/// Whether who waits for a landing is woken before the landed lists' tables
+/// and plans are given back and what retired long ago is dropped
+/// (on by default; `VICTORY_LAND_WAKE=0`: not; A/B-able). Title memory is
+/// complete, the ranges are done with and the title is told by then, as
+/// without; the helper thread that resets the lists gives them back. (Some
+/// 1.8 ms of a frame's waits; run wake2: -2.1 ms, faster in every phase pair.)
+fn wake_first() -> bool {
+    crate::toggled!("VICTORY_LAND_WAKE")
 }
 
 impl Host {
@@ -5915,6 +5960,9 @@ impl Host {
         phases::enter(phases::Phase::Rest);
         let mut last = 0;
         let mut landed = Vec::new();
+        // What gives things back and nobody waits for: after the waking.
+        let after_waking = wake_first();
+        let mut plans_done = Vec::new();
         let mut telling = std::time::Instant::now();
         // A flight was landed ahead in this landing: what it put in, a later
         // one's fills would have read after the old wait.
@@ -5931,8 +5979,10 @@ impl Host {
                     }
                     #[cfg(feature = "diagnostics")]
                     phases::enter(phases::Phase::Lists);
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
+                    match flight.card {
+                        Some(card) if after_waking => plans_done.push(card),
+                        Some(card) => self.card_done(card),
+                        None => {}
                     }
                     #[cfg(feature = "diagnostics")]
                     phases::enter(phases::Phase::Steps);
@@ -5949,8 +5999,10 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     phases::enter(phases::Phase::Lists);
                     // Its lists have run: their dynamic slots go back now.
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
+                    if !after_waking {
+                        for detached in &mut flight.lists {
+                            detached.release_tables();
+                        }
                     }
                     landed.push((flight.lists, flight.order));
                     #[cfg(feature = "diagnostics")]
@@ -5970,10 +6022,14 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             card_steps::gate::landed(last);
-            bury(last);
+            if !after_waking {
+                bury(last);
+            }
         }
         stage.next("landing: the rest");
-        self.log_messages();
+        if !after_waking {
+            self.log_messages();
+        }
         crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
@@ -5986,12 +6042,19 @@ impl Host {
                 settling,
                 poke,
                 landed: kept,
+                after,
                 in_hand,
                 landing,
                 landing_known,
                 ..
             } = &mut *line;
-            kept.extend(landed);
+            if after_waking {
+                after.lists.append(&mut landed);
+                after.plans.append(&mut plans_done);
+                after.last = after.last.max(last);
+            } else {
+                kept.append(&mut landed);
+            }
             in_hand.clear();
             landing.clear();
             landing_known.clear();
@@ -6577,11 +6640,13 @@ impl Host {
                 Some(why) if relay_exact() && why == WHY_READ => {
                     // Only until the flights that may write what is read have
                     // landed: their copy-back's end, not the card's other work.
+                    let mut early = refresh_early::Early::begin(runs);
                     relay_wait(why, |line| {
                         blocked_by(&line.written, runs, false).is_none()
                             && !card_steps::copied_read(&card_steps::copies(line), runs)
                             && !(crossed && refresh_crossed(&line.written, &line.by_copy, runs) > 0)
                     });
+                    early.finish();
                 }
                 Some(why) => self.settle(&mut submitted, why),
                 // Nothing else waits: only until those flights have landed.
@@ -8812,6 +8877,11 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::watch::pool_used(crate::watch::PoolUse::CopyFrom, src, len);
+                        crate::watch::pool_used(crate::watch::PoolUse::CopyTo, dst, len);
+                    }
                     batch.title_written(Some((dst, src, len)));
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
@@ -8848,6 +8918,7 @@ impl HostList {
                             _ => 2,
                         };
                         crate::port_late::filled(src, len, kind);
+                        crate::watch::pool_used(crate::watch::PoolUse::Fill, src, len);
                     }
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = to;
@@ -13052,6 +13123,100 @@ mod refresh_tests {
         }
         crate::watch::ask_once_end();
         quick
+    }
+
+    /// `VICTORY_REFRESH_CHECK`: a write nothing tells of is found missed; the
+    /// title's own write, which its fault tells of, and bytes as they were are not.
+    #[test]
+    fn the_refresh_check_tells_a_missed_write_from_a_new_one() {
+        let (region, beside) = title_and_beside(4 * PAGE);
+        let data = memory(4 * PAGE);
+        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, false);
+        for at in (region..region + 4 * PAGE).step_by(PAGE) {
+            copy.update(region, 4 * PAGE);
+            copy.update(region, 4 * PAGE);
+            assert!(crate::watch::block_published(at / PAGE), "guarded and known");
+            assert!(!copy.missed_in_test(at, 256), "as it was");
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_volatile((beside + at - region) as *mut u8, 7) };
+            assert!(copy.missed_in_test(at, 256), "written beside the guard, untold");
+            // SAFETY: as above; faults, and the guard opens the block.
+            unsafe { std::ptr::write_volatile((at + 1) as *mut u8, 9) };
+            assert!(!copy.missed_in_test(at, 256), "told of by its fault");
+        }
+    }
+
+    /// `VICTORY_REFRESH_EARLY`: a copy refreshed early holds what title memory
+    /// holds, and what is written after is taken by the refresh after; a copy
+    /// a list writes is left as it is; nothing runs once it is over.
+    #[test]
+    fn a_refresh_made_early_leaves_nothing_out() {
+        for wait in [true, false] {
+            let region = title(16 * PAGE, true);
+            let (data, left) = (memory(16 * PAGE), memory(16 * PAGE));
+            let copy = Shadow::unbacked(region as u64, data, (16 * PAGE) as u64, false);
+            let other = Shadow::unbacked(region as u64, left, (16 * PAGE) as u64, false);
+            copy.update(region, 16 * PAGE);
+            other.update(region, 16 * PAGE);
+            other.written_in_test();
+            assert!(copy.goes_early() && !other.goes_early());
+            for round in 0..200u32 {
+                for page in 0..16 {
+                    // SAFETY: the test's own memory.
+                    unsafe { std::ptr::write_volatile((region + page * PAGE + 64) as *mut u32, round * 16 + page as u32 + 1) };
+                }
+                let spans = (0..16).flat_map(|p| [(copy.clone(), p), (other.clone(), p)]);
+                crate::host::refresh_early::run_in_test(spans.map(|(c, p)| (c, region + p * PAGE, region + (p + 1) * PAGE)).collect(), wait);
+                if wait {
+                    assert!(holds(&copy, data, region, 16 * PAGE), "round {round}: refreshed early");
+                }
+                // SAFETY: the test's own copy, written by nobody now.
+                let first = unsafe { *(left.add(64) as *const u32) };
+                assert_eq!(first, if round == 0 { 0 } else { (round - 1) * 16 + 1 }, "a copy lists write");
+                // Written after: the refresh takes it.
+                // SAFETY: the test's own memory.
+                unsafe { std::ptr::write_volatile((region + 128) as *mut u32, round + 7) };
+                copy.update(region, 16 * PAGE);
+                other.update(region, 16 * PAGE);
+                assert!(holds(&copy, data, region, 16 * PAGE) && holds(&other, left, region, 16 * PAGE), "round {round}");
+            }
+        }
+    }
+
+    /// `VICTORY_GPU_ONLY`: a copy of memory only the GPU uses is left alone:
+    /// nothing comes up, nothing is asked or guarded, shader writes are not
+    /// declared; memory around it and the same memory once freed, or with the
+    /// switch off, are as ever.
+    #[test]
+    fn a_copy_of_the_gpus_own_memory_is_left_alone() {
+        for on in [true, false] {
+            let region = title(8 * PAGE, true);
+            crate::watch::GPU_ONLY_IN_TEST.set(on);
+            crate::watch::title_memory_gpu_only(region + 2 * PAGE, 4 * PAGE);
+            let (own, around) = (memory(4 * PAGE), memory(8 * PAGE));
+            let copy = Shadow::unbacked((region + 2 * PAGE) as u64, own, (4 * PAGE) as u64, false);
+            let whole = Shadow::unbacked(region as u64, around, (8 * PAGE) as u64, false);
+            assert_eq!((copy.gpu_only(), whole.gpu_only()), (on, false));
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes(region as *mut u8, 5, 8 * PAGE) };
+            assert_eq!(copy.nothing_new(region + 2 * PAGE, 4 * PAGE), on);
+            let took = copy.update(region + 2 * PAGE, 4 * PAGE);
+            assert_eq!(took, if on { 0 } else { 4 * PAGE });
+            // SAFETY: the test's own copy.
+            assert_eq!(unsafe { *own }, if on { 0 } else { 5 });
+            assert_eq!(crate::watch::guarded(region + 2 * PAGE, region + 6 * PAGE), !on);
+            assert_eq!(whole.update(region, 8 * PAGE), 8 * PAGE, "around it: as ever");
+            assert!(holds(&whole, around, region, 8 * PAGE));
+            copy.writing(region + 2 * PAGE, PAGE);
+            copy.copy_back_done(&[(region + 2 * PAGE, region + 3 * PAGE)]);
+            // Freed: what is made after is a copy as any.
+            crate::watch::title_memory_freed(region + 2 * PAGE, 4 * PAGE);
+            let after = memory(4 * PAGE);
+            let copy = Shadow::unbacked((region + 2 * PAGE) as u64, after, (4 * PAGE) as u64, false);
+            assert!(!copy.gpu_only());
+            assert_eq!(copy.update(region + 2 * PAGE, 4 * PAGE), 4 * PAGE);
+            crate::watch::GPU_ONLY_IN_TEST.set(false);
+        }
     }
 
     /// With `VICTORY_REFRESH_DIRTY`, of a range nothing wrote: the quick look

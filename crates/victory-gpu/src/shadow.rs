@@ -113,6 +113,11 @@ pub(crate) struct Shadow {
     gone: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Of title memory only the GPU uses, whole (`crate::watch::gpu_only`, as
+    /// it was when the copy was made): the copy is all there is of it. Nothing
+    /// is brought up from the title, and what shaders write is not
+    /// snapshotted, compared, fetched or put back (as for a copy in place).
+    gpu_only: bool,
     /// An arena of title memory by address ([`by_address`] with `own`): the
     /// memory it is a copy of is ours, and is itself the CPU's side (`data`
     /// points at it). Nothing compares it with another copy: its owner
@@ -777,7 +782,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && !s.gpu_only && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -1742,6 +1747,22 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+/// Has `work` called on up to `threads` of the kept threads, whenever they
+/// are free, and waits for none of it.
+pub(crate) fn wide_aside(threads: usize, work: impl Fn() + Send + Sync + 'static) {
+    let workers = workers();
+    let work = Arc::new(work);
+    {
+        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..threads.min(wide_threads()) {
+            let work = work.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            jobs.push_back((0, Box::new(move || work())));
+        }
+    }
+    workers.more.notify_all();
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -3825,6 +3846,14 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // Nothing to bring up; only kept alive with the list, as the step
+        // would have kept it.
+        if self.gpu_only {
+            if list.first_use(1 << 62 | Arc::as_ptr(self) as usize) {
+                list.keep(&self.buffer);
+            }
+            return;
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3870,6 +3899,7 @@ impl Shadow {
             changes_only: Default::default(),
             gone: Default::default(),
             mapped: false,
+            gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
             own_side: false,
             place: None,
         }
@@ -3897,7 +3927,7 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -3914,7 +3944,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return;
         }
         let range = (address, address + len);
@@ -4034,7 +4064,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return 0;
         }
         let snapshot = lock(&self.before, Lane::Copies);
@@ -4238,7 +4268,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return;
         }
         let mut pending = self.pending.hold();
@@ -4614,7 +4644,7 @@ impl Shadow {
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself. Its own CPU side:
         // nothing to copy, its owner said what changed.
-        if self.place.is_some() || self.own_side {
+        if self.place.is_some() || self.own_side || self.gpu_only {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4649,11 +4679,22 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// Whether the copy may be refreshed while its submission waits for
+    /// flights (`crate::host::refresh_early`): guarded title memory no list
+    /// ever declared shader writes to.
+    pub(crate) fn goes_early(&self) -> bool {
+        self.place.is_none()
+            && !self.own_side
+            && !self.written.load(Ordering::Relaxed)
+            && self.watched.load(Ordering::Relaxed) == GUARDED
+            && !self.pending.any()
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() || self.own_side {
+        if self.place.is_some() || self.own_side || self.gpu_only {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4866,6 +4907,22 @@ impl Shadow {
                     map.remove(&at);
                 } else {
                     REFRESH_CHECKS[2].fetch_add(1, Ordering::Relaxed);
+                    if self.missed(at, n) {
+                        let missed = REFRESH_CHECKS[3].fetch_add(1, Ordering::Relaxed) + 1;
+                        if missed <= 64 || missed.is_power_of_two() {
+                            tracing::error!(
+                                missed,
+                                copy = self.id,
+                                copy_start = format_args!("{start:#x}"),
+                                copy_bytes = self.len,
+                                address = format_args!("{at:#x}"),
+                                on_the_card = self.card.is_some(),
+                                window = self.window,
+                                port_guard = crate::watch::port_guard(),
+                                "a write to title memory was missed: the block is known to be unchanged and is not (VICTORY_REFRESH_CHECK=1)"
+                            );
+                        }
+                    }
                     let times = map.entry(at).or_insert(0);
                     *times += 1;
                     if *times == 3 {
@@ -4889,6 +4946,45 @@ impl Shadow {
             // The first bytes of the next 64 KiB block.
             at = (at / PAGE + 1) * PAGE;
         }
+    }
+
+    /// Whether the copy's bytes at `[at, at + n)` (inside a block) differ from
+    /// title memory's while all that would tell of a write says there was
+    /// none, before the bytes are read and after, three times with a moment
+    /// between (a landing beside the guards puts its bytes in first and tells
+    /// of them just after). A write since the refresh is told by its fault:
+    /// then nothing is missed, the next refresh takes it.
+    fn missed(&self, at: usize, n: usize) -> bool {
+        let mut title = vec![0u8; n];
+        (0..3).all(|time| {
+            if time != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if !self.known_taken(at, n) || !crate::host::read_into(at as *const u8, &mut title) {
+                return false;
+            }
+            // SAFETY: `[at, at + n)` lies inside the buffer, as in `refresh_check`.
+            let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - self.start as usize).cast_const(), n) };
+            let differs = copy != &title[..];
+            differs && self.known_taken(at, n)
+        })
+    }
+
+    /// Whether the guards hold `[at, at + n)`'s block read-only and unwritten,
+    /// and the copy took it since. (Not what a submission's asking says: that
+    /// is as of the asking, and a write since is none of its.)
+    fn known_taken(&self, at: usize, n: usize) -> bool {
+        crate::watch::block_published(at / PAGE) && self.looked_unchanged(at, at + n) && crate::watch::block_published(at / PAGE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn written_in_test(&self) {
+        self.written.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn missed_in_test(&self, at: usize, n: usize) -> bool {
+        self.missed(at, n)
     }
 
     /// Copies the pages of `[from, to)` written after their last copy
@@ -5175,6 +5271,11 @@ impl Shadow {
         self.card_changed(origin::ARENA_WHOLE, from, to);
     }
 
+    /// Whether the copy is of title memory only the GPU uses.
+    pub(crate) fn gpu_only(&self) -> bool {
+        self.gpu_only
+    }
+
     /// Whether the copy's memory is its CPU side ([`by_address`] with `own`).
     pub(crate) fn own_side(&self) -> bool {
         self.own_side
@@ -5264,7 +5365,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.place.is_some() || self.gpu_only {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -7102,7 +7203,7 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// With `VICTORY_REFRESH_CHECK=1`, since the last line: the refreshes
 /// checked, the 64 KiB blocks compared, and those found differing (once or
 /// more; three in a row is said on its own).
-static REFRESH_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static REFRESH_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether refreshes are checked against title memory
 /// (`VICTORY_REFRESH_CHECK=1`, [`Shadow::refresh_check`]).
@@ -7197,9 +7298,10 @@ pub(crate) fn dirty_counts() -> [u64; 7] {
 /// With the frame line: [`REFRESH_CHECKS`] per frame over `frames`.
 pub(crate) fn refresh_check_line(frames: f64) {
     let [refreshes, blocks, differing] = [0, 1, 2].map(|i| REFRESH_CHECKS[i].swap(0, Ordering::Relaxed));
+    let missed = REFRESH_CHECKS[3].load(Ordering::Relaxed);
     if refreshes > 0 {
         tracing::info!(
-            "refreshes checked against title memory per frame (VICTORY_REFRESH_CHECK=1): {:.0}, {:.0} blocks compared, {:.1} differing (a write since the refresh, or missed)",
+            "refreshes checked against title memory per frame (VICTORY_REFRESH_CHECK=1): {:.0}, {:.0} blocks compared, {:.1} differing (a write since the refresh, or missed), {missed} missed since the start",
             refreshes as f64 / frames,
             blocks as f64 / frames,
             differing as f64 / frames

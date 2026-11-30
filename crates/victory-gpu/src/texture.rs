@@ -1729,6 +1729,8 @@ impl Staging {
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            #[cfg(feature = "diagnostics")]
+            crate::watch::pool_used(crate::watch::PoolUse::Texture, self.memory as usize, size);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = self.digests(read);

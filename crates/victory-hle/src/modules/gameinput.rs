@@ -1441,9 +1441,10 @@ mod host {
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 // A scripted run with no pad gets a host pad in slot 0: the
-                // title's account screen does not take the stand-in's A.
-                #[cfg(feature = "diagnostics")]
-                if slot == 0 && std::env::var_os("VICTORY_KEYS").is_some() {
+                // title's account screen does not take the stand-in's A. (Not
+                // with the keyboard and mouse as the pad: a second one, for
+                // the whole run, would be there for nothing.)
+                if slot == 0 && scripted_at_all() && !kbm::live::enabled() {
                     let mut pad = convert(&state.Gamepad);
                     for vk in scripted() {
                         if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
@@ -1456,13 +1457,11 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
-            #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
@@ -1474,10 +1473,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
             self.scripted.clone_from(&down);
             self.held.clear();
             if focused() {
@@ -1528,12 +1524,18 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
+    /// Whether there is a script of keys (`VICTORY_KEYS`, not empty).
+    fn scripted_at_all() -> bool {
+        static ANY: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_KEYS").is_some_and(|v| !v.is_empty()));
+        *ANY
+    }
+
+    /// `VICTORY_KEYS=<seconds>:<key>,...` (the launcher's "Skip the intro",
+    /// and unattended runs) holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
