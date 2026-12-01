@@ -150,9 +150,24 @@ diagnose() {
         printf 'VALHALLA: Wine could not start the program (code 53), and says not why. Proton: %s; its folder: %s\n' "$PROTON" "$PREFIX" >&2
     fi
 }
+# Windows programs (Wine too) cannot open a folder whose name ends with a dot or a space or has
+# one of these characters: the files look missing (issue 34). Says which name.
+folder_fault() {
+    local part rest="$1"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"; [ "$part" = "$rest" ] && rest="" || rest="${rest#*/}"
+        case "$part" in ''|.|..) continue ;; esac
+        case "$part" in
+            *.|*' ') printf 'the folder name "%s" ends with a dot or a space, which Windows programs cannot open: rename it without' "$part"; return 0 ;;
+            *[\?\*\\\<\>\|\"]*) printf 'the folder name "%s" has a character Windows programs cannot open (one of ? * \\ < > | "): rename it without' "$part"; return 0 ;;
+        esac
+    done
+    return 1
+}
 if [[ -n "${VICTORY_EXE:-}" ]]; then
     [[ -f "$VICTORY_EXE" ]] || fail "Valhalla is not built yet: no $VICTORY_EXE (README, step 1)"
     if [[ "${1:-}" == diagnose ]]; then diagnose; exit 0; fi
+    if [[ "${1:-}" == shaders && -n "${2:-}" ]] && why="$(folder_fault "$2")"; then fail "$why ($2)"; fi
     with_ms_d3d "$VICTORY_EXE" "${1:-}"
     # (The title is this process, for what stops it; the tools are waited for.)
     [[ "${1:-}" == run ]] && exec "$PROTON/files/bin/wine" "$VICTORY_EXE" "$@"

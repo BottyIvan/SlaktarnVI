@@ -149,6 +149,23 @@ def fsr_there() -> bool:
     return (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
 
 
+def folder_fault(path: Path) -> str:
+    """Why a folder of this name is not found by a Windows program (Wine too): empty when it is fine.
+    Windows drops a dot or a space at the end of a name (a folder beside it without the dot is
+    opened instead), and has no names with these characters; the files then look missing, and the
+    shaders of none of them were prepared (issue 34 of the public repository)."""
+    for part in Path(path).parts:
+        if part in ("/", ".", ".."):
+            continue
+        if part[-1] in ". ":
+            end = "dot" if part[-1] == "." else "space"
+            return f'the folder name "{part}" ends with a {end}, which Windows programs cannot open: rename it without'
+        bad = [c for c in '?*\\<>|"' if c in part]
+        if bad:
+            return f'the folder name "{part}" has a {bad[0]} in it, which Windows programs cannot open: rename it without'
+    return ""
+
+
 def dll_fault(data: bytes) -> str:
     """What is wrong with a DLL ("": a whole 64-bit x86 one; run-victory.sh checks the same)."""
     try:
@@ -515,7 +532,8 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
         rows.append(("Proton's patches", "in" if patched else "not in: about half the frame rate, and random crashes (Tools, Set up Proton)", patched))
     folder = game_dir or Settings.load().game_path()
     game = game_exe(folder)
-    rows.append(("Game files", str(folder) if game else f"no executable in {folder}", game is not None))
+    fault = folder_fault(folder)
+    rows.append(("Game files", fault or (str(folder) if game else f"no executable in {folder}"), game is not None and not fault))
     rows.append(("Valhalla build", "found" if EXE.exists() else "missing (build it first)", EXE.exists()))
     compiler, ok = shader_compiler()
     rows.append(("Shader compiler", compiler, ok))
@@ -1311,6 +1329,11 @@ def run_window() -> int:
         def prepare(self) -> None:
             if self.tool is not None:
                 return
+            fault = folder_fault(self.s.game_path())
+            if fault:
+                self.play_after_prepare = False
+                QMessageBox.warning(self, "Valhalla", f"The shaders cannot be prepared: {fault}.")
+                return
             self.console_out.clear()
             steps = [["bash", str(BASE / "run-victory.sh"), "shaders", str(self.s.game_path())],
                      ["bash", str(BASE / "run-victory.sh"), "warm", "--used"]]
@@ -1385,6 +1408,10 @@ def run_window() -> int:
                 QMessageBox.warning(self, "Valhalla", "There is no game executable in that folder"
                                     + (f" ({os.environ['GAME_EXE']}, named by GAME_EXE)." if os.environ.get("GAME_EXE") else "."))
                 return
+            fault = folder_fault(Path(chosen))
+            if fault:
+                QMessageBox.warning(self, "Valhalla", f"That folder cannot be used: {fault}.")
+                return
             self.s.game_dir = chosen
             self.s.save()
             self.game_label.setText(chosen)
@@ -1431,6 +1458,11 @@ def selftest() -> int:
     was = apply_preset(Settings(preset="Low", resolution="1920x1080"), "Low")
     assert was.preset == "Custom" and was.resolution == "1920x1080"
     # A DLL that is none, or another processor's, is told; so is a Proton.
+    for name in ("a b 1.0", "a..b", ".hidden", "c:d", "åäö 1.0", "sp in side", "./x", "../x", "/x/y"):
+        assert folder_fault(Path("/games") / name) == "", name
+    for name, what in (("x 1.0.", "dot"), ("sp ", "space"), ("mid./inner", "dot"), ("q?x", "?"), ("st*r", "*"),
+                       ("b\\s", "\\"), ("l<t", "<"), ("g>t", ">"), ("p|p", "|"), ('q"q', '"')):
+        assert what in folder_fault(Path("/games") / name), name
     assert dll_fault(b"<!DOCTYPE html>" + b" " * 5000) == "damaged or no DLL"
     head = bytearray(b"MZ" + bytes(0x3A) + (0x40).to_bytes(4, "little") + b"PE\0\0" + bytes(20 + 240 + 40))
     head[0x44:0x46], head[0x46:0x48], head[0x54:0x56] = (0x8664).to_bytes(2, "little"), (1).to_bytes(2, "little"), (240).to_bytes(2, "little")

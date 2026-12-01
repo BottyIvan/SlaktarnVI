@@ -96,9 +96,24 @@ if [ -n "${MESA_PREFIX:-}" ]; then
     [ -f "$VK_DRIVER_FILES" ] || VK_DRIVER_FILES="$MESA_PREFIX/share/vulkan/icd.d/radeon_icd.json"
     [ -f "$VK_DRIVER_FILES" ] || fail "MESA_PREFIX: no radeon_icd.x86_64.json or radeon_icd.json in $MESA_PREFIX/share/vulkan/icd.d"
 fi
+# Windows programs (Wine too) cannot open a folder whose name ends with a dot or a space or has
+# one of these characters: the files look missing (issue 34). Says which name.
+folder_fault() {
+    local part rest="$1"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"; [ "$part" = "$rest" ] && rest="" || rest="${rest#*/}"
+        case "$part" in ''|.|..) continue ;; esac
+        case "$part" in
+            *.|*' ') printf 'the folder name "%s" ends with a dot or a space, which Windows programs cannot open: rename it without' "$part"; return 0 ;;
+            *[\?\*\\\<\>\|\"]*) printf 'the folder name "%s" has a character Windows programs cannot open (one of ? * \\ < > | "): rename it without' "$part"; return 0 ;;
+        esac
+    done
+    return 1
+}
 # GAME_DIR: the game's folder (its own files; default game/ beside this script).
 gamedir="${GAME_DIR:-$PWD/game}"
 [ -d "$gamedir" ] || fail "the game's folder is not there: $gamedir (choose it in the launcher's settings, or GAME_DIR=)"
+if why="$(folder_fault "$gamedir")"; then fail "$why ($gamedir)"; fi
 # GAME_EXE: the executable's file name; without it, the folder's biggest one.
 if [ -n "${GAME_EXE:-}" ]; then
     game="$gamedir/$GAME_EXE"
