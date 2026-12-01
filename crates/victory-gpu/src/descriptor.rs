@@ -1443,8 +1443,16 @@ fn words_for(view: View) -> [u32; 2] {
     words_as(view, filler::mode())
 }
 
-fn words_as(view: View, mode: filler::Mode) -> [u32; 2] {
+fn words_as(mut view: View, mode: filler::Mode) -> [u32; 2] {
     use std::sync::atomic::Ordering::Relaxed;
+    if let View::Placed(unordered, resource, desc) = &mut view {
+        *resource = crate::resource::placed_description_key(*resource);
+        // The SRV union starts at byte 16; the preceding word is padding.
+        // In a UAV it is part of the union and must be retained.
+        if !*unordered && !crate::resource::placed_filler_kept() {
+            desc[3] = 0;
+        }
+    }
     let view = filler::named(view, mode);
     if inline() {
         match &view {
@@ -2293,8 +2301,14 @@ mod tests {
         // that mean nothing too, which come back but with
         // `VICTORY_VIEW_FILLER=0`).
         let kept = filler::mode() != filler::Mode::Blank;
-        let resource: [u32; 14] = std::array::from_fn(|k| if kept || !matches!(k, 1 | 13) { 0x5ee0_0000 + k as u32 } else { 0 });
+        let mut resource = crate::resource::placed_description_key(std::array::from_fn(|k| 0x5ee0_0000 + k as u32));
         let mut desc: [u32; 16] = std::array::from_fn(|k| if kept || k < 12 { 0x7a70_0000 + k as u32 } else { 0 });
+        if !kept {
+            resource = filler::meaningful(false, &resource, &desc).0;
+        }
+        if !kept || !crate::resource::placed_filler_kept() {
+            desc[3] = 0;
+        }
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2332,6 +2346,78 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn placed_views_ignore_resource_padding() {
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        if crate::resource::placed_description_key([1; 14])[1] != 0 {
+            return;
+        }
+        let mut desc = [0u32; 16];
+        desc[1] = 3;
+        desc[10] = 0x1234_0000;
+        let first = words_for(View::Placed(false, resource, desc));
+        for n in 1..=10_000 {
+            let mut padded = resource;
+            padded[1] = n;
+            padded[13] = n * 17;
+            assert_eq!(words_for(View::Placed(false, padded, desc)), first);
+        }
+        assert_eq!(view_at(first[0], first[1]), Some(View::Placed(false, resource, desc)));
+        let mut other_resource = resource;
+        other_resource[4] += 1;
+        assert_ne!(words_for(View::Placed(false, other_resource, desc)), first);
+        let mut other_desc = desc;
+        other_desc[10] += 0x10000;
+        assert_ne!(words_for(View::Placed(false, resource, other_desc)), first);
+        other_desc = desc;
+        other_desc[2] = 1;
+        assert_ne!(words_for(View::Placed(false, resource, other_desc)), first);
+        assert_ne!(words_for(View::Placed(true, resource, desc)), first);
+    }
+
+    #[test]
+    fn placed_shader_views_ignore_only_their_alignment_padding() {
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[0] = 98;
+        desc[1] = 4;
+        desc[2] = 5768;
+        desc[4] = 2;
+        desc[5] = 4;
+        desc[10] = 0x1234_0000;
+        let first = words_for(View::Placed(false, resource, desc));
+        let keep_filler = crate::resource::placed_filler_kept() && filler::mode() != filler::Mode::Blank;
+        for padding in 1..=10_000 {
+            let mut other = desc;
+            other[3] = padding;
+            let words = words_for(View::Placed(false, resource, other));
+            if keep_filler {
+                assert_ne!(words, first);
+            } else {
+                assert_eq!(words, first);
+            }
+        }
+        assert_eq!(view_at(first[0], first[1]), Some(View::Placed(false, resource, desc)));
+
+        let mut other = desc;
+        other[4] += 1;
+        assert_ne!(words_for(View::Placed(false, resource, other)), first);
+        let unordered = words_for(View::Placed(true, resource, desc));
+        other = desc;
+        other[3] = 1;
+        assert_ne!(words_for(View::Placed(true, resource, other)), unordered);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_and_unordered_view_unions_have_different_offsets() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        };
+        assert_eq!(std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+        assert_eq!(std::mem::offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 8);
     }
 
     #[test]

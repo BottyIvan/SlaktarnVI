@@ -79,6 +79,11 @@ without ray tracing first, then with it.
 - Fullscreen (off by default; the picture keeps its shape on ultrawide screens) and a compact overlay,
   both by BottyIvan.
 
+Placed view records ignore resource-description padding and shader-view
+alignment padding by default; unordered-view fields are retained.
+`VICTORY_PLACED_FILLER=1` keeps those words for comparison, except when
+`VICTORY_VIEW_FILLER=0` also removes them.
+
 **2026-11-30, third update: picture fixes found in other forks** (not faster)
 - BC7 textures of one kind were read one step off: coloured specks (confetti) on faces and clothes.
 - Clothes' and faces' decorations are baked after the uploads they need (`VICTORY_THIN_BAKE`): against
