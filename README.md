@@ -5,11 +5,16 @@
 ### Valhalla, by Slaktarn
 
 **A compatibility layer that runs an Xbox Series title natively on a PC, from files you supply.**
-Made for **Linux under Proton** and AMD Radeon cards.
+**Linux only. AMD Radeon only.**
 
-[Status](#status) · [Quick start](#quick-start-linux) · [How it works on Linux](#how-it-works-on-linux) · [FSR](#fsr-which-one-do-i-get) · [Keyboard and mouse](#keyboard-and-mouse) · [Problems](#something-is-wrong) · [Windows](#windows)
+[Status](#status) · [Quick start](#quick-start-linux) · [How it works on Linux](#how-it-works-on-linux) · [FSR](#fsr-which-one-do-i-get) · [Keyboard and mouse](#keyboard-and-mouse) · [Problems](#something-is-wrong) · [Not supported](#windows-not-supported)
 
 </div>
+
+> [!WARNING]
+> **This is a Linux build, for AMD Radeon cards.** It runs under Proton on Linux.
+> **Windows, NVIDIA and Intel are not supported**: nothing here is made for or tested on them. On
+> Windows, or with an NVIDIA or Intel card, please use a project made for that.
 
 > [!IMPORTANT]
 > **No game files, code or assets are in this repository, and no binaries built from them.**
@@ -103,7 +108,7 @@ without ray tracing first, then with it.
 - Phone calls, TVs and other filtered sound are heard (after ReTerryDavis/ReVIctory and zeex64).
 - About 8 ms a frame less on the tested PC (title memory on the card, the render-target pool left
   to the GPU, guards shared).
-- Windows: `scripts/play.ps1` writes a log of each run. Not tested here.
+- `scripts/play.ps1` writes a log of each run; Windows is not supported (below).
 
 **2026-11-30**
 - **FSR drew a black picture in release builds: fixed.** If you had sound and menus but no
@@ -135,7 +140,7 @@ sticks (thanks to pmaho), characters stretched to a point, a 3 fps scene, trees 
 - Ray tracing is slow and has picture problems.
 - Keyboard and mouse: some button meanings are guesses (change them with F1); in vehicles the
   mouse buttons do nothing yet.
-- Not tested here: cards other than RDNA 4, NVIDIA, Intel, and Windows. Several fixes came from
+- Not supported: Windows, NVIDIA, Intel. Not tested here: AMD cards other than RDNA 4. Several fixes came from
   people who reported them.
 
 </details>
@@ -405,10 +410,11 @@ first; your home folder's name is left out). The whole logs are in `~/.local/sha
 | Rust | 1.98.1 (`rust-toolchain.toml`), target `x86_64-pc-windows-msvc`, `cargo-xwin 0.24.1` |
 | Python | 3.14 with PySide6 6.12 (the launcher) |
 
-## Windows
+## Windows (not supported)
 
-VIctory, which this is built on, runs natively on Windows. **This fork is tuned and tested on Linux
-only**: nothing of it has been tested on Windows, so treat this as a starting point. The Linux
+**Windows is not supported by this fork.** VIctory, which this is built on, runs natively on Windows;
+this fork is made, tuned and tested on Linux only. What follows is kept for those who want to try on
+their own, without support: please do not open issues for it. The Linux
 launcher, the wineserver patch and `linux/*.sh` are not needed there.
 
 <details>
