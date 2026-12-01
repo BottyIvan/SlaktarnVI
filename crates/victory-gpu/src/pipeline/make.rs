@@ -54,6 +54,9 @@ pub(crate) struct Pending {
     /// Microseconds draws have waited for it, over all frames
     /// ([`each_budget`]).
     waited_us: AtomicU64,
+    /// The last frame whose wait for it was counted into `waited_us`, plus
+    /// one: the recording threads of a frame wait side by side ([`wait_compute`]).
+    counted_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -90,6 +93,7 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
+            counted_frame: AtomicU64::new(0),
         }
     }
 
@@ -208,6 +212,19 @@ fn compute_budget() -> Duration {
     })
 }
 
+/// The most a compute pass's pipeline is waited for over all frames
+/// (`VICTORY_COMPUTE_WAIT_EACH_MS`; 10 s, 0: no end). One that is never made
+/// (a compiler that does not come back on it) took the whole half second of
+/// every frame: 3.7 fps for the rest of the run instead of 17, the card and
+/// the CPU idle (2026-12-01, a program this card's compiler did not finish).
+fn compute_each() -> Option<Duration> {
+    static EACH: OnceLock<Option<Duration>> = OnceLock::new();
+    *EACH.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_EACH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        (millis != 0).then(|| Duration::from_millis(millis))
+    })
+}
+
 /// Whether the pipelines of compute passes are started when the title
 /// creates them, while it loads, known from an earlier run or not
 /// (`VICTORY_COMPUTE_EARLY=0`: those of earlier runs alone, as before).
@@ -233,10 +250,15 @@ fn compute_deadline(current: &mut Option<(u64, Instant)>, frame: u64, now: Insta
 /// the frame's first such wait, whichever thread that was: all of a frame's
 /// waits end together, and none takes another's time.
 fn wait_compute(p: &Pending, frame: u64, budget: Duration) {
+    let left = pipeline_left(compute_each(), Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+    if left.is_zero() {
+        return;
+    }
     static UNTIL: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
     let until = compute_deadline(&mut UNTIL.lock().unwrap_or_else(|e| e.into_inner()), frame, Instant::now(), budget);
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
+    let until = started.checked_add(left).map_or(until, |own| own.min(until));
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
@@ -248,6 +270,10 @@ fn wait_compute(p: &Pending, frame: u64, budget: Duration) {
     }
     drop(held);
     waiting.end();
+    // (Once a frame, not once a thread: they wait at the same time.)
+    if p.counted_frame.swap(frame.wrapping_add(1), Ordering::Relaxed) != frame.wrapping_add(1) {
+        p.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     let made = p.made.get().is_some();
     COMPUTE_WAITS[usize::from(made)].fetch_add(1, Ordering::Relaxed);
     if !made && !p.lost.load(Ordering::Relaxed) {
@@ -722,6 +748,35 @@ mod tests {
         assert_eq!(compute_deadline(&mut current, 8, later, budget), start + budget);
         assert_eq!(compute_deadline(&mut current, 7, later, budget), start + budget);
         assert_eq!(compute_deadline(&mut current, 9, later, budget), later + budget);
+    }
+
+    /// A compute pipeline that is never made is waited for until its own
+    /// limit is spent, then no more, frame after frame; the threads of one
+    /// frame that wait side by side count once.
+    #[test]
+    fn a_compute_pipeline_that_stays_being_made_is_not_waited_for_without_end() {
+        use super::*;
+        let Some(each) = compute_each() else { return };
+        let budget = Duration::from_millis(40);
+        let p = Pending::new(Vec::new(), None);
+        // Never queued, so never made.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| wait_compute(&p, u64::MAX - 200, budget));
+            }
+        });
+        let one = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
+        assert!(one >= Duration::from_millis(20) && one < Duration::from_millis(100), "counted {one:?} for one frame of 40 ms");
+        // 20 ms of its limit left: that is all it gets.
+        p.waited_us.store(each.saturating_sub(Duration::from_millis(20)).as_micros() as u64, Ordering::Relaxed);
+        let started = Instant::now();
+        wait_compute(&p, u64::MAX - 199, Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_millis(200), "past its own limit: {:?}", started.elapsed());
+        for frame in [u64::MAX - 198, u64::MAX - 197] {
+            let started = Instant::now();
+            wait_compute(&p, frame, Duration::from_millis(500));
+            assert!(started.elapsed() < Duration::from_millis(10), "waited again in frame {frame}");
+        }
     }
 
     /// A pipeline whose worker the driver's compiler never came back on is
