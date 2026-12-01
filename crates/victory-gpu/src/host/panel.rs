@@ -98,10 +98,10 @@ fn panel_size(scale: u32, compact: bool) -> (u32, u32) {
     }
 }
 
-/// Pixels to a dot for a picture that high: a 720-line screenshot of it
-/// shows one and a third.
+/// Pixels to a dot for a picture that high: 2 at 1440 lines and at 1080, 3 at 2160 (4 took a
+/// third more of the picture there than at 1440).
 fn scale(height: u32) -> u32 {
-    (height / 540).max(1)
+    ((height + 360) / 720).max(1)
 }
 
 /// What the box takes of a picture that high, in pixels.
@@ -747,6 +747,13 @@ mod tests {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
         }
+    }
+
+    #[test]
+    fn a_dot_is_the_same_share_of_a_4k_picture_as_of_a_1440p_one() {
+        assert_eq!([480, 720, 1080, 1440, 2160].map(scale), [1, 1, 2, 2, 3]);
+        let share = |height: u32| f64::from(taken(height).1) / f64::from(height);
+        assert!((share(2160) - share(1440)).abs() < 0.01, "{} against {}", share(2160), share(1440));
     }
 
     #[test]

@@ -293,11 +293,11 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
-    # The one preset, S70: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). The others
-    # (Low, Medium, High, Ultra) are gone since 2026-12-01: one that is tested, the rest by hand.
-    # Ray tracing off: it is slow and has picture problems (it stays a switch of its own).
-    "S70": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                frame_generation=True, frame_cap="60 fps",
+    # The one preset, S70: 4K output from 2560x1440, no frame generation (Slaktarn's RX 9070 XT,
+    # 9800X3D; the settings of 2026-12-01). The others (Low, Medium, High, Ultra) are gone: one that
+    # is tested, the rest by hand. Ray tracing off: it is slow and has picture problems.
+    "S70": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
+                frame_generation=False, frame_cap="60 fps",
                 ray_tracing=False, safe_mode=False, reflections_hold=True, ambient=0.8,
                 stats_overlay=True, skip_intro=True),
 }
@@ -316,10 +316,14 @@ def card_memory_gb(cards: str = "/sys/class/drm") -> float:
 
 def preset_values(name: str) -> dict:
     """A preset as it is on this PC: on cards of 8 GB and less the picture is 1080p (1440p's and
-    4K's render targets leave the world's textures no room there)."""
+    4K's render targets leave the world's textures no room there), and 4K is for cards of 16 GB
+    (15.4 GB in use there); others, and one whose memory is not known, get 1440p."""
     values = dict(PRESETS.get(name, {}))
-    if values and 0 < card_memory_gb() < 9:
+    memory = card_memory_gb()
+    if values and 0 < memory < 9:
         values["resolution"] = "1920x1080"
+    elif values and memory < 15:
+        values["resolution"] = "2560x1440"
     return values
 
 
@@ -1442,16 +1446,17 @@ def selftest() -> int:
     env = launch_env(s)
     assert env["VICTORY_FULLSCREEN"] == "0"
     assert launch_env(Settings(fullscreen=True))["VICTORY_FULLSCREEN"] == "1"
-    assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_UPSCALER"] == "7", env
-    assert env["VICTORY_FFX_SCALE"] == "0.6667" and env["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", env
+    assert env["VICTORY_OUTPUT"] == "3840x2160" and env["VICTORY_UPSCALER"] == "7", env
+    assert env["VICTORY_FFX_SCALE"] == "0.6667" and "VICTORY_FIDELITYFX_FRAMEGEN" not in env, env
     assert env["FSR4_UPGRADE"] == "1" and env["VICTORY_FRAME_INTERVAL_MS"] == "16.667", env
     assert "RT" not in env and env["VICTORY_PIPELINE_WAIT_MS"] == "30", env
     # A card of 8 GB: the same at 1080p, and that is the preset there.
     card_memory_gb = lambda: 8.0
     small = apply_preset(Settings(), "S70")
     assert small.preset == "S70" and small.resolution == "1920x1080" and preset_values("S70")["fsr_quality"] == "Quality"
-    card_memory_gb = lambda: 0.0
-    assert preset_values("S70")["resolution"] == "2560x1440", "not known: as tested"
+    for gb, want in ((0.0, "2560x1440"), (8.0, "1920x1080"), (9.5, "2560x1440"), (12.0, "2560x1440"), (15.9, "3840x2160"), (24.0, "3840x2160")):
+        card_memory_gb = lambda gb=gb: gb
+        assert preset_values("S70")["resolution"] == want, (gb, want)
     card_memory_gb = lambda: 16.0
     low = launch_env(Settings(resolution="1920x1080", fsr_quality="Performance", fsr4=False, frame_cap="30 fps"))
     # A preset that is no more: its values stay, as settings of one's own.
@@ -1494,7 +1499,7 @@ def selftest() -> int:
     SETTINGS_FILE.write_text(json.dumps(dict(preset="S70", ray_tracing=True, console="series-s", low_memory=True,
                                              frame_cap="Unlimited", pipeline_wait_ms=500, resolution="1x1")))
     old = Settings.load()
-    assert not old.ray_tracing and old.frame_cap == "60 fps" and old.resolution == "2560x1440", old
+    assert not old.ray_tracing and old.frame_cap == "60 fps" and old.resolution == "3840x2160" and not old.frame_generation, old
     SETTINGS_FILE.write_text(json.dumps(dict(preset="Custom", ray_tracing=True, frame_cap="Unlimited", resolution="1x1")))
     old = Settings.load()
     assert old.ray_tracing and old.frame_cap == "60 fps" and old.resolution == "2560x1440" and old.preset == "Custom", old
@@ -1515,8 +1520,8 @@ def selftest() -> int:
     assert s2.preset == "S70" and apply_preset(s2, "nope").preset == "Custom"
     assert windows_path(Path("/a/b")) == "Z:\\a\\b"
     s70 = launch_env(apply_preset(Settings(), "S70"))
-    assert s70["VICTORY_OUTPUT"] == "2560x1440" and s70["VICTORY_FFX_SCALE"] == "0.6667", s70
-    assert s70["FSR4_UPGRADE"] == "1" and s70["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", s70
+    assert s70["VICTORY_OUTPUT"] == "3840x2160" and s70["VICTORY_FFX_SCALE"] == "0.6667", s70
+    assert s70["FSR4_UPGRADE"] == "1" and "VICTORY_FIDELITYFX_FRAMEGEN" not in s70, s70
     assert s70["VICTORY_FSR_VERSION"] == "4", s70
     assert launch_env(Settings(upscaler="fsr", fsr4=False))["VICTORY_FSR_VERSION"] == "3"
     import tempfile

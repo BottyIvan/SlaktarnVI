@@ -1,7 +1,7 @@
 # Starts the title with the settings this fork is played with (README.md, "Windows").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 #   scripts\play.ps1 -Exe <...> -S70 -FidelityFX <folder with the FidelityFX DLLs>
-# -S70          the S70 preset of the Linux launcher: 2560x1440 output, FSR at 0.6667 scale,
+# -S70          2560x1440 output, FSR at 0.6667 scale (the Linux launcher's S70 until 2026-12-01; it is 4K now),
 #               frame generation, 60 fps pacing, the info panel (needs -FidelityFX)
 # -FidelityFX   folder with amd_fidelityfx_upscaler_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
