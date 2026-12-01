@@ -19,6 +19,10 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+mod fullscreen;
+pub(crate) use fullscreen::fullscreen_window_message;
+use fullscreen::{fullscreen_requested, request_fullscreen};
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -260,12 +264,41 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+/// See [`mapped`].
+fn wait_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_BESIDE").is_none_or(|v| v != "0"))
+}
+
+/// An event of this thread's own, closed with it.
+fn own_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    struct Own(windows::Win32::Foundation::HANDLE);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            // SAFETY: an event of ours nobody waits on any more.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        // SAFETY: plain object creation.
+        static EVENT: Option<Own> = unsafe { CreateEventW(None, false, false, None) }.ok().map(Own);
+    }
+    EVENT.try_with(|e| e.as_ref().map(|e| e.0)).ok().flatten()
+}
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+///
+/// Threads wait beside one another (each sends a copy of its own, and waits
+/// for that with nothing held; `VICTORY_WAIT_BESIDE=0`: one after the other,
+/// as before). One after the other, each thread's wait had all those before
+/// it in it: on a cold cache the world's first frame, whose lists five
+/// threads record, took some 30 s of them, and the title's watchdog ended
+/// the run (issues 18 and 26 of the public repository).
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
@@ -322,10 +355,15 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        let (fence, value, shared) = (a.fence.clone(), a.value, a.event);
+        let beside = wait_beside().then(own_event).flatten();
+        let held = beside.is_none().then_some(aside);
+        if fence.GetCompletedValue() < value {
+            let event = beside.unwrap_or(shared);
+            fence.SetEventOnCompletion(value, event)?;
+            WaitForSingleObject(event, INFINITE);
         }
+        drop(held);
     }
     #[cfg(test)]
     stock::seam::wait_returned();
@@ -1163,6 +1201,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        crate::pipeline::wine::hook();
         Ok(Host {
             device,
             queue,
@@ -11621,6 +11660,15 @@ impl Host {
             };
             let copy = self.new_list()?;
             copy.close();
+            fullscreen::picture_is(width, height);
+            if fullscreen_requested(std::env::var_os("VICTORY_FULLSCREEN").as_deref())
+                && let Err(error) = request_fullscreen(hwnd)
+            {
+                tracing::warn!(
+                    %error,
+                    "could not request borderless fullscreen; continuing windowed"
+                );
+            }
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -11638,6 +11686,24 @@ impl Host {
                 framegen,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    /// Many threads wait for new card memory at once, and all come back.
+    #[test]
+    fn many_threads_wait_for_card_memory() {
+        let Some(host) = super::host() else { return };
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..40 {
+                        super::mapped(&host.device).expect("waited for");
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -12190,6 +12256,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if fullscreen_window_message(hwnd, message, wparam.0) {
+        return LRESULT(1);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

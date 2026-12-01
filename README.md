@@ -49,6 +49,23 @@ without ray tracing first, then with it.
 <details>
 <summary><b>What is new</b></summary>
 
+**2026-12-01: starts and first starts on other PCs**
+- **Set up Proton** (Tools, or `linux/setup-proton.sh`): the two Proton patches, built for you. About
+  twice the frame rate where they were missing (21 against 8 to 11 fps here), and no random crashes of
+  the game while it loads (memory that read as zeros).
+- **A crash of the driver's shader compiler no longer ends the game without a word** (code 3, with
+  GE-Proton 11-11 in 3 starts of 3, now 12 of 12 go on). The pipeline is left out and named in the log.
+- **No face, broken hair on a first start: fixed.** What the game makes once is waited for.
+- The wait for new card memory, which could end a first start at the game's own watchdog, runs side by side.
+- **Cards of 8 GB: no more black walls.** Textures get the memory first. 8 GB is the least; 4 GB stays mostly black.
+- `d3dcompiler_47.dll` or `dxil.dll` that is a web page, not whole, 32-bit or ARM64 is named before the
+  start (code 53, or a black world, before).
+- Prepare and Play use the same Proton, which is set up again when it changes; the launcher says what the
+  codes 3, 5, 53 and 137 mean.
+- One preset, **S70**, instead of five (1080p by itself on 8 GB cards).
+- Fullscreen (off by default; the picture keeps its shape on ultrawide screens) and a compact overlay,
+  both by BottyIvan.
+
 **2026-11-30, third update: picture fixes found in other forks** (not faster)
 - BC7 textures of one kind were read one step off: coloured specks (confetti) on faces and clothes.
 - Clothes' and faces' decorations are baked after the uploads they need (`VICTORY_THIN_BAKE`): against
@@ -162,18 +179,30 @@ the Windows SDK package on nuget.org.
 Choose the title's folder (anywhere outside this repository), choose a preset, press Play. The first start after a new build is slow for some seconds: the driver builds
 its cache. Pipelines are recorded while you play, so "Prepare" has something to do after one session.
 
-### Presets
+Graphics > **Fullscreen** requests borderless fullscreen on the primary display at the
+next launch. It is off by default. On a display of another
+shape (ultrawide) the picture keeps its own, with black beside it. The log records success or failure.
 
-| Preset | Output | FSR | Frame generation | Settings | Ray tracing |
-|---|---|---|---|---|---|
-| **Low** | 1080p | 3.1 Performance | on | Series X, 30 fps cap | off |
-| **Medium** | 1080p | 4 Quality | off | Series X | off |
-| **High** | 1440p | 4 Quality | on | Series X | off |
-| **S70** | 1440p | 4 Quality | on | Series X; the tested one | off |
-| **Ultra** | 4K | 4 Quality | on | Series X | off |
+### It ends without a word
 
-On cards that are not of the RX 9000 series, "4" is 3.1. Each preset was run for two minutes in a
-release build on the tested PC (2026-11-30): 12 to 21 real fps, the picture right, no crash.
+Started from VS Code or another Electron program, the game can inherit a realtime limit of 0 and the
+kernel kills it silently (found by Fedalv): start it from a terminal of its own or the desktop's menu.
+The log says so when it is the case.
+
+### The preset
+
+**S70**, the settings that are tested: 1440p, FSR 4 Quality (3.1 on cards that are not of the RX 9000
+series), frame generation, ray tracing off; on cards of 8 GB and less the same at 1080p. Change any
+setting and it is **Custom**. (Low, Medium, High and Ultra are gone: one that works instead of five.)
+
+### Set up Proton (do this once)
+
+Press **Set up Proton** in Tools, or run `./setup-proton.sh` in `linux/`. It makes a **copy** of
+Proton Experimental with two files built again from Valve's source with this project's patches:
+on the tested PC **about 21 fps with it and 8 to 11 without**, at the same place with the same
+settings, and memory that read as zeros (random crashes) in 2 of 60 test runs without, 0 of 60 with.
+Steam's own Proton is not changed; delete `linux/proton-patched` to undo it. Needs git, a C compiler,
+make, autoconf, flex and bison, and about 400 MB of download. Details: [docs/proton-patches.md](docs/proton-patches.md).
 
 ### Without the launcher
 
@@ -241,6 +270,12 @@ By hand: `VICTORY_FSR_VERSION=4` or `3`. "Game upscaler" in the launcher uses th
 > not in the title.
 
 **Frame generation** adds one frame for each real one (2x), in every build. FSR offers no 3x.
+
+In the launcher's Performance page, **Stats overlay** controls its initial visibility
+and **Overlay style** selects Full or Compact. Compact shows rendered FPS (excluding
+generated frames) and frame time as outlined text without a background. F3 toggles
+either style. Outside the launcher, set `VICTORY_PANEL=1` and optionally
+`VICTORY_PANEL_STYLE=compact` (the default style is full).
 
 ## Keyboard and mouse
 

@@ -419,10 +419,49 @@ unsafe impl Sync for Library {}
 /// wait for each other (the host's one exception to the library's thread
 /// safety: such a load may change that pipeline's entry). Names share 64
 /// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+fn same_name(name: &str) -> SameName {
+    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b))) % 64;
+    let mut taken = LOADING.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *taken >> at & 1 != 0 {
+        taken = LOADING.1.wait(taken).unwrap_or_else(|e| e.into_inner());
+    }
+    *taken |= 1 << at;
+    HOLDS.set(Some(at));
+    SameName
+}
+
+/// The 64 locks of [`same_name`], a bit each. (Not mutexes: a thread the
+/// driver's compiler never comes back on lets its one go, [`let_go`].)
+static LOADING: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+thread_local! {
+    /// The one of [`LOADING`] this thread holds.
+    static HOLDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+struct SameName;
+
+impl Drop for SameName {
+    fn drop(&mut self) {
+        let_go();
+    }
+}
+
+/// What this thread holds of [`LOADING`] is free again.
+pub(super) fn let_go() {
+    if let Ok(Some(at)) = HOLDS.try_with(std::cell::Cell::take) {
+        *LOADING.0.lock().unwrap_or_else(|e| e.into_inner()) &= !(1 << at);
+        LOADING.1.notify_all();
+    }
+}
+
+/// The library calls running now, for a line.
+pub(super) fn calls() -> String {
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    if calls.is_empty() {
+        return "no pipeline was being made".into();
+    }
+    calls.iter().map(|c| format!("{} {}", c.1, c.2)).collect::<Vec<_>>().join("; ")
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
@@ -591,6 +630,7 @@ unsafe extern "system" fn compiler_crashed(
         return 0; // EXCEPTION_CONTINUE_SEARCH: not ours
     }
     tracing::error!(name, "the driver's compiler crashed making a pipeline: it is left out");
+    super::make::worker_lost("the driver's compiler crashed");
     if let Some(dir) = DIR.get() {
         use std::io::Write;
         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(CRASHED_FILE));

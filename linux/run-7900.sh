@@ -126,6 +126,8 @@ VICTORY_EXE="$exe" \
 VICTORY_GAME_DIR="Z:${gamedir//\//\\}" \
     "${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' >> "$LOG"
 rc=${PIPESTATUS[0]}
+# 53: Wine could not load the program. What it was missing, into the log.
+[ "$rc" = 53 ] && VICTORY_EXE="$exe" ./run-victory.sh diagnose >> "$LOG" 2>&1
 # (What stopped it, if a script of ours did, also where it was started from.)
 grep -a '^VALHALLA: ' "$LOG" >&2
 echo "exit $rc" >> "$LOG"

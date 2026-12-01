@@ -856,6 +856,8 @@ pub(crate) fn kept_folder() -> Option<std::path::PathBuf> {
 }
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod wine;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

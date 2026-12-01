@@ -207,7 +207,9 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
+/// - Up to [`SMALL_MB`] (8 GB cards and smaller): `(16, 256)` MiB: the
+///   world's textures go first there.
+/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (10-12 GB cards, whose WDDM
 ///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
@@ -219,6 +221,9 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    if budget_mb <= SMALL_MB {
+        return (16, 256);
+    }
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
@@ -228,6 +233,31 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     } else {
         (1, (budget_mb / 4).min(8192))
     }
+}
+
+/// A card with a budget up to this (MiB) is small: one of 8 GB or less. What
+/// is put in its memory for speed alone (copies of title buffers, windows the
+/// CPU fills) left its textures none: at 8 GB the walls of a room were black
+/// (7.0 of 7.0 GB in use, 3.2 GB of it those; seen with RADV told the card has
+/// 8 GB, 2026-12-01; issue 32 of the public repository is such a card).
+const SMALL_MB: u64 = 9 * 1024;
+
+/// Whether the card is small ([`SMALL_MB`]; `VICTORY_SMALL_CARD=0`: no card
+/// is).
+fn small_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let small = std::env::var_os("VICTORY_SMALL_CARD").is_none_or(|v| v != "0")
+            && host().and_then(|h| h.video_memory()).is_some_and(|[budget, ..]| is_small(budget));
+        if small {
+            tracing::info!("a card of 8 GB or less: its memory goes to textures before buffers (VICTORY_SMALL_CARD=0: not)");
+        }
+        small
+    })
+}
+
+fn is_small(budget: u64) -> bool {
+    budget != 0 && budget >> 20 <= SMALL_MB
 }
 
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
@@ -269,6 +299,7 @@ fn card_limits() -> (u64, u64) {
         // them crosses the bus.
         if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
             && kib > 0
+            && !small_card()
         {
             min_bytes = kib << 10;
         }
@@ -602,7 +633,8 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if small_card() { 0 } else { asked << 20 }
     })
 }
 
@@ -7468,7 +7500,12 @@ mod window_tests {
 
         // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(10 * GIB)), (16, 512));
+        // 8 GB and less: textures go first.
+        assert_eq!(default_card_limits_mb(Some(4 * GIB)), (16, 256));
+        assert_eq!(default_card_limits_mb(Some(7 * GIB)), (16, 256));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 256));
+        assert!(super::is_small(7 * GIB) && super::is_small(8 * GIB) && !super::is_small(10 * GIB) && !super::is_small(0));
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 

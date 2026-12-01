@@ -54,6 +54,11 @@ mod blocked;
 mod framegen;
 #[cfg(windows)]
 mod host;
+/// Handles the fullscreen request on the thread that owns a title window.
+#[cfg(windows)]
+pub fn fullscreen_window_message(hwnd: *mut std::ffi::c_void, message: u32, token: usize) -> bool {
+    host::fullscreen_window_message(windows::Win32::Foundation::HWND(hwnd), message, token)
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

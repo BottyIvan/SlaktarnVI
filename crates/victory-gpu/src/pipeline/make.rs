@@ -41,12 +41,16 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Its worker was lost to it ([`worker_lost`]): it will not be made.
+    lost: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A compute pass (one shader, of that stage).
+    compute: bool,
     /// Microseconds draws have waited for it, over all frames
     /// ([`each_budget`]).
     waited_us: AtomicU64,
@@ -76,15 +80,23 @@ impl Pending {
         }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            compute: graphics.is_none() && matches!(shaders.as_slice(), [cs] if cs.stage == "compute"),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made,
+            lost: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
         }
+    }
+
+    /// Whether its first use waits apart from the frame's budget
+    /// ([`compute_budget`]).
+    fn waits_alone(&self) -> bool {
+        self.compute && !compute_budget().is_zero()
     }
 
     pub(super) fn key(&self) -> &str {
@@ -123,6 +135,7 @@ fn refused_on_panic(shaders: &[Arc<Shader>], make: impl FnOnce() -> Option<HostP
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.lost.load(Ordering::Relaxed) => Some(format!("lost to the driver's compiler {:?}", p.shaders)),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -171,6 +184,91 @@ fn screen_budget() -> Duration {
         Duration::from_millis(millis)
     })
 }
+
+/// What the first uses of compute passes may wait for their pipelines in a
+/// frame, apart from the frame's budget and whatever else waits in it
+/// (`VICTORY_COMPUTE_WAIT_MS`; half a second, 0: as before).
+///
+/// A compute pass can be one the title runs once and whose result it keeps:
+/// dropped, it is not run again. The table of each character's face is made
+/// so; on a first start, with no pipeline in any cache, its program was not
+/// ready within the frame's budget (30 ms with the launcher's settings) and
+/// the face was not drawn for the rest of the run (issues 25 and 27 of the
+/// public repository, a cold start of 2026-12-01). Their pipelines are made
+/// before the others too. After borntofrag34/VIctory-AMD-Linux, who found
+/// it. Half a second and not more: 10 s a frame froze a cold start there.
+fn compute_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500);
+        if millis != 0 {
+            tracing::info!(millis, "compute passes wait for their host pipeline by a budget of their own (VICTORY_COMPUTE_WAIT_MS)");
+        }
+        Duration::from_millis(millis)
+    })
+}
+
+/// Whether the pipelines of compute passes are started when the title
+/// creates them, while it loads, known from an earlier run or not
+/// (`VICTORY_COMPUTE_EARLY=0`: those of earlier runs alone, as before).
+fn compute_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_EARLY").is_none_or(|v| v != "0"))
+}
+
+/// The first wait in a frame sets its end for all; one for an older frame
+/// ends with the newest.
+fn compute_deadline(current: &mut Option<(u64, Instant)>, frame: u64, now: Instant, budget: Duration) -> Instant {
+    if let Some((newest, deadline)) = *current
+        && frame <= newest
+    {
+        return deadline;
+    }
+    let deadline = now + budget;
+    *current = Some((frame, deadline));
+    deadline
+}
+
+/// Waits for a compute pass's pipeline until it is made, or `budget` after
+/// the frame's first such wait, whichever thread that was: all of a frame's
+/// waits end together, and none takes another's time.
+fn wait_compute(p: &Pending, frame: u64, budget: Duration) {
+    static UNTIL: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let until = compute_deadline(&mut UNTIL.lock().unwrap_or_else(|e| e.into_inner()), frame, Instant::now(), budget);
+    let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
+        let rest = until.saturating_duration_since(Instant::now());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    waiting.end();
+    let made = p.made.get().is_some();
+    COMPUTE_WAITS[usize::from(made)].fetch_add(1, Ordering::Relaxed);
+    if !made && !p.lost.load(Ordering::Relaxed) {
+        let n = COMPUTE_WAITS[0].load(Ordering::Relaxed);
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                waited = COMPUTE_WAITS[1].load(Ordering::Relaxed),
+                shaders = ?p.shaders,
+                "a compute pass dropped: its pipeline is not made in time (what it makes once is missing)"
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, started.elapsed().as_micros() as u64);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = started;
+}
+
+/// Waits of compute passes whose pipeline was not made in time, and was.
+static COMPUTE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Waiting allowed for one pipeline over all frames, `None` for no limit
 /// (#73). The frame's budget alone let a pipeline whose build outlasts it,
@@ -222,7 +320,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
+    if p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
@@ -232,6 +330,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if p.lost.load(Ordering::Relaxed) {
+        return false;
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -239,7 +340,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.shaders.is_empty() {
+        return;
+    }
+    if super::library::wanted_early(&p.key) || (p.waits_alone() && compute_early()) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -261,6 +365,9 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` and `p` itself ([`each_budget`]) have
 /// budget left.
 fn wait(p: &Pending, frame: u64) {
+    if p.waits_alone() {
+        return wait_compute(p, frame, compute_budget());
+    }
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
@@ -296,7 +403,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -358,8 +465,8 @@ fn slow_limit() -> usize {
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Requested passes over the screen and compute passes: before all others,
+    /// and the only ones [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
@@ -392,7 +499,7 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && ((p.screen && screens_first()) || p.waits_alone()) {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -498,47 +605,89 @@ fn workers() -> bool {
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            // The host driver compiles on this thread: vkd3d-proton's DXIL
-            // to SPIR-V recursion can pass the default 2 MiB (Wine, RADV).
-            // Reserved, not committed.
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                .stack_size(PIPELINE_STACK)
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
+            if worker(i, i >= workers) {
                 running = true;
             }
         }
         running
     })
+}
+
+/// Starts worker `i` (the host driver compiles on it: [`PIPELINE_STACK`]);
+/// whether it runs.
+fn worker(i: usize, screens_only: bool) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(format!("victory-pipelines-{i}"))
+        .stack_size(PIPELINE_STACK)
+        .spawn(move || {
+            WORKER.set(Some((i, screens_only)));
+            // Below the title's own threads (loading, recording), and the
+            // streaming one, which is below normal itself
+            // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
+            }
+            loop {
+                let p = next(screens_only);
+                MAKING_NOW.set(Some(p.clone()));
+                p.make();
+                MAKING_NOW.set(None);
+                ended(&p);
+            }
+        });
+    if let Err(e) = &spawned {
+        tracing::warn!(error = %e, "no pipeline worker");
+    }
+    spawned.is_ok()
+}
+
+/// A worker is through with `p`, made or lost.
+fn ended(p: &Pending) {
+    if p.was_slow.load(Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now -= 1;
+        AVAILABLE.notify_all();
+    }
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    } else {
+        super::library::save(false);
+    }
+}
+
+thread_local! {
+    /// The pipeline this worker makes.
+    static MAKING_NOW: std::cell::Cell<Option<Arc<Pending>>> = const { std::cell::Cell::new(None) };
+    /// Which worker this thread is, and whether for passes over the screen.
+    static WORKER: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host driver's compiler crashed under this thread (`what` it was),
+/// which will not run again. If it is a worker that makes a pipeline, the
+/// pipeline counts as lost from now on (nothing waits for it, its draws are
+/// dropped), and another worker takes this one's place. False for any other
+/// thread. After Marvisak/VIctory 2401.
+pub(super) fn worker_lost(what: &str) -> bool {
+    let Ok(Some(p)) = MAKING_NOW.try_with(std::cell::Cell::take) else {
+        return false;
+    };
+    p.lost.store(true, Ordering::Relaxed);
+    tracing::error!(shaders = ?p.shaders, "{what} making a pipeline: its draws are dropped, the run goes on");
+    super::library::let_go();
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    ended(&p);
+    if let Ok(Some((i, screens_only))) = WORKER.try_with(std::cell::Cell::get) {
+        worker(i, screens_only);
+    }
+    true
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -561,6 +710,36 @@ fn drained() {
 
 #[cfg(test)]
 mod tests {
+    /// All waits of a frame for compute pipelines end together; a later
+    /// frame's have the whole budget again.
+    #[test]
+    fn waits_for_compute_pipelines_end_with_their_frame() {
+        use super::compute_deadline;
+        let (start, budget) = (std::time::Instant::now(), std::time::Duration::from_millis(500));
+        let later = start + std::time::Duration::from_millis(300);
+        let mut current = None;
+        assert_eq!(compute_deadline(&mut current, 8, start, budget), start + budget);
+        assert_eq!(compute_deadline(&mut current, 8, later, budget), start + budget);
+        assert_eq!(compute_deadline(&mut current, 7, later, budget), start + budget);
+        assert_eq!(compute_deadline(&mut current, 9, later, budget), later + budget);
+    }
+
+    /// A pipeline whose worker the driver's compiler never came back on is
+    /// not waited for, nor made again; a thread that makes none is not parked.
+    #[test]
+    fn a_lost_pipeline_is_not_waited_for() {
+        assert!(!super::worker_lost("a test"), "this thread makes no pipeline");
+        let p = std::sync::Arc::new(super::Pending::new(Vec::new(), None));
+        super::WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::MAKING_NOW.set(Some(p.clone()));
+        assert!(super::worker_lost("a test"));
+        let began = std::time::Instant::now();
+        assert!(super::ready(&p).is_none());
+        assert!(!super::now(&p));
+        assert!(began.elapsed() < std::time::Duration::from_millis(200));
+        assert!(!super::worker_lost("a test"), "once");
+    }
+
     use super::*;
 
     #[test]

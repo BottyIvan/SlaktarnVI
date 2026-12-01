@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import signal
 import subprocess
 import sys
@@ -114,7 +115,16 @@ def why_it_ended(tail: str) -> str:
         return said[-1]
     if m := re.findall(r"VIctory: (unhandled exception .*|host GPU failure.*|fatal.*)", tail):
         return "The game crashed: " + m[-1][:300]
+    if m := re.findall(r"ends the program \(code 3\).*", tail):
+        return "The Vulkan driver or Proton's Direct3D (vkd3d-proton) crashed, not the game: use Proton Experimental, update Mesa, and press Prepare in Tools."
+    code = re.findall(r"^exit (\d+)$", tail, re.M)[-1:]
+    said = {"3": "The Vulkan driver or Proton's Direct3D ended the game (code 3). Use Proton Experimental and update Mesa.",
+            "53": "Wine could not load the program (code 53).",
+            "137": "The system killed the game (code 137): no memory left, or a realtime limit (see README, Something is wrong).",
+            "5": "The game crashed (code 5)."}.get(code[0] if code else "")
     lines = [line for line in tail.splitlines() if line.strip() and not re.match(r"(info|fixme|warn):", line)]
+    if said:
+        return said + " The last lines of its log:\n\n" + "\n".join(line[:200] for line in lines[-6:])
     return "The game ended by itself. The last lines of its log:\n\n" + "\n".join(line[:200] for line in lines[-6:])
 
 
@@ -139,6 +149,22 @@ def fsr_there() -> bool:
     return (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
 
 
+def dll_fault(data: bytes) -> str:
+    """What is wrong with a DLL ("": a whole 64-bit x86 one; run-victory.sh checks the same)."""
+    try:
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
+            return "damaged or no DLL"
+        machine, n = struct.unpack_from("<HH", data, pe + 4)
+        table = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0]
+        end = max(sum(struct.unpack_from("<II", data, table + 40 * i + 16)) for i in range(n))
+    except (ValueError, struct.error):
+        return "damaged or no DLL"
+    if machine != 0x8664:
+        return "for another processor (the x64 folder's is needed)"
+    return "not whole (a download or unpacking that stopped?)" if len(data) < end else ""
+
+
 def shader_compiler() -> tuple[str, bool]:
     """Microsoft's shader compiler, without which the world is black: what is there, and whether it will do."""
     for folder in (BASE / "keep" / "ms-d3d", EXE.parent):
@@ -146,6 +172,8 @@ def shader_compiler() -> tuple[str, bool]:
             data = (folder / "d3dcompiler_47.dll").read_bytes()
         except OSError:
             continue
+        if fault := dll_fault(data):
+            return f"d3dcompiler_47.dll is {fault}", False
         if "6.3.9600".encode("utf-16-le") in data:
             return "too old (6.3.9600): the world would be black; use a Windows 10 or 11 SDK's", False
         return "found", True
@@ -198,8 +226,9 @@ KEY_LIST = [
 
 @dataclass
 class Settings:
-    preset: str = "High"
+    preset: str = "S70"
     resolution: str = "2560x1440"
+    fullscreen: bool = False
     upscaler: str = "fsr"  # "game": the title's own; "fsr": AMD FSR on the host
     fsr_quality: str = "Quality"
     fsr4: bool = True  # FSR 4 (machine learning, RDNA 4) in place of FSR 3.1
@@ -210,6 +239,7 @@ class Settings:
     ray_tracing: bool = False  # experimental, about a third slower
     safe_mode: bool = False  # without the newest, faster ways
     stats_overlay: bool = True
+    stats_overlay_style: str = "full"
     skip_intro: bool = True
     hw_log: bool = True
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
@@ -228,7 +258,7 @@ class Settings:
         try:
             data = json.loads(SETTINGS_FILE.read_text())
         except (OSError, ValueError):
-            return Settings()
+            return apply_preset(Settings(), "S70")
         known = {f.name for f in fields(Settings)}
         s = Settings(**{k: v for k, v in data.items() if k in known})
         # Choices that are no more (a frame cap that was taken out) are the usual ones again, and a
@@ -246,34 +276,39 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
-    # A lower-spec PC: 1080p, FSR Performance, frame generation for smoothness,
-    # 30 fps pacing. (The Series S profile and low memory mode are no choices
-    # here any more: with the first the title stops itself at its start on some
-    # PCs, issue 13; the second made every window wait for card memory, 4-5 fps.)
-    "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=False,
-                frame_generation=True, frame_cap="30 fps",
-                ray_tracing=False, safe_mode=False),
-    "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                   frame_generation=False, frame_cap="60 fps",
-                   ray_tracing=False, safe_mode=False),
-    "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                 frame_generation=True, frame_cap="60 fps",
-                 ray_tracing=False, safe_mode=False),
-    # S70: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). Ray tracing off since
-    # 2026-11-30: it is slow and has picture problems (it stays a switch of its own).
+    # The one preset, S70: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). The others
+    # (Low, Medium, High, Ultra) are gone since 2026-12-01: one that is tested, the rest by hand.
+    # Ray tracing off: it is slow and has picture problems (it stays a switch of its own).
     "S70": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                 frame_generation=True, frame_cap="60 fps",
                 ray_tracing=False, safe_mode=False, reflections_hold=True, ambient=0.8,
                 stats_overlay=True, skip_intro=True),
-    "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
-                  frame_generation=True, frame_cap="60 fps",
-                  ray_tracing=False, safe_mode=False),
 }
 
 
+def card_memory_gb(cards: str = "/sys/class/drm") -> float:
+    """The memory of the biggest AMD card here; 0: not known."""
+    most = 0
+    for f in Path(cards).glob("card[0-9]*/device/mem_info_vram_total"):
+        try:
+            most = max(most, int(f.read_text()))
+        except (OSError, ValueError):
+            pass
+    return most / 1024**3
+
+
+def preset_values(name: str) -> dict:
+    """A preset as it is on this PC: on cards of 8 GB and less the picture is 1080p (1440p's and
+    4K's render targets leave the world's textures no room there)."""
+    values = dict(PRESETS.get(name, {}))
+    if values and 0 < card_memory_gb() < 9:
+        values["resolution"] = "1920x1080"
+    return values
+
+
 def apply_preset(s: Settings, name: str) -> Settings:
-    values = PRESETS.get(name)
-    if values is None:
+    values = preset_values(name)
+    if not values:
         s.preset = "Custom"
         return s
     for k, v in values.items():
@@ -315,11 +350,13 @@ def launch_env(s: Settings) -> dict[str, str]:
         "LOG": str(LOG_FILE),
         "EXE": str(EXE),
         "VICTORY_OUTPUT": s.resolution,
+        "VICTORY_FULLSCREEN": "1" if s.fullscreen else "0",
         "VICTORY_FRAME_INTERVAL_MS": dict(FRAME_CAPS).get(s.frame_cap, "16.667"),
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
         "VICTORY_PIPELINE_WAIT_MS": "30",
         "VICTORY_PANEL": "1" if s.stats_overlay else "0",
+        "VICTORY_PANEL_STYLE": s.stats_overlay_style,
         "SKIP_INTRO": "1" if s.skip_intro else "0",
         "VICTORY_CARD_BUFFERS_MIN_KB": "64",
         "GAME_DIR": str(s.game_path()),
@@ -412,6 +449,28 @@ def proton_dir() -> Path | None:
     return None
 
 
+# The Proton Experimental the runs were tested with.
+TESTED_PROTON = 20261112
+
+
+def proton_note(proton: Path) -> str:
+    """What is to be said of a Proton ("": nothing)."""
+    try:
+        version = (proton / "version").read_text(errors="replace").strip()
+    except OSError:
+        return "no version file: is this a Proton folder?"
+    if "GE-Proton" in version or "cachyos" in version.lower():
+        return "not the Proton that was tested: the driver's side of some builds crashes on the game's shaders; Proton Experimental is"
+    if m := re.search(r"experimental.*-(20\d{6})", version):
+        return "older than the one tested: update Proton Experimental in Steam" if int(m.group(1)) < TESTED_PROTON else ""
+    return "not Proton Experimental, which is what was tested"
+
+
+def proton_patched(proton: Path) -> bool:
+    """Whether a Proton has this project's wineserver (setup-proton.sh, or made by hand)."""
+    return (proton / "valhalla-patched").exists() or (proton / "files" / "bin" / "wineserver.orig").exists()
+
+
 def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
     """(what, found, all right) for the system check."""
     rows = []
@@ -431,7 +490,7 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
                 ram_gb = int(line.split()[1]) / 1024 / 1024
     except OSError:
         pass
-    rows.append(("Memory", f"{ram_gb:.0f} GB" + ("" if ram_gb >= 30 else " (use Low memory mode)"), ram_gb >= 15))
+    rows.append(("Memory", f"{ram_gb:.0f} GB" + ("" if ram_gb >= 30 else " (the game wants about 30: under it the PC swaps and stutters)"), ram_gb >= 15))
     gpu = "?"
     if shutil.which("lspci"):
         try:
@@ -443,9 +502,17 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
                         break
         except (OSError, subprocess.SubprocessError):
             pass
-    rows.append(("Graphics card", gpu, gpu != "?"))
+    memory = card_memory_gb()
+    rows.append(("Graphics card", gpu + (f", {memory:.0f} GB" if memory else "")
+                 + (" (8 GB is the least: the picture is black for the most part with less)" if 0 < memory < 7 else ""),
+                 gpu != "?" and not 0 < memory < 7))
     proton = proton_dir()
     rows.append(("Proton", str(proton) if proton else "missing (Proton Experimental from Steam, or PROTON=)", proton is not None))
+    if proton:
+        note = proton_note(proton)
+        rows.append(("Proton's version", note or "as tested", not note))
+        patched = proton_patched(proton)
+        rows.append(("Proton's patches", "in" if patched else "not in: about half the frame rate, and random crashes (Tools, Set up Proton)", patched))
     folder = game_dir or Settings.load().game_path()
     game = game_exe(folder)
     rows.append(("Game files", str(folder) if game else f"no executable in {folder}", game is not None))
@@ -803,7 +870,7 @@ def run_window() -> int:
             presets = QHBoxLayout()
             presets.setSpacing(0)
             self.preset_buttons = QButtonGroup(self)
-            names = ["Low", "Medium", "High", "Ultra", "S70", "Custom"]
+            names = ["S70", "Custom"]
             for i, name in enumerate(names):
                 b = QPushButton(name.upper())
                 b.setObjectName("segfirst" if i == 0 else "seglast" if i == len(names) - 1 else "seg")
@@ -851,6 +918,10 @@ def run_window() -> int:
             self.resolution = QComboBox()
             self.resolution.addItems(RESOLUTIONS)
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
+            self.fullscreen = Toggle()
+            rows.add("Fullscreen", "Borderless fullscreen on the primary display; applies on the next launch. "
+                     "On a screen of another shape (ultrawide) the picture keeps its own, with black beside it.",
+                     self.fullscreen)
             self.frame_cap = QComboBox()
             self.frame_cap.addItems([n for n, _ in FRAME_CAPS])
             rows.add("Frame rate cap", "The pace the game runs its frames at.", self.frame_cap)
@@ -896,8 +967,15 @@ def run_window() -> int:
             rows.add("Safe mode", "Without the newest, faster ways, if something looks wrong.", self.safe_mode)
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
-            rows.add("Stats overlay", "Real and final fps and the frame's parts. F3 shows and hides it.",
+            rows.add("Stats overlay", "Rendered FPS (not including generated frames), final FPS and the frame's parts. "
+                     "F3 shows and hides it.",
                      self.stats_overlay)
+            self.stats_overlay_style = QComboBox()
+            self.stats_overlay_style.addItem("Full", "full")
+            self.stats_overlay_style.addItem("Compact", "compact")
+            rows.add("Overlay style", "Compact shows rendered FPS (not including generated frames) "
+                     "and frame time without a background.",
+                     self.stats_overlay_style)
             self.skip_intro = Toggle()
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
             self.hw_log = Toggle()
@@ -940,6 +1018,12 @@ def run_window() -> int:
             self.prepare_button.clicked.connect(self.prepare)
             rows.add("Shaders and pipelines", "After an update: translates every shader and builds the pipelines "
                      "the game used ahead, so the first minutes stutter less.", self.prepare_button)
+            self.setup_button = QPushButton("Set up Proton")
+            self.setup_button.setObjectName("ghost")
+            self.setup_button.clicked.connect(self.setup_proton)
+            rows.add("Proton with this project's patches", "About twice the frame rate, and no random crashes: a copy of "
+                     "Proton Experimental with two files built from Valve's source. Steam's own is not changed. "
+                     "Downloads about 400 MB; some minutes.", self.setup_button)
             rows = group(v, "Files")
             b = QPushButton("Open")
             b.setObjectName("ghost")
@@ -1002,12 +1086,12 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fullscreen, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
                     self.stats_overlay, self.skip_intro, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide, self.stats_overlay_style):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
@@ -1018,6 +1102,7 @@ def run_window() -> int:
             s = self.s
             self.loading = True
             self.resolution.setCurrentText(s.resolution)
+            self.fullscreen.setChecked(s.fullscreen)
             self.frame_cap.setCurrentText(s.frame_cap)
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
@@ -1028,6 +1113,7 @@ def run_window() -> int:
             self.frame_generation.setChecked(s.frame_generation)
             self.safe_mode.setChecked(s.safe_mode)
             self.stats_overlay.setChecked(s.stats_overlay)
+            self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
             self.skip_intro.setChecked(s.skip_intro)
             self.hw_log.setChecked(s.hw_log)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
@@ -1044,6 +1130,7 @@ def run_window() -> int:
         def read_settings(self) -> None:
             s = self.s
             s.resolution = self.resolution.currentText()
+            s.fullscreen = self.fullscreen.isChecked()
             s.frame_cap = self.frame_cap.currentText()
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
@@ -1054,6 +1141,7 @@ def run_window() -> int:
             s.frame_generation = self.frame_generation.isChecked()
             s.safe_mode = self.safe_mode.isChecked()
             s.stats_overlay = self.stats_overlay.isChecked()
+            s.stats_overlay_style = self.stats_overlay_style.currentData()
             s.skip_intro = self.skip_intro.isChecked()
             s.hw_log = self.hw_log.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
@@ -1091,7 +1179,7 @@ def run_window() -> int:
                 return
             self.read_settings()
             if self.s.preset != "Custom" and any(
-                getattr(self.s, k) != v for k, v in PRESETS.get(self.s.preset, {}).items()
+                getattr(self.s, k) != v for k, v in preset_values(self.s.preset).items()
             ):
                 self.s.preset = "Custom"
                 for b in self.preset_buttons.buttons():
@@ -1119,6 +1207,21 @@ def run_window() -> int:
                 return
             self.read_settings()
             self.s.save()
+            # Without the patched Proton: half the speed and random crashes. Said once a start of this.
+            proton = proton_dir()
+            if proton is not None and not proton_patched(proton) and not getattr(self, "asked_setup", False):
+                self.asked_setup = True
+                box = QMessageBox(self)
+                box.setWindowTitle("Valhalla")
+                box.setText("Your Proton does not have this project's patches.\n\nWithout them the game runs at about half "
+                            "the speed and can crash at random. Setting it up makes a patched copy of Proton Experimental "
+                            "(Steam's own is not changed); it downloads about 400 MB and takes some minutes.")
+                setup = box.addButton("Set up now", QMessageBox.AcceptRole)
+                box.addButton("Play anyway", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is setup:
+                    self.setup_proton()
+                    return
             # The first start on a PC: the shaders are translated and the
             # pipelines built first (else the world is black while they are
             # made in play), then the game starts by itself.
@@ -1218,11 +1321,30 @@ def run_window() -> int:
             self.prepare_button.setText("Preparing…")
             self.run_steps(steps, env)
 
+        def setup_proton(self) -> None:
+            if self.tool is not None:
+                return
+            if game_pids():
+                QMessageBox.information(self, "Valhalla", "Close the game first.")
+                return
+            self.console_out.clear()
+            env = dict(os.environ)
+            # (Steam's, not the copy there is.)
+            env.pop("PROTON", None)
+            self.setup_button.setEnabled(False)
+            self.setup_button.setText("Setting up…")
+            self.go(4)
+            self.nav.button(4).setChecked(True)
+            self.run_steps([["bash", str(BASE / "setup-proton.sh")]], env)
+
         def run_steps(self, steps: list[list[str]], env: dict[str, str]) -> None:
             if not steps:
                 self.tool = None
                 self.prepare_button.setEnabled(True)
                 self.prepare_button.setText("Prepare")
+                self.setup_button.setEnabled(True)
+                self.setup_button.setText("Set up Proton")
+                self.tick()
                 self.console_out.appendPlainText("\nDone.")
                 if getattr(self, "play_after_prepare", False):
                     self.play_after_prepare = False
@@ -1287,13 +1409,46 @@ def selftest() -> int:
     real, can_fsr4 = can_fsr4, lambda: True  # whatever card is here
     global fsr_there
     there, fsr_there = fsr_there, lambda: True  # and whether AMD's DLL is
-    s = apply_preset(Settings(), "High")
+    global card_memory_gb
+    memory, card_memory_gb = card_memory_gb, lambda: 16.0
+    s = apply_preset(Settings(), "S70")
     env = launch_env(s)
+    assert env["VICTORY_FULLSCREEN"] == "0"
+    assert launch_env(Settings(fullscreen=True))["VICTORY_FULLSCREEN"] == "1"
     assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_UPSCALER"] == "7", env
     assert env["VICTORY_FFX_SCALE"] == "0.6667" and env["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", env
     assert env["FSR4_UPGRADE"] == "1" and env["VICTORY_FRAME_INTERVAL_MS"] == "16.667", env
     assert "RT" not in env and env["VICTORY_PIPELINE_WAIT_MS"] == "30", env
-    low = launch_env(apply_preset(Settings(), "Low"))
+    # A card of 8 GB: the same at 1080p, and that is the preset there.
+    card_memory_gb = lambda: 8.0
+    small = apply_preset(Settings(), "S70")
+    assert small.preset == "S70" and small.resolution == "1920x1080" and preset_values("S70")["fsr_quality"] == "Quality"
+    card_memory_gb = lambda: 0.0
+    assert preset_values("S70")["resolution"] == "2560x1440", "not known: as tested"
+    card_memory_gb = lambda: 16.0
+    low = launch_env(Settings(resolution="1920x1080", fsr_quality="Performance", fsr4=False, frame_cap="30 fps"))
+    # A preset that is no more: its values stay, as settings of one's own.
+    was = apply_preset(Settings(preset="Low", resolution="1920x1080"), "Low")
+    assert was.preset == "Custom" and was.resolution == "1920x1080"
+    # A DLL that is none, or another processor's, is told; so is a Proton.
+    assert dll_fault(b"<!DOCTYPE html>" + b" " * 5000) == "damaged or no DLL"
+    head = bytearray(b"MZ" + bytes(0x3A) + (0x40).to_bytes(4, "little") + b"PE\0\0" + bytes(20 + 240 + 40))
+    head[0x44:0x46], head[0x46:0x48], head[0x54:0x56] = (0x8664).to_bytes(2, "little"), (1).to_bytes(2, "little"), (240).to_bytes(2, "little")
+    assert dll_fault(bytes(head)) == ""
+    head[0x44:0x46] = (0xAA64).to_bytes(2, "little")
+    assert "another processor" in dll_fault(bytes(head))
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for version, said in (("1794497090 experimental-11.0-20261112-x86_64", ""), ("1 experimental-11.0-20261001-x86_64", "older"),
+                              ("1 GE-Proton11-11", "not the Proton"), ("1 proton-10.0-4b", "not Proton Experimental")):
+            (Path(d) / "version").write_text(version + "\n")
+            assert proton_note(Path(d)).startswith(said) and bool(proton_note(Path(d))) == bool(said), version
+        assert not proton_patched(Path(d))
+        (Path(d) / "valhalla-patched").write_text("x")
+        assert proton_patched(Path(d))
+    for tail, said in (("exit 3\n", "code 3"), ("exit 53\n", "53"), ("VALHALLA: no such thing\nexit 1\n", "no such thing"),
+                       ("ERROR x: it ends the program (code 3): a fault\nexit 3\n", "The Vulkan driver")):
+        assert said in why_it_ended(tail), (tail, why_it_ended(tail))
     # No preset has ray tracing on, and nothing here sets the Series S profile, low memory mode or
     # captures: 1 fps, starts that fail, 4 fps.
     for name, values in PRESETS.items():
@@ -1320,9 +1475,12 @@ def selftest() -> int:
     assert low["VICTORY_FRAME_INTERVAL_MS"] == "33.333" and low["VICTORY_FFX_SCALE"] == "0.5", low
     own = Settings(upscaler="game", frame_generation=True)
     assert "VICTORY_UPSCALER" not in launch_env(own) and "VICTORY_FIDELITYFX_FRAMEGEN" not in launch_env(own)
+    assert env["VICTORY_PANEL"] == "1" and env["VICTORY_PANEL_STYLE"] == "full"
+    compact = launch_env(Settings(stats_overlay=False, stats_overlay_style="compact"))
+    assert compact["VICTORY_PANEL"] == "0" and compact["VICTORY_PANEL_STYLE"] == "compact"
     # A changed setting is no longer the preset.
-    s2 = apply_preset(Settings(), "Medium")
-    assert s2.preset == "Medium" and apply_preset(s2, "nope").preset == "Custom"
+    s2 = apply_preset(Settings(), "S70")
+    assert s2.preset == "S70" and apply_preset(s2, "nope").preset == "Custom"
     assert windows_path(Path("/a/b")) == "Z:\\a\\b"
     s70 = launch_env(apply_preset(Settings(), "S70"))
     assert s70["VICTORY_OUTPUT"] == "2560x1440" and s70["VICTORY_FFX_SCALE"] == "0.6667", s70
