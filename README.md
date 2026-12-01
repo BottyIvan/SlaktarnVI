@@ -62,7 +62,7 @@ without ray tracing first, then with it.
   start (code 53, or a black world, before).
 - Prepare and Play use the same Proton, which is set up again when it changes; the launcher says what the
   codes 3, 5, 53 and 137 mean.
-- One preset, **S70**, instead of five: 4K output rendered at 1440p, without frame generation (1440p by itself on cards under 15 GB, 1080p under 9 GB).
+- One preset, **S70**, instead of five (1080p by itself on 8 GB cards).
 - Fullscreen (off by default; the picture keeps its shape on ultrawide screens) and a compact overlay,
   both by BottyIvan.
 
@@ -191,11 +191,9 @@ The log says so when it is the case.
 
 ### The preset
 
-**S70**: 4K output (3840x2160) rendered at 2560x1440 with FSR 4 Quality (3.1 on cards that are not of
-the RX 9000 series), no frame generation, ray tracing off. It is for cards of 16 GB (15.7 GB in use
-there); cards under 15 GB, and those whose memory is not known (other makers'), get 1440p, and those
-under 9 GB 1080p. Frame generation can be turned on; that makes it **Custom**. Change any setting and
-it is **Custom**. (Low, Medium, High and Ultra are gone: one that works instead of five.)
+**S70**, the settings that are tested: 1440p, FSR 4 Quality (3.1 on cards that are not of the RX 9000
+series), frame generation, ray tracing off; on cards of 8 GB and less the same at 1080p. Change any
+setting and it is **Custom**. (Low, Medium, High and Ultra are gone: one that works instead of five.)
 
 ### Set up Proton (do this once)
 
