@@ -479,11 +479,13 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// Whether the flicker fixes are on (`VICTORY_ANTI_FLICKER`, default on; `0`
-/// restores the old behaviour).
+/// Whether the flicker fixes are on (`VICTORY_ANTI_FLICKER=1`; off by
+/// default here: in 2 of 15 runs with them a shelf stayed black, in none of
+/// 10 without, too few to tell, and the flicker they are against was not
+/// seen on this PC).
 fn anti_flicker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_some_and(|v| v == "1"))
 }
 
 /// A 1x1 gray texture, in the place of one that is not there yet.

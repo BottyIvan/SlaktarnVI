@@ -18,7 +18,7 @@
 #   ./run-victory.sh warm --used  (builds them ahead, between runs).
 # Unplug the controller for the first 40 s so the intro is skipped.
 cd "$(dirname "$0")"
-# No core dumps: a crash of the ~20 GB game process froze the PC while systemd-coredump wrote it (11-30).
+# No core dumps: a crash of the game (about 20 GB) froze the PC while one was written (after PR 36, Timmybread22).
 ulimit -c 0
 # Caches and saves: beside this script, or outside VIctory's source tree when
 # it lies in one (as run-victory.sh decides).
@@ -58,7 +58,11 @@ extra=(VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CAR
        VICTORY_SHOW_AFTER=1 VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.8}" VICTORY_D3D12_DRED="${VICTORY_D3D12_DRED:-light}"
        VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS:-1}" VICTORY_PORT_PRIVATE=1
        VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}" VICTORY_PORT_CBV="${VICTORY_PORT_CBV:-1}"
-       VICTORY_OUTPUT="${VICTORY_OUTPUT:-2560x1440}")
+       VICTORY_OUTPUT="${VICTORY_OUTPUT:-2560x1440}"
+       # Small buffers made 64 at once, with one wait for the card's memory instead of one each:
+       # 26,000 waits in two minutes here, 10,300 with it (PR 40's finding; the waits themselves
+       # stay: without them the card was lost in 4 of 4 tests).
+       VICTORY_BATCH_BUFFERS="${VICTORY_BATCH_BUFFERS:-1}")
 if [ "${SAFE:-0}" = 1 ]; then
     # (The learning stays: without it characters are stretched to a point, which no one wants of
     # a safe mode.)
@@ -141,8 +145,7 @@ exe="${EXE:-$exe}"
 hwlog="$LOG"
 [ "${NO_HW_LOG:-0}" = 1 ] || python3 -I "$PWD/hw-log.py" "${hwlog%.log}-hw.tsv" 180 >/dev/null 2>&1 &
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
-# A setting already in the environment (OVERRIDE, PLAY_EXTRA) wins over these defaults
-# (before 2026-11-30 the defaults overwrote it: VICTORY_RELAY=0 and others never took).
+# A setting already in the environment wins over these (PR 36, Timmybread22: they were overwritten by it).
 kept=()
 for kv in "${extra[@]}"; do k=${kv%%=*}; [ -n "${!k+x}" ] || kept+=("$kv"); done
 extra=("${kept[@]}")

@@ -252,6 +252,7 @@ class Settings:
     frame_generation: bool = True
     frame_cap: str = "60 fps"
     reflections_hold: bool = True
+    ui_4k: bool = True  # the HUD and menus at their 4K size when the output is smaller
     ambient: float = 0.8
     ray_tracing: bool = False  # experimental, about a third slower
     safe_mode: bool = False  # without the newest, faster ways
@@ -381,6 +382,9 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_FRAME_INTERVAL_MS": dict(FRAME_CAPS).get(s.frame_cap, "16.667"),
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
+        # (At 4K the title's own is right. Below it the HUD and menus came out 1.5 to 2 times too large,
+        # the last rows of the settings off the screen: issue 41 of the public repository.)
+        "VICTORY_UI_LEGACY": "1" if s.ui_4k and s.resolution != "3840x2160" else "0",
         "VICTORY_PIPELINE_WAIT_MS": "30",
         "VICTORY_PANEL": "1" if s.stats_overlay else "0",
         "VICTORY_PANEL_STYLE": s.stats_overlay_style,
@@ -946,6 +950,9 @@ def run_window() -> int:
             self.resolution = QComboBox()
             self.resolution.addItems(RESOLUTIONS)
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
+            self.ui_4k = Toggle()
+            rows.add("HUD and menus at their 4K size", "Below 4K the HUD and menus come out too large (and run off the screen); "
+                     "this lays them out as at 4K.", self.ui_4k)
             self.fullscreen = Toggle()
             rows.add("Fullscreen", "Borderless fullscreen on the primary display; applies on the next launch. "
                      "On a screen of another shape (ultrawide) the picture keeps its own, with black beside it.",
@@ -1114,7 +1121,7 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fullscreen, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
                     self.stats_overlay, self.skip_intro, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y]
 
@@ -1133,6 +1140,7 @@ def run_window() -> int:
             self.fullscreen.setChecked(s.fullscreen)
             self.frame_cap.setCurrentText(s.frame_cap)
             self.ambient.setValue(int(round(s.ambient * 100)))
+            self.ui_4k.setChecked(s.ui_4k)
             self.reflections_hold.setChecked(s.reflections_hold)
             self.ray_tracing.setChecked(s.ray_tracing)
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
@@ -1161,6 +1169,7 @@ def run_window() -> int:
             s.fullscreen = self.fullscreen.isChecked()
             s.frame_cap = self.frame_cap.currentText()
             s.ambient = self.ambient.value() / 100
+            s.ui_4k = self.ui_4k.isChecked()
             s.reflections_hold = self.reflections_hold.isChecked()
             s.ray_tracing = self.ray_tracing.isChecked()
             s.upscaler = self.upscaler.currentData()
@@ -1469,6 +1478,9 @@ def selftest() -> int:
     assert s700["VICTORY_OUTPUT"] == "3840x2160" and s700["VICTORY_FFX_SCALE"] == "0.6667", s700
     assert "VICTORY_FIDELITYFX_FRAMEGEN" not in s700 and "RT" not in s700 and s700["VICTORY_UPSCALER"] == "7", s700
     assert apply_preset(Settings(), "S700").preset == "S700" and list(PRESETS) == ["S70", "S700"]
+    assert s700["VICTORY_UI_LEGACY"] == "0" and env["VICTORY_UI_LEGACY"] == "1", "4K lays the HUD out itself"
+    assert launch_env(Settings(ui_4k=False))["VICTORY_UI_LEGACY"] == "0"
+    assert launch_env(Settings(resolution="1920x1080"))["VICTORY_UI_LEGACY"] == "1"
     card_memory_gb = lambda: 16.0
     low = launch_env(Settings(resolution="1920x1080", fsr_quality="Performance", fsr4=False, frame_cap="30 fps"))
     # A preset that is no more: its values stay, as settings of one's own.

@@ -63,6 +63,14 @@ without ray tracing first, then with it.
 - Prepare and Play use the same Proton, which is set up again when it changes; the launcher says what the
   codes 3, 5, 53 and 137 mean.
 - Two presets, **S70** and **S700**, instead of five (1080p by itself on 8 GB cards).
+- The HUD and menus at their 4K size on smaller outputs (**Graphics**, on; by Timmybread22): they were 1.5 to 2
+  times too large below 4K.
+- Card memory is waited for 64 buffers at a time (`VICTORY_BATCH_BUFFERS=1`): 26,000 waits in two minutes became
+  10,300. Settings in the environment win over the start script's, and it makes no core dumps (by Timmybread22).
+- Frame generation takes the picture without the HUD, against a shaking minimap (by Timmybread22).
+- For 16 GB of RAM: `VICTORY_WINDOW_KB=1024 VICTORY_WINDOW_TAILS=1` lowers the card's share of the PC's memory by
+  about 1.5 GB; in 2 of 4 runs a texture was black with it. Against tree flicker: `VICTORY_ANTI_FLICKER=1` (by
+  Timmybread22; also off by default). Not tried much here.
 - Fullscreen (off by default; the picture keeps its shape on ultrawide screens) and a compact overlay,
   both by BottyIvan.
 

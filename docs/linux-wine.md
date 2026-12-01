@@ -94,7 +94,8 @@ the world.
   and main), while its frame lines went on (14.3 fps at 1080p). Two more release runs
   stopped with an access violation (one at 2560x1440, one with FSR off). The diag build of
   the same commit, with the same settings, drew the world in all eight of its runs (five
-  checked by screenshot). Cause not found yet.
+  checked by screenshot). Cause not found yet. The release build of
+  `dc679db` drew the world in two runs on that machine (no teal, no violation, no device loss).
 
 ### Ray tracing on the same machine
 
