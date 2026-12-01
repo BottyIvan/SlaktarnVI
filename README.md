@@ -62,7 +62,7 @@ without ray tracing first, then with it.
   start (code 53, or a black world, before).
 - Prepare and Play use the same Proton, which is set up again when it changes; the launcher says what the
   codes 3, 5, 53 and 137 mean.
-- One preset, **S70**, instead of five (1080p by itself on 8 GB cards).
+- Two presets, **S70** and **S700**, instead of five (1080p by itself on 8 GB cards).
 - Fullscreen (off by default; the picture keeps its shape on ultrawide screens) and a compact overlay,
   both by BottyIvan.
 
@@ -189,11 +189,17 @@ Started from VS Code or another Electron program, the game can inherit a realtim
 kernel kills it silently (found by Fedalv): start it from a terminal of its own or the desktop's menu.
 The log says so when it is the case.
 
-### The preset
+### The presets
 
-**S70**, the settings that are tested: 1440p, FSR 4 Quality (3.1 on cards that are not of the RX 9000
-series), frame generation, ray tracing off; on cards of 8 GB and less the same at 1080p. Change any
-setting and it is **Custom**. (Low, Medium, High and Ultra are gone: one that works instead of five.)
+**S70**: 1440p, FSR 4 Quality (3.1 on cards that are not of the RX 9000 series), frame generation, ray
+tracing off.
+
+**S700**: 4K output (3840x2160) rendered at 2560x1440, the same FSR, **no frame generation**, ray
+tracing off. It is for cards of 16 GB (up to 15.7 GB in use); cards under 15 GB, and those whose memory
+is not known, get 1440p.
+
+On cards under 9 GB both are 1080p. Change any setting and it is **Custom**. (Low, Medium, High and
+Ultra are gone: two that are tested instead of five.)
 
 ### Set up Proton (do this once)
 

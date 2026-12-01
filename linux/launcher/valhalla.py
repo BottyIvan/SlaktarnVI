@@ -293,13 +293,19 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
-    # The one preset, S70: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). The others
-    # (Low, Medium, High, Ultra) are gone since 2026-12-01: one that is tested, the rest by hand.
+    # S70 and S700: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). The others (Low,
+    # Medium, High, Ultra) are gone since 2026-12-01: those that are tested, the rest by hand.
     # Ray tracing off: it is slow and has picture problems (it stays a switch of its own).
+    # S70: 1440p with frame generation. S700: 4K output rendered at 1440p, without it (the rate
+    # shown is the real one); it uses up to 15.7 GB of the card's memory.
     "S70": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                 frame_generation=True, frame_cap="60 fps",
                 ray_tracing=False, safe_mode=False, reflections_hold=True, ambient=0.8,
                 stats_overlay=True, skip_intro=True),
+    "S700": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
+                 frame_generation=False, frame_cap="60 fps",
+                 ray_tracing=False, safe_mode=False, reflections_hold=True, ambient=0.8,
+                 stats_overlay=True, skip_intro=True),
 }
 
 
@@ -316,10 +322,14 @@ def card_memory_gb(cards: str = "/sys/class/drm") -> float:
 
 def preset_values(name: str) -> dict:
     """A preset as it is on this PC: on cards of 8 GB and less the picture is 1080p (1440p's and
-    4K's render targets leave the world's textures no room there)."""
+    4K's render targets leave the world's textures no room there), and 4K is for cards of 16 GB:
+    others, and one whose memory is not known, get 1440p."""
     values = dict(PRESETS.get(name, {}))
-    if values and 0 < card_memory_gb() < 9:
+    memory = card_memory_gb()
+    if values and 0 < memory < 9:
         values["resolution"] = "1920x1080"
+    elif values.get("resolution") == "3840x2160" and memory < 15:
+        values["resolution"] = "2560x1440"
     return values
 
 
@@ -888,7 +898,7 @@ def run_window() -> int:
             presets = QHBoxLayout()
             presets.setSpacing(0)
             self.preset_buttons = QButtonGroup(self)
-            names = ["S70", "Custom"]
+            names = [*PRESETS, "Custom"]
             for i, name in enumerate(names):
                 b = QPushButton(name.upper())
                 b.setObjectName("segfirst" if i == 0 else "seglast" if i == len(names) - 1 else "seg")
@@ -1450,8 +1460,15 @@ def selftest() -> int:
     card_memory_gb = lambda: 8.0
     small = apply_preset(Settings(), "S70")
     assert small.preset == "S70" and small.resolution == "1920x1080" and preset_values("S70")["fsr_quality"] == "Quality"
-    card_memory_gb = lambda: 0.0
-    assert preset_values("S70")["resolution"] == "2560x1440", "not known: as tested"
+    for gb, s70_wants, s700_wants in ((0.0, "2560x1440", "2560x1440"), (8.0, "1920x1080", "1920x1080"), (12.0, "2560x1440", "2560x1440"),
+                                      (15.9, "2560x1440", "3840x2160"), (24.0, "2560x1440", "3840x2160")):
+        card_memory_gb = lambda gb=gb: gb
+        assert preset_values("S70")["resolution"] == s70_wants and preset_values("S700")["resolution"] == s700_wants, gb
+    card_memory_gb = lambda: 16.0
+    s700 = launch_env(apply_preset(Settings(), "S700"))
+    assert s700["VICTORY_OUTPUT"] == "3840x2160" and s700["VICTORY_FFX_SCALE"] == "0.6667", s700
+    assert "VICTORY_FIDELITYFX_FRAMEGEN" not in s700 and "RT" not in s700 and s700["VICTORY_UPSCALER"] == "7", s700
+    assert apply_preset(Settings(), "S700").preset == "S700" and list(PRESETS) == ["S70", "S700"]
     card_memory_gb = lambda: 16.0
     low = launch_env(Settings(resolution="1920x1080", fsr_quality="Performance", fsr4=False, frame_cap="30 fps"))
     # A preset that is no more: its values stay, as settings of one's own.
