@@ -1409,10 +1409,31 @@ def run_window() -> int:
                 log(text)
             proc.readyReadStandardOutput.connect(said)
 
-            def done(code: int, *_: object) -> None:
+            def failed(reason: str) -> None:
+                if self.tool is not proc:
+                    return
+                log(f"failed: {reason}")
+                self.console_out.appendPlainText(f"\nFailed: {reason}")
+                self.tool = None
+                self.play_after_prepare = False
+                self.prepare_button.setEnabled(True)
+                self.prepare_button.setText("Prepare")
+                self.setup_button.setEnabled(True)
+                self.setup_button.setText("Set up Proton")
+                self.tick()
+
+            def done(code: int, status: QProcess.ExitStatus) -> None:
                 log(f"ended, code {code}: {' '.join(steps[0][1:])}")
+                if code != 0 or status != QProcess.ExitStatus.NormalExit:
+                    failed(f"{steps[0][0]} exited with code {code}" if status == QProcess.ExitStatus.NormalExit
+                           else f"{steps[0][0]} crashed (code {code})")
+                    return
                 self.run_steps(steps[1:], env)
             proc.finished.connect(done)
+            proc.errorOccurred.connect(
+                lambda error: failed(f"could not start {steps[0][0]}: {proc.errorString()}")
+                if error == QProcess.ProcessError.FailedToStart else None
+            )
             log("$ " + " ".join(steps[0][1:]))
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
             self.tool = proc
