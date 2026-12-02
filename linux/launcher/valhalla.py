@@ -240,6 +240,159 @@ def shaders_prepared() -> bool:
         return any(SHADER_CACHE.iterdir())
     except OSError:
         return False
+
+
+ROOT = BASE.parent  # the clone: install.sh, crates/
+# The shader translator's version the shaders were last prepared with.
+PREPARED_STAMP = SHADER_CACHE.parent / "prepared-for-translator.txt"
+
+
+def translator_version() -> int | None:
+    """The shader translator's version of this tree: a new one translates the shaders anew, and
+    shaders prepared by an older one are made again while playing (stutter) until Prepare runs."""
+    try:
+        text = (ROOT / "crates" / "victory-shader" / "src" / "lib.rs").read_text()
+    except OSError:
+        return None
+    m = re.search(r"pub const TRANSLATOR_VERSION: u32 = (\d+);", text)
+    return int(m.group(1)) if m else None
+
+
+def mark_prepared() -> None:
+    """The shaders are prepared with this tree's translator."""
+    if (version := translator_version()) is not None:
+        try:
+            PREPARED_STAMP.parent.mkdir(parents=True, exist_ok=True)
+            PREPARED_STAMP.write_text(f"{version}\n")
+        except OSError:
+            pass
+
+
+def shaders_stale() -> bool:
+    """Prepared, but by another translator than this tree's (after an update): to prepare again."""
+    if not shaders_prepared() or (now := translator_version()) is None:
+        return False
+    try:
+        was = int(PREPARED_STAMP.read_text().strip())
+    except (OSError, ValueError):
+        # Prepared before this was kept: taken as this tree's.
+        mark_prepared()
+        return False
+    return was != now
+
+
+def card_name() -> str:
+    """The AMD card's name as lspci gives it, or ""."""
+    if not shutil.which("lspci"):
+        return ""
+    try:
+        out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        if re.search(r"VGA|3D controller|Display controller", line) and re.search(r"AMD|ATI|Radeon", line):
+            return line.split(": ", 1)[-1]
+    return ""
+
+
+def recommended_preset(memory_gb: float, name: str) -> tuple[str, str]:
+    """The preset for a card of `memory_gb` GB named `name`, and why."""
+    if memory_gb <= 0:
+        return "S70", "the tested settings"
+    if memory_gb < 9:
+        return "Low", f"a card of {memory_gb:.0f} GB"
+    if memory_gb < 12:
+        return "Medium", f"a card of {memory_gb:.0f} GB"
+    if memory_gb < 15:
+        return "High", f"a card of {memory_gb:.0f} GB"
+    if re.search(r"RX 9\d{3}|Navi 4\d", name):
+        return "S70", f"an RX 9000 card of {memory_gb:.0f} GB, as tested"
+    return "High", f"a card of {memory_gb:.0f} GB"
+
+
+def find_game_dirs(roots: list[Path] | None = None, depth: int = 3, budget_s: float = 3.0) -> list[Path]:
+    """Folders that look like a copy of the game (its shaders.rpf beside a large .exe), in the usual
+    places (home, Games, Downloads, Steam's libraries, other drives), no more than `depth` deep."""
+    if roots is None:
+        home = Path.home()
+        roots = [home / "Games", home / "games", home / "Downloads", home]
+        for steam in (home / ".steam" / "steam", home / ".local" / "share" / "Steam"):
+            roots.append(steam / "steamapps" / "common")
+        user = os.environ.get("USER", "")
+        for drives in (Path("/mnt"), Path("/media") / user, Path("/run/media") / user, Path("/media")):
+            try:
+                roots += sorted(p for p in drives.iterdir() if p.is_dir())
+            except OSError:
+                pass
+    skip = {"node_modules", "proc", "sys", "dev", "snap", "target", "deps"}
+    deadline = time.monotonic() + budget_s
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        level = [root]
+        for _ in range(depth + 1):
+            nxt = []
+            for d in level:
+                if time.monotonic() > deadline or len(found) >= 5:
+                    return found
+                try:
+                    real = d.resolve()
+                except OSError:
+                    continue
+                if real in seen:
+                    continue
+                seen.add(real)
+                if (d / "shaders.rpf").is_file() and game_exe(d) is not None:
+                    found.append(d)
+                    continue
+                try:
+                    nxt += [c for c in d.iterdir() if c.is_dir() and not c.name.startswith(".") and c.name not in skip]
+                except OSError:
+                    pass
+            level = nxt
+    return found
+
+
+def caches() -> list[Path]:
+    """What "Clear caches" deletes: translated shaders and pipelines, vkd3d's and the driver's caches.
+    Never the saves (victory-data/data) or the settings."""
+    return [SHADER_CACHE.parent, STORE / "victory-data" / "vkd3d-cache", STORE / "mesa-cache"]
+
+
+def folder_bytes(path: Path) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += (Path(root) / f).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def last_session(log_path: Path) -> str | None:
+    """The last game session in its log, in short: how long, and the median real frame rate."""
+    first = last = None
+    rates: list[float] = []
+    stamp = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
+    fps = re.compile(r"stats: frame fps=([\d.]+)")
+    try:
+        with open(log_path, errors="replace") as f:
+            for line in f:
+                if m := stamp.match(line):
+                    last = m.group(1)
+                    first = first or last
+                if m := fps.search(line):
+                    rates.append(float(m.group(1)))
+    except OSError:
+        return None
+    if not rates or not first:
+        return None
+    from datetime import datetime
+    secs = int((datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds())
+    rates.sort()
+    played = f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}" if secs >= 3600 else f"{secs // 60}:{secs % 60:02d}"
+    return f"Last time: {played} played, median {rates[len(rates) // 2]:.0f} fps real"
 # The title's own key art and logo, read from its folder when the window opens.
 def key_art(game_dir: Path) -> list[Path]:
     return [game_dir / "xbs_splash.png", game_dir / "xbs_logo_480.png"]
@@ -281,6 +434,7 @@ KEY_LIST = [
 @dataclass
 class Settings:
     preset: str = "S70"
+    base_preset: str = "S70"  # the preset a Custom set-up came from ("Back to" it)
     resolution: str = "2560x1440"
     fullscreen: bool = False
     upscaler: str = "game"  # "game": the title's own; "fsr": AMD FSR on the host
@@ -312,7 +466,7 @@ class Settings:
         try:
             data = json.loads(SETTINGS_FILE.read_text())
         except (OSError, ValueError):
-            return apply_preset(Settings(), "S70")
+            return apply_preset(Settings(), recommended_preset(card_memory_gb(), card_name())[0])
         known = {f.name for f in fields(Settings)}
         s = Settings(**{k: v for k, v in data.items() if k in known})
         # Choices that are no more (a frame cap that was taken out) are the usual ones again, and a
@@ -400,6 +554,7 @@ def apply_preset(s: Settings, name: str) -> Settings:
     for k, v in values.items():
         setattr(s, k, v)
     s.preset = name
+    s.base_preset = name
     return s
 
 
@@ -985,9 +1140,18 @@ def run_window() -> int:
                 b.clicked.connect(lambda _=False, n=name: self.choose_preset(n))
                 self.preset_buttons.addButton(b)
                 presets.addWidget(b)
+            presets.addSpacing(12)
+            # A Custom set-up goes back to the preset it came from.
+            self.back_button = QPushButton("BACK TO S70")
+            self.back_button.setObjectName("ghost")
+            self.back_button.setCursor(Qt.PointingHandCursor)
+            self.back_button.clicked.connect(lambda: self.choose_preset(self.s.base_preset))
+            presets.addWidget(self.back_button)
             presets.addStretch(1)
             v.addWidget(label("PRESET", "group"))
             v.addLayout(presets)
+            self.suggest_line = label("", "rowdesc")
+            v.addWidget(self.suggest_line)
             v.addSpacing(6)
             self.chips = QHBoxLayout()
             self.chips.setSpacing(8)
@@ -1100,6 +1264,10 @@ def run_window() -> int:
             change.setObjectName("ghost")
             change.clicked.connect(self.choose_game_dir)
             ch.addWidget(change)
+            find = QPushButton("Find it")
+            find.setObjectName("ghost")
+            find.clicked.connect(lambda: self.find_game(ask_first=False))
+            ch.addWidget(find)
             rows.add("Game folder", "Your own copy of the game (the folder with its executable). "
                      "Valhalla ships without any game files.", cell)
             rows = group(v, "This PC")
@@ -1141,6 +1309,19 @@ def run_window() -> int:
             rows.add("Microsoft's shader compiler and AMD FSR", "Needed: d3dcompiler_47.dll and dxil.dll, without which the "
                      "world is black; and FSR's two DLLs. From Microsoft's and AMD's own releases, each checked by its "
                      "SHA-256; DLLs already there are kept. Downloads about 125 MB.", self.dlls_button)
+            self.update_button = QPushButton("Update")
+            self.update_button.setObjectName("ghost")
+            self.update_button.clicked.connect(self.update_now)
+            self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+            rows.add("Update SlaktarnVI", "Brings it up to date (git pull) and builds again what changed: the program, the "
+                     "DLLs, the driver and Proton. Restart the launcher afterwards. The same as running install.sh again.",
+                     self.update_button)
+            self.clear_button = QPushButton("Clear caches")
+            self.clear_button.setObjectName("ghost")
+            self.clear_button.clicked.connect(self.clear_caches)
+            rows.add("Clear caches", "For when something looks wrong after an update: deletes the translated shaders, "
+                     "the pipelines and the driver's caches (asks first). Your saves and settings are kept. Prepare "
+                     "runs again before the next start.", self.clear_button)
             rows = group(v, "Files")
             b = QPushButton("Open")
             b.setObjectName("ghost")
@@ -1285,6 +1466,14 @@ def run_window() -> int:
                      "SERIES X", s.frame_cap.upper()]
             for c, text in zip(self.chip_labels, chips):
                 c.setText(text)
+            custom = s.preset == "Custom" and s.base_preset in PRESETS
+            self.back_button.setVisible(custom)
+            self.back_button.setText(f"BACK TO {s.base_preset.upper()}")
+            if not hasattr(self, "suggested"):
+                self.suggested = recommended_preset(card_memory_gb(), card_name())
+            name, why = self.suggested
+            self.suggest_line.setText(f"Suggested for this PC: {name} ({why})." + ("" if s.preset == name else
+                                      f"  You have {s.preset}."))
             bad = [what for what, _, ok in system_info() if not ok]
             self.checks_line.setText("Everything Valhalla needs is in place." if not bad
                                      else "Missing: " + ", ".join(bad) + "  (see System)")
@@ -1318,6 +1507,8 @@ def run_window() -> int:
                 return
             missing = [f"{what}: {found}" for what, found, ok in system_info() if not ok and what in
                        ("Proton", "Game files", "Valhalla build", "Launch script", "Shader compiler", "Vulkan driver", "Resizable BAR")]
+            if any(m.startswith("Game files") for m in missing) and self.find_game(ask_first=True):
+                missing = [m for m in missing if not m.startswith("Game files")]
             if missing:
                 log("Play: not started, " + "; ".join(missing))
                 QMessageBox.warning(self, "Valhalla", "The game cannot start yet.\n\n" + "\n".join(missing))
@@ -1350,6 +1541,22 @@ def run_window() -> int:
                 self.nav.button(4).setChecked(True)
                 self.prepare()
                 return
+            # An update changed how shaders are translated: the old ones would be made again while
+            # playing (stutter, dark places) until they are prepared again.
+            if shaders_stale():
+                box = QMessageBox(self)
+                box.setWindowTitle("Valhalla")
+                box.setText("SlaktarnVI was updated and now translates the game's shaders differently.\n\nPreparing them "
+                            "again takes a few minutes and saves stutter and dark places while you play.")
+                again = box.addButton("Prepare, then play", QMessageBox.AcceptRole)
+                box.addButton("Play now", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is again:
+                    self.play_after_prepare = True
+                    self.go(4)
+                    self.nav.button(4).setChecked(True)
+                    self.prepare()
+                    return
             env = dict(os.environ)
             own = launch_env(self.s)
             env.update(own)
@@ -1381,12 +1588,26 @@ def run_window() -> int:
             secs = int(time.time() - self.started_at)
             log(f"the game ended after {secs} s, code {code}" + (" (stopped here)" if self.stopping else ""))
             if code == 0 or self.stopping:
+                self.last_session_text = None
                 return
             tail = read_tail(LOG_FILE) if LOG_FILE.exists() and LOG_FILE.stat().st_mtime >= self.started_at - 1 else ""
             why = why_it_ended(tail + read_tail(LAUNCHER_LOG, 2_000) if "VALHALLA:" not in tail else tail)
             log("  " + why)
-            QMessageBox.warning(self, "Valhalla", private(why) + f"\n\nThe logs: {private(str(LOG_DIR))}  (Tools, "
-                                "\u201cCopy a report\u201d puts all that a bug report needs on the clipboard)")
+            self.last_session_text = None
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Valhalla")
+            box.setText(f"The game stopped by itself after {secs // 60}:{secs % 60:02d}.\n\n" + private(why))
+            copy = box.addButton("Copy a report", QMessageBox.ActionRole)
+            logs = box.addButton("Open the logs", QMessageBox.ActionRole)
+            box.addButton("Close", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is copy:
+                self.copy_report()
+                QMessageBox.information(self, "Valhalla", "The report is on the clipboard: paste it into an issue on GitHub. "
+                                        "Read it first; your folder's name is left out.")
+            elif box.clickedButton() is logs:
+                self.open_path(LOG_DIR)
 
         def copy_report(self) -> None:
             QApplication.clipboard().setText(report(self.s))
@@ -1422,7 +1643,9 @@ def run_window() -> int:
                          (f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          "Series X", s.frame_cap]
-                self.status.setText("Ready")
+                if getattr(self, "last_session_text", None) is None:
+                    self.last_session_text = last_session(LOG_FILE) or ""
+                self.status.setText("Ready" + (f"  ·  {self.last_session_text}" if self.last_session_text else ""))
                 self.side_status.setText("")
 
         # Tools.
@@ -1442,6 +1665,7 @@ def run_window() -> int:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             self.prepare_button.setEnabled(False)
             self.prepare_button.setText("Preparing…")
+            self.preparing = True
             self.run_steps(steps, env)
 
         def setup_proton(self) -> None:
@@ -1494,6 +1718,18 @@ def run_window() -> int:
                 self.driver_button.setText("Set up the driver")
                 self.dlls_button.setEnabled(True)
                 self.dlls_button.setText("Get the DLLs")
+                self.update_button.setText("Update")
+                self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+                if getattr(self, "preparing", False):
+                    self.preparing = False
+                    if shaders_prepared():
+                        mark_prepared()
+                if getattr(self, "updating", None) is not None:
+                    before, self.updating = self.updating, None
+                    after = Path(__file__).stat().st_mtime if Path(__file__).exists() else 0
+                    QMessageBox.information(self, "Valhalla", "The update is done." + (
+                        "\n\nThe launcher itself was updated: close it and start it again." if after != before else
+                        "") + "\n\nIts output is in TOOLS.")
                 self.refresh()
                 self.tick()
                 self.console_out.appendPlainText("\nDone.")
@@ -1526,6 +1762,71 @@ def run_window() -> int:
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
             self.tool = proc
             proc.start(steps[0][0], steps[0][1:])
+
+        def find_game(self, ask_first: bool) -> bool:
+            """Looks for the game in the usual places and offers what it found; whether one was taken."""
+            if ask_first and QMessageBox.question(self, "Valhalla", "The game's folder is not set. Look for it in the "
+                                                  "usual places (home, Games, Steam's libraries, other drives)?") != QMessageBox.Yes:
+                return False
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                found = find_game_dirs()
+            finally:
+                QApplication.restoreOverrideCursor()
+            if not found:
+                QMessageBox.information(self, "Valhalla", "No copy of the game was found in the usual places. Choose its "
+                                        "folder with SYSTEM, Game folder, Change.")
+                return False
+            if len(found) == 1:
+                chosen = str(found[0])
+                if QMessageBox.question(self, "Valhalla", f"Found:\n\n{private(chosen)}\n\nUse this folder?") != QMessageBox.Yes:
+                    return False
+            else:
+                from PySide6.QtWidgets import QInputDialog
+                chosen, ok = QInputDialog.getItem(self, "Valhalla", "Copies of the game found; which one?",
+                                                  [str(p) for p in found], 0, False)
+                if not ok:
+                    return False
+            self.s.game_dir = chosen
+            self.s.save()
+            self.game_label.setText(chosen)
+            self.refresh()
+            return True
+
+        def update_now(self) -> None:
+            if self.tool is not None:
+                return
+            if game_pids():
+                QMessageBox.information(self, "Valhalla", "Close the game first.")
+                return
+            self.console_out.clear()
+            self.update_button.setEnabled(False)
+            self.update_button.setText("Updating…")
+            self.updating = Path(__file__).stat().st_mtime
+            self.go(4)
+            self.nav.button(4).setChecked(True)
+            self.run_steps([["bash", str(ROOT / "install.sh"), "--no-launch", "--no-menu", "--no-prepare"]], dict(os.environ))
+
+        def clear_caches(self) -> None:
+            if self.tool is not None:
+                return
+            if game_pids():
+                QMessageBox.information(self, "Valhalla", "Close the game first.")
+                return
+            there = [p for p in caches() if p.exists()]
+            if not there:
+                QMessageBox.information(self, "Valhalla", "There are no caches to clear.")
+                return
+            gb = sum(folder_bytes(p) for p in there) / (1 << 30)
+            if QMessageBox.question(self, "Valhalla", f"Delete {gb:.1f} GB of caches?\n\n" + "\n".join(private(str(p)) for p in there)
+                                    + "\n\nYour saves and settings are kept. The next start prepares the shaders again "
+                                    "(several minutes). This cannot be undone.") != QMessageBox.Yes:
+                return
+            for p in there:
+                shutil.rmtree(p, ignore_errors=True)
+            log("caches cleared: " + ", ".join(str(p) for p in there))
+            self.refresh()
+            QMessageBox.information(self, "Valhalla", "The caches are cleared.")
 
         def choose_game_dir(self) -> None:
             from PySide6.QtWidgets import QFileDialog
@@ -1595,6 +1896,50 @@ def selftest() -> int:
     s700 = launch_env(apply_preset(Settings(), "S700"))
     assert s700["VICTORY_OUTPUT"] == "3840x2160" and "RT" not in s700, s700
     assert apply_preset(Settings(), "S700").preset == "S700" and list(PRESETS) == ["Low", "Medium", "High", "Ultra", "S70", "S700"]
+    # The preset for a card; Back to the preset a Custom set-up came from.
+    assert recommended_preset(8.0, "Navi 23 [Radeon RX 6600]")[0] == "Low"
+    assert recommended_preset(10.0, "")[0] == "Medium" and recommended_preset(12.0, "")[0] == "High"
+    assert recommended_preset(16.0, "Navi 48 [Radeon RX 9070 XT]")[0] == "S70"
+    assert recommended_preset(16.0, "Navi 31 [Radeon RX 7900 XT]")[0] == "High" and recommended_preset(0, "")[0] == "S70"
+    b = apply_preset(Settings(), "High")
+    assert b.base_preset == "High" and apply_preset(b, "nope").base_preset == "High"
+    # The game found in a made-up home, and only there; caches never hold the saves.
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        game = t / "Games" / "My copy"
+        game.mkdir(parents=True)
+        (game / "shaders.rpf").write_bytes(b"x")
+        with open(game / "title.exe", "wb") as f:
+            f.truncate(5 << 20)
+        (t / "Games" / "other").mkdir()
+        (t / "Games" / "other" / "title.exe").write_bytes(b"small")
+        assert find_game_dirs([t], depth=3) == [game], find_game_dirs([t], depth=3)
+        assert find_game_dirs([t], depth=1) == [], "not deeper than asked"
+        # The last session in a log: its length and median real rate.
+        logf = t / "valhalla.log"
+        logf.write_text("2026-12-02T10:00:00.1Z INFO start\n" + "".join(
+            f"2026-12-02T10:{m:02d}:00.0Z INFO stats: frame fps={fps} frame_ms=25.0 draws=7000\n"
+            for m, fps in ((1, 40.0), (2, 44.0), (3, 41.0))) + "2026-12-02T11:02:30.0Z INFO end\n")
+        assert last_session(logf) == "Last time: 1:02:30 played, median 41 fps real", last_session(logf)
+        assert last_session(t / "none.log") is None
+        # Shaders prepared by an older translator: stale until prepared again.
+        global SHADER_CACHE, PREPARED_STAMP, ROOT
+        saved = (SHADER_CACHE, PREPARED_STAMP, ROOT)
+        SHADER_CACHE, ROOT = t / "cache" / "shaders", t / "tree"
+        PREPARED_STAMP = SHADER_CACHE.parent / "prepared-for-translator.txt"
+        (ROOT / "crates" / "victory-shader" / "src").mkdir(parents=True)
+        (ROOT / "crates" / "victory-shader" / "src" / "lib.rs").write_text("pub const TRANSLATOR_VERSION: u32 = 13;\n")
+        assert not shaders_stale(), "nothing prepared: the first start prepares"
+        SHADER_CACHE.mkdir(parents=True)
+        (SHADER_CACHE / "a").write_text("x")
+        assert not shaders_stale() and PREPARED_STAMP.read_text().strip() == "13", "prepared before the stamp: taken as this one"
+        PREPARED_STAMP.write_text("12\n")
+        assert shaders_stale(), "prepared by translator 12, this tree is 13"
+        mark_prepared()
+        assert not shaders_stale()
+        SHADER_CACHE, PREPARED_STAMP, ROOT = saved
+    assert all("data" not in p.parts for p in caches()) and SHADER_CACHE.parent in caches()
     # The four of the first release: each a preset of its own, all with every setting a preset sets.
     assert all(set(PRESETS[n]) == set(PRESETS["S70"]) for n in PRESETS), "a preset leaves a setting as the one before had it"
     low, med, high, ultra = (launch_env(apply_preset(Settings(), n)) for n in ("Low", "Medium", "High", "Ultra"))

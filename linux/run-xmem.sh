@@ -61,11 +61,12 @@ export VICTORY_EXE="$exe" VICTORY_GAME_DIR="Z:${gamedir//\//\\}"
 put() { [ -n "${!1+x}" ] || export "$1=$2"; }
 put VICTORY_OUTPUT "${OUT:-2560x1440}"
 put VICTORY_FULLSCREEN 0
-# SKIP_INTRO=1: Enter through the opening screens, and no logos.
+# SKIP_INTRO=1: Enter through the opening screens, and no logos or intro (movies in the first
+# 90 s only: the TVs in the world still play theirs).
 if [ "${SKIP_INTRO:-0}" = 1 ] && [ "$mode" = play ]; then
     keys=$(for t in $(seq 8 2 40); do printf '%s:Enter,' "$t"; done)
     put VICTORY_KEYS "${keys%,}"
-    put VICTORY_SKIP_BINK 1
+    put VICTORY_SKIP_BINK intro
 fi
 # The card's own ray node test needs the vkd3d of patches/, which Proton's is not.
 put VICTORY_BVH_HARDWARE 0

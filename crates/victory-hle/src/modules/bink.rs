@@ -4,7 +4,10 @@
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark).
+//! dark), and `intro` (or `intro,<seconds>`) those that do not loop in the
+//! first 90 seconds after the start only: the logos and the intro, but not
+//! the clips the TVs in the world play later (they do not loop either: `1`
+//! left the TVs green).
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -24,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -38,6 +41,24 @@ enum Mode {
     /// Movies that play once.
     NotLooping,
     All,
+    /// Movies that play once, in the first [`INTRO_SECS`] after the start.
+    Intro,
+}
+
+/// How long after the start movies that play once are skipped in [`Mode::Intro`].
+static INTRO_SECS: AtomicU64 = AtomicU64::new(90);
+/// When the title's imports were first bound: the start.
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// Whether a movie is skipped, decided when it is first seen: `elapsed` seconds after the start.
+fn decide(mode: Mode, frames: u32, looping: bool, elapsed: u64, intro_secs: u64) -> bool {
+    frames > 0
+        && match mode {
+            Mode::Off => false,
+            Mode::NotLooping => !looping,
+            Mode::All => true,
+            Mode::Intro => !looping && elapsed < intro_secs,
+        }
 }
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
@@ -48,10 +69,19 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
         "" | "0" => Mode::Off,
         "1" => Mode::NotLooping,
         v if v.eq_ignore_ascii_case("all") => Mode::All,
+        v if v.to_ascii_lowercase().starts_with("intro") => {
+            if let Some(secs) = v
+                .split_once(',')
+                .and_then(|(_, s)| s.trim().parse::<u64>().ok())
+            {
+                INTRO_SECS.store(secs, Ordering::Relaxed);
+            }
+            Mode::Intro
+        }
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
+                "VICTORY_SKIP_BINK: expected 1, all or intro; not skipping"
             );
             Mode::Off
         }
@@ -117,6 +147,7 @@ static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
+    STARTED.get_or_init(std::time::Instant::now);
     let mode = *FROM_ENV.get_or_init(|| {
         let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
         if mode != Mode::Off {
@@ -174,7 +205,20 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = m.frames > 0 && (!looping || MODE.load(Ordering::Relaxed) == Mode::All as u8);
+        let mode = match MODE.load(Ordering::Relaxed) {
+            x if x == Mode::All as u8 => Mode::All,
+            x if x == Mode::Intro as u8 => Mode::Intro,
+            x if x == Mode::NotLooping as u8 => Mode::NotLooping,
+            _ => Mode::Off,
+        };
+        let elapsed = STARTED.get().map_or(0, |t| t.elapsed().as_secs());
+        let skip = decide(
+            mode,
+            m.frames,
+            looping,
+            elapsed,
+            INTRO_SECS.load(Ordering::Relaxed),
+        );
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -267,6 +311,20 @@ mod tests {
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+        assert_eq!(mode("intro"), Mode::Intro);
+    }
+
+    #[test]
+    fn intro_skips_movies_that_play_once_only_at_the_start() {
+        // The logos and the intro, 10 s after the start: skipped; the menu's loop plays.
+        assert!(decide(Mode::Intro, 300, false, 10, 90));
+        assert!(!decide(Mode::Intro, 300, true, 10, 90));
+        // A TV's clip in the world, minutes later: plays (with `1` it was skipped).
+        assert!(!decide(Mode::Intro, 300, false, 400, 90));
+        assert!(decide(Mode::NotLooping, 300, false, 400, 90));
+        // `all` skips everything, off nothing; an empty movie is never touched.
+        assert!(decide(Mode::All, 300, true, 400, 90) && !decide(Mode::Off, 300, false, 0, 90));
+        assert!(!decide(Mode::Intro, 0, false, 0, 90));
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);

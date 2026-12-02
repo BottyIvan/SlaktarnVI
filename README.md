@@ -130,6 +130,20 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 - **Small card buffers placed together** in shared heaps (by Bushyon, `VICTORY_CARD_POOL=0` to turn off).
 - Shader preparation runs on a larger stack and no longer stops on a deep shader.
 
+**The launcher, later the same day:**
+- **Six presets:** Low, Medium, High and Ultra are back beside S70 and S700, and the PLAY page suggests the one
+  for your card (its memory, and RX 9000 or not). A Custom set-up has **Back to** its preset.
+- **TOOLS, Update:** brings SlaktarnVI up to date and builds again what changed, without a terminal.
+- **TOOLS, Clear caches:** for when something looks wrong after an update (asks first; saves and settings kept).
+- **Prepare after an update:** when an update changes how shaders are translated, PLAY offers to prepare them
+  again first, against stutter and dark places.
+- **The game folder is found by itself** (SYSTEM, Find it, and at PLAY when none is set), in your home, Games,
+  Downloads, Steam's libraries and other drives.
+- **Last time's numbers** next to PLAY: how long you played and the median real frame rate.
+- **When the game stops by itself** it says so plainly, with **Copy a report** and **Open the logs**.
+- **"Skip the intro" no longer stops the TVs:** it skips the movies of the first 90 seconds only (the logos and
+  the intro), not the clips the TVs play in the world (`VICTORY_SKIP_BINK=intro`).
+
 **Open pull requests made for the previous base may no longer apply.** Please rebase them on `main`.
 
 </details>
@@ -173,8 +187,6 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
   a bright window.
 - Bright dust specks float in some sunlit rooms.
 - Textures can still arrive late or flash for a moment in places; please report where.
-- **"Skip the intro" also stops the TVs in the game** (a green, glitching picture): turn it off in the
-  launcher if you want them.
 - Ray tracing is slow and has picture problems.
 - Keyboard and mouse: some button meanings are guesses (change them in `keys.txt`); in vehicles the mouse
   buttons do nothing yet.
@@ -458,6 +470,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_PANEL=1` (or `compact`) | The numbers' panel at the start (F3 shows and hides it) |
 | `VICTORY_KBM=1` | Keyboard and mouse play |
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
+| `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (launcher: Skip the intro) |
 | `RT=1` | The title's ray tracing |
 
 ## Troubleshooting
@@ -470,7 +483,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
 | World black under the interface | `./linux/setup-dlls.sh` (step 4): the 10.0.x `d3dcompiler_47.dll` |
 | Very slow while driving | The [Proton patches](docs/proton-patches.md); ray tracing off |
-| TVs show a green, glitching picture | Turn off "Skip the intro" |
+| TVs show a green, glitching picture | Update (TOOLS, Update): "Skip the intro" now skips only the first 90 seconds' movies |
 | It ends without a word | Started from VS Code or another Electron program, it can inherit a realtime limit of 0 and the kernel ends it (found by Fedalv): start it from a terminal of its own or the desktop's menu |
 | Mouse stuck, or the wrong keys | Alt+Tab or F2; Caps Lock for the other layout; check `keys.txt` |
 | W fires on foot | The vehicle keys are in use: Caps Lock |

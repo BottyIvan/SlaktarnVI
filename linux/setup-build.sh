@@ -48,6 +48,9 @@ if ! cargo xwin --version >/dev/null 2>&1; then
 fi
 say "$(cargo xwin --version 2>/dev/null | head -1)"
 
+# (Once accepted, remembered: an update from the launcher has no terminal to ask in.)
+ACCEPTED="${XDG_CACHE_HOME:-$HOME/.cache}/valhalla/xwin-license-accepted"
+[[ -f "$ACCEPTED" ]] && XWIN_ACCEPT_LICENSE=1
 if [[ "${XWIN_ACCEPT_LICENSE:-}" != 1 ]]; then
     if [[ -t 0 ]]; then
         echo "cargo-xwin downloads Microsoft's C runtime and Windows SDK, which come under Microsoft's license:"
@@ -59,6 +62,7 @@ if [[ "${XWIN_ACCEPT_LICENSE:-}" != 1 ]]; then
     fi
 fi
 export XWIN_ACCEPT_LICENSE=1
+mkdir -p "$(dirname "$ACCEPTED")" && date -u +%F > "$ACCEPTED"
 
 say "the program ($PROFILE)"
 if [[ "$PROFILE" == diag ]]; then
