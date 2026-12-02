@@ -296,6 +296,7 @@ class Settings:
     stats_overlay_style: str = "full"
     skip_intro: bool = True
     hw_log: bool = True
+    low_memory_ok: bool = False  # start with under 12 GB free (a warning; the PC keeps 4 GB)
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
     mouse_sens: float = 1.0
     mouse_sens_y: float = 1.0  # up and down, on top of mouse_sens
@@ -330,6 +331,27 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
+    # Low, Medium, High and Ultra: the first release's four (2026-11-27), back on this base with AMD FSR
+    # (the title's own upscaler where AMD's DLLs are not there), without frame generation (on this base
+    # it lowers the real rate) and ray tracing, full screen. None takes back what was taken out because
+    # it broke the game on some PCs (the Series S profile, low memory mode, the pipeline wait). Low:
+    # 1080p, FSR Performance, 30 fps, for weaker cards. Ultra is 4K output rendered at 1440p.
+    "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=True,
+                frame_generation=False, frame_cap="30 fps",
+                ray_tracing=False, reflections_hold=True, ambient=0.8,
+                stats_overlay=True, skip_intro=True, fullscreen=True),
+    "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", fsr4=True,
+                   frame_generation=False, frame_cap="60 fps",
+                   ray_tracing=False, reflections_hold=True, ambient=0.8,
+                   stats_overlay=True, skip_intro=True, fullscreen=True),
+    "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
+                 frame_generation=False, frame_cap="60 fps",
+                 ray_tracing=False, reflections_hold=True, ambient=0.8,
+                 stats_overlay=True, skip_intro=True, fullscreen=True),
+    "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
+                  frame_generation=False, frame_cap="60 fps",
+                  ray_tracing=False, reflections_hold=True, ambient=0.8,
+                  stats_overlay=True, skip_intro=True, fullscreen=True),
     # S70 and S700: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). S70: 1440p. S700: 4K
     # output rendered at 1440p; it uses up to 15.7 GB of the card's memory. Both with the title's own
     # upscaler and without frame generation, as Slaktarn chose on this base (2026-12-01): FSR 4 renders
@@ -427,6 +449,8 @@ def launch_env(s: Settings) -> dict[str, str]:
         "GAME_DIR": str(s.game_path()),
         "VALHALLA_HOME": str(STORE),
         "VICTORY_ONE_PAD": "1",
+        # (run-xmem.sh starts with under 12 GB free only so, with a warning.)
+        **({"ALLOW_LOW_MEMORY": "1"} if s.low_memory_ok else {}),
         # The light and texture fixes Slaktarn chose as the default (2026-12-02, run 1202-150412):
         # the indirect light's stand-in remembers the light by direction (by the title's camera),
         # and four fixes for black and grey flashes (from foxhound, jaxe and Leila).
@@ -548,6 +572,37 @@ def proton_note(proton: Path) -> str:
 def proton_patched(proton: Path) -> bool:
     """Whether a Proton has this project's wineserver (setup-proton.sh, or made by hand)."""
     return (proton / "valhalla-patched").exists() or (proton / "files" / "bin" / "wineserver.orig").exists()
+
+
+def free_memory_mb() -> int:
+    """Memory free for a new program now (MemAvailable), in MB; 0 when it cannot be read."""
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+# What run-xmem.sh wants free to start: 8 GB for the game and 4 GB for the PC; with "Start with less
+# memory" 2 GB and 4 GB.
+NEED_FREE_MB = 8000 + 4096
+LEAST_FREE_MB = 2048 + 4096
+
+
+def memory_verdict(free_mb: int, allowed: bool) -> tuple[str, str]:
+    """("ok" | "warn" | "no", what to say) for starting with `free_mb` free."""
+    if free_mb <= 0 or free_mb >= NEED_FREE_MB:
+        return "ok", ""
+    have = f"{free_mb / 1024:.1f} GB of memory are free; the game wants 12 GB."
+    if not allowed:
+        return "no", (have + "\n\nClose other programs and press PLAY again. Or, to try anyway, turn on PERFORMANCE, "
+                      "Start with less memory: the game may then stutter, load slowly or be stopped when it runs out.")
+    if free_mb < LEAST_FREE_MB:
+        return "no", have + "\n\nEven with Start with less memory it needs 6 GB free. Close other programs first."
+    return "warn", (have + "\n\nStart with less memory is on: the game may stutter, load slowly or be stopped when the "
+                    "memory runs out. Your PC keeps 4 GB for itself.")
 
 
 def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
@@ -1064,6 +1119,10 @@ def run_window() -> int:
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
             self.hw_log = Toggle()
             rows.add("Hardware log", "GPU and CPU once a second, beside the game's log.", self.hw_log)
+            self.low_memory_ok = Toggle()
+            rows.add("Start with less memory", "Warning: the game wants 12 GB of free memory. With this on it also starts "
+                     "with less (down to 6 GB free), but it may stutter, load slowly or be stopped when the memory runs out. "
+                     "Close other programs first. Your PC always keeps 4 GB for itself.", self.low_memory_ok)
             v.addStretch(1)
             self.stack.addWidget(area)
 
@@ -1183,7 +1242,7 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing,
-                    self.stats_overlay, self.skip_intro, self.hw_log,
+                    self.stats_overlay, self.skip_intro, self.hw_log, self.low_memory_ok,
                     self.keyboard_mouse, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
@@ -1212,6 +1271,7 @@ def run_window() -> int:
             self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
             self.skip_intro.setChecked(s.skip_intro)
             self.hw_log.setChecked(s.hw_log)
+            self.low_memory_ok.setChecked(s.low_memory_ok)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
             self.mouse_sens.setValue(int(round(s.mouse_sens * 100)))
             self.mouse_sens_y.setValue(int(round(s.mouse_sens_y * 100)))
@@ -1240,6 +1300,7 @@ def run_window() -> int:
             s.stats_overlay_style = self.stats_overlay_style.currentData()
             s.skip_intro = self.skip_intro.isChecked()
             s.hw_log = self.hw_log.isChecked()
+            s.low_memory_ok = self.low_memory_ok.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
             s.mouse_sens = self.mouse_sens.value() / 100
             s.mouse_sens_y = self.mouse_sens_y.value() / 100
@@ -1303,6 +1364,22 @@ def run_window() -> int:
                 return
             self.read_settings()
             self.s.save()
+            # Not enough free memory: said before the start, and with the toggle asked once.
+            verdict, text = memory_verdict(free_memory_mb(), self.s.low_memory_ok)
+            if verdict == "no":
+                log("Play: not started, memory: " + text.split("\n")[0])
+                QMessageBox.warning(self, "Valhalla", text)
+                return
+            if verdict == "warn":
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle("Valhalla")
+                box.setText(text)
+                start = box.addButton("Start anyway", QMessageBox.AcceptRole)
+                box.addButton("Cancel", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is not start:
+                    return
             # Without the patched Proton: half the speed and random crashes. Said once a start of this.
             proton = proton_dir()
             if proton is not None and not proton_patched(proton) and not getattr(self, "asked_setup", False):
@@ -1555,7 +1632,7 @@ def selftest() -> int:
     assert plain["VICTORY_FULLSCREEN"] == "0" and plain["VICTORY_PILLARBOX"] == "0", plain
     assert launch_env(Settings(fullscreen=True))["VICTORY_FULLSCREEN"] == "1"
     assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_FRAME_INTERVAL_MS"] == "16.667", env
-    for name in PRESETS:  # the title's own upscaler, no frame generation
+    for name in ("S70", "S700"):  # the title's own upscaler, no frame generation
         own = launch_env(apply_preset(Settings(upscaler="fsr", frame_generation=True), name))
         assert not {"VICTORY_UPSCALER", "VICTORY_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_FRAMEGEN", "FSR4_UPGRADE"} & set(own), own
     fsr = launch_env(Settings(upscaler="fsr", frame_generation=True))
@@ -1573,7 +1650,23 @@ def selftest() -> int:
     card_memory_gb = lambda: 16.0
     s700 = launch_env(apply_preset(Settings(), "S700"))
     assert s700["VICTORY_OUTPUT"] == "3840x2160" and "RT" not in s700, s700
-    assert apply_preset(Settings(), "S700").preset == "S700" and list(PRESETS) == ["S70", "S700"]
+    assert apply_preset(Settings(), "S700").preset == "S700" and list(PRESETS) == ["Low", "Medium", "High", "Ultra", "S70", "S700"]
+    # Less memory: only when asked for, and what is said.
+    assert "ALLOW_LOW_MEMORY" not in env and launch_env(Settings(low_memory_ok=True))["ALLOW_LOW_MEMORY"] == "1"
+    assert memory_verdict(20000, False)[0] == "ok" and memory_verdict(0, False)[0] == "ok"
+    assert memory_verdict(9000, False)[0] == "no" and "Start with less memory" in memory_verdict(9000, False)[1]
+    assert memory_verdict(9000, True)[0] == "warn" and memory_verdict(5000, True)[0] == "no"
+    # The four of the first release: each a preset of its own, all with every setting a preset sets.
+    assert all(set(PRESETS[n]) == set(PRESETS["S70"]) for n in PRESETS), "a preset leaves a setting as the one before had it"
+    low, med, high, ultra = (launch_env(apply_preset(Settings(), n)) for n in ("Low", "Medium", "High", "Ultra"))
+    assert low["VICTORY_OUTPUT"] == "1920x1080" and low["VICTORY_FFX_SCALE"] == "0.5" and low["VICTORY_FRAME_INTERVAL_MS"] == "33.333", low
+    assert med["VICTORY_OUTPUT"] == "1920x1080" and med["VICTORY_FFX_SCALE"] == "0.6667", med
+    assert high["VICTORY_OUTPUT"] == "2560x1440" and ultra["VICTORY_OUTPUT"] == "3840x2160", (high, ultra)
+    assert not any("VICTORY_FIDELITYFX_FRAMEGEN" in e or "RT" in e for e in (low, med, high, ultra)), "no frame generation, no ray tracing"
+    assert all(e["VICTORY_UPSCALER"] == "7" for e in (low, med, high, ultra)), "AMD FSR where its DLLs are"
+    card_memory_gb = lambda: 12.0
+    assert preset_values("Ultra")["resolution"] == "2560x1440", "4K only on cards of 16 GB"
+    card_memory_gb = lambda: 16.0
     plane = lambda **k: launch_env(Settings(**k)).get("VICTORY_UI_PLANE")
     assert "VICTORY_UI_PLANE" not in s700 and env["VICTORY_UI_PLANE"] == "3840x2160", "4K lays the HUD out itself"
     assert plane(ui_4k=False) is None and plane(resolution="1920x1080", frame_generation=False) == "3840x2160"
@@ -1582,7 +1675,7 @@ def selftest() -> int:
     card_memory_gb = lambda: 16.0
     low = launch_env(Settings(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=False, frame_cap="30 fps"))
     # A preset that is no more: its values stay, as settings of one's own.
-    was = apply_preset(Settings(preset="Low", resolution="1920x1080"), "Low")
+    was = apply_preset(Settings(preset="Series S", resolution="1920x1080"), "Series S")
     assert was.preset == "Custom" and was.resolution == "1920x1080"
     # A DLL that is none, or another processor's, is told; so is a Proton.
     for name in ("a b 1.0", "a..b", ".hidden", "c:d", "åäö 1.0", "sp in side", "./x", "../x", "/x/y"):

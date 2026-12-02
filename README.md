@@ -352,15 +352,29 @@ flowchart LR
 
 ## Presets
 
-| Preset | Output | Upscaler | Frame generation | Ray tracing | Screen |
-|---|---|---|---|---|---|
-| **S70** | 2560x1440 | the title's own | off | off | full screen, 60 fps cap |
-| **S700** | 3840x2160, rendered at 2560x1440 | the title's own | off | off | full screen, 60 fps cap; for cards of 16 GB (up to 15.7 GB in use) |
+| Preset | Output | Upscaler | Frame cap | For |
+|---|---|---|---|---|
+| **Low** | 1920x1080 | AMD FSR Performance | 30 fps | weaker cards |
+| **Medium** | 1920x1080 | AMD FSR Quality | 60 fps | mid-range cards |
+| **High** | 2560x1440 | AMD FSR Quality | 60 fps | strong cards |
+| **Ultra** | 3840x2160, rendered at 2560x1440 | AMD FSR Quality | 60 fps | cards of 16 GB |
+| **S70** | 2560x1440 | the title's own | 60 fps | the tested settings |
+| **S700** | 3840x2160, rendered at 2560x1440 | the title's own | 60 fps | the tested settings at 4K, cards of 16 GB (up to 15.7 GB in use) |
 
-On cards under 9 GB both are 1080p; S700 on cards under 15 GB, or whose memory is not known, is 1440p. Both
-turn on the light memory and the four texture fixes. Change any setting and it is **Custom**. FSR 4 renders as
-many pixels as the title's own upscaler at Quality (44.8 against 46.8 fps standing, equal while driving), so
-the presets use the title's.
+All of them: full screen, Series X settings, no frame generation, no ray tracing, and the light memory and the four
+texture fixes on. Where AMD's FSR DLLs are missing, the FSR presets use the title's own upscaler. S70 and S700
+are what the numbers above were measured with; Low, Medium, High and Ultra are back from the first release,
+without the settings that were taken out because they broke the game on some PCs (the Series S profile, low
+memory mode, the pipeline wait).
+
+On cards under 9 GB every preset is 1080p; the 4K ones on cards under 15 GB, or whose memory is not known, are
+1440p. Change any setting and it is **Custom**. FSR 4 Quality runs at about the speed of the title's own upscaler
+(44.8 against 46.8 fps standing, equal while driving).
+
+**Memory.** The game wants **12 GB of free memory** to start. With less, the launcher says so and does not start
+it, unless **PERFORMANCE, Start with less memory** is on: then it warns and asks, and starts with down to 6 GB
+free. It may then stutter, load slowly or be stopped when the memory runs out. Your PC always keeps 4 GB for
+itself, so the game is stopped, not the PC.
 
 ## FSR
 
@@ -449,6 +463,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_PANEL=1` (or `compact`) | The numbers' panel at the start (F3 shows and hides it) |
 | `VICTORY_KBM=1` | Keyboard and mouse play |
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
+| `ALLOW_LOW_MEMORY=1` | Start with under 12 GB of free memory, with a warning (launcher: PERFORMANCE, Start with less memory) |
 | `RT=1` | The title's ray tracing |
 
 ## Troubleshooting
@@ -456,6 +471,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | What you see | Try |
 |---|---|
 | `cargo install cargo-xwin` fails, or the build says `can't find crate for core` or that the target `x86_64-pc-windows-msvc` is not installed | Your distribution's Rust is in use: install rustup and use `./linux/setup-build.sh` (step 1). A `linker cc not found`: install a C compiler |
+| "Not enough free memory" | Close other programs; or turn on PERFORMANCE, "Start with less memory" (it may stutter or be stopped) |
 | It does not start | The launcher says why; also Tools, "The launcher's log" |
 | "The driver is not built yet" or "of another patch" | Run `./linux/setup-driver.sh` (again after an update) |
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |

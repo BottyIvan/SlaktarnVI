@@ -78,9 +78,21 @@ case "$mode" in
     play) args=(run "$game" --execute --console "${CONSOLE:-series-x}") ;;
 esac
 # Never more RAM than is free (4 GB left for the rest): the game is stopped, not the PC.
+# Under 8 GB for the game (12 GB free in all) it does not start, unless ALLOW_LOW_MEMORY=1 (the
+# launcher's "Start with less memory"): then it starts with a warning, down to 2 GB for the game.
+memory_gate() {  # memory_gate <free MB> <cap MB>: the cap to start with, or fails
+    local free_mb=$1 cap=$2
+    if (( cap >= 8000 )); then echo "$cap"; return 0; fi
+    if [ "${ALLOW_LOW_MEMORY:-0}" = 1 ]; then
+        (( cap >= 2048 )) || fail "not enough free memory even to start with less: $free_mb MB free (6 GB or more are needed; close other programs)"
+        printf 'VALHALLA: warning: only %s MB of memory are free (12 GB or more are recommended); started anyway (Start with less memory). The game may stutter, load slowly or be stopped when it runs out; the PC keeps 4 GB for itself.\n' "$free_mb" | tee -a "$LOG" >&2
+        echo "$cap"
+        return 0
+    fi
+    fail "not enough free memory: $free_mb MB (12 GB or more are needed). Close other programs, or turn on Start with less memory (the launcher's PERFORMANCE page; ALLOW_LOW_MEMORY=1) to try anyway"
+}
 free_mb="$(awk '/^MemAvailable/{print int($2/1024)}' /proc/meminfo)"
-cap="${MEM_MB:-$((free_mb - 4096))}"
-(( cap >= 8000 )) || fail "not enough free memory: $free_mb MB (12 GB or more are needed)"
+cap="$(memory_gate "$free_mb" "${MEM_MB:-$((free_mb - 4096))}")" || exit 1
 run=(bash "$HERE/run-victory.sh" "${args[@]}")
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
 if command -v systemd-run >/dev/null && systemctl --user is-active -q default.target 2>/dev/null; then
