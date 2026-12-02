@@ -132,7 +132,7 @@ def why_it_ended(tail: str) -> str:
 def report(s: "Settings") -> str:
     """All a bug report needs, for the clipboard: the PC, the settings, and the logs' ends."""
     out = ["### PC"] + [f"{'ok     ' if ok else 'MISSING'} {what}: {found}" for what, found, ok in system_info()]
-    out += ["", "### Settings"] + [f"{k}={v}" for k, v in sorted(asdict(s).items()) if k != "game_dir"]
+    out += ["", "### Settings"] + [f"{k}={v}" for k, v in sorted(asdict(s).items()) if k not in ("game_dir", "music_file")]
     out += ["", "### Launcher log (end)", read_tail(LAUNCHER_LOG, 6_000)]
     game = read_tail(LOG_FILE, 12_000)
     head = ""
@@ -393,6 +393,40 @@ def last_session(log_path: Path) -> str | None:
     rates.sort()
     played = f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}" if secs >= 3600 else f"{secs // 60}:{secs % 60:02d}"
     return f"Last time: {played} played, median {rates[len(rates) // 2]:.0f} fps real"
+# Launcher music: a file of the user's own, played while the launcher is open and the game is not. None
+# comes with Valhalla and nothing is downloaded.
+MUSIC_TYPES = (".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac")
+
+
+def music_source(s: "Settings") -> Path | None:
+    """The file to play: on, chosen, there and a kind Qt plays; else None."""
+    if not s.music or not s.music_file:
+        return None
+    p = Path(s.music_file).expanduser()
+    return p if p.suffix.lower() in MUSIC_TYPES and p.is_file() else None
+
+
+def music_start_ms(start_s: int, duration_ms: int) -> int:
+    """Where to start, in ms: the chosen second, or the beginning when the file is shorter."""
+    ms = max(0, int(start_s)) * 1000
+    return 0 if duration_ms > 0 and ms >= duration_ms else ms
+
+
+def music_gain(volume: int) -> float:
+    """The volume slider (0 to 100) as the player's gain: squared, so each step sounds about as big."""
+    v = min(100, max(0, int(volume))) / 100
+    return v * v
+
+
+def music_wanted(s: "Settings", game_running: bool) -> bool:
+    """Whether the music plays now: there is a file, it is not muted, and the game is not running."""
+    return music_source(s) is not None and not s.music_muted and not game_running
+
+
+def clock(secs: int) -> str:
+    return f"{secs // 60}:{secs % 60:02d}"
+
+
 # The title's own key art and logo, read from its folder when the window opens.
 def key_art(game_dir: Path) -> list[Path]:
     return [game_dir / "xbs_splash.png", game_dir / "xbs_logo_480.png"]
@@ -457,6 +491,11 @@ class Settings:
     mouse_invert_y: bool = False
     key_guide: str = KEY_GUIDE[0][0]  # the keys on the screen (KEY_GUIDE)
     game_dir: str = ""  # the game's folder (its own files); empty: game/ beside Valhalla
+    music: bool = False  # launcher music (music_source)
+    music_file: str = ""  # the user's own file
+    music_start: int = 20  # seconds into it
+    music_volume: int = 40  # 0 to 100 (music_gain)
+    music_muted: bool = False  # the top bar's Mute
 
     def game_path(self) -> Path:
         return Path(self.game_dir).expanduser() if self.game_dir else BASE / "game"
@@ -1091,12 +1130,31 @@ def run_window() -> int:
                 self.nav.addButton(b, i)
                 bar.addWidget(b)
             bar.addStretch(1)
+            self.music_button = QPushButton("MUTE MUSIC")
+            self.music_button.setObjectName("nav")
+            self.music_button.setCursor(Qt.PointingHandCursor)
+            self.music_button.clicked.connect(self.mute_music)
+            bar.addWidget(self.music_button)
+            bar.addSpacing(18)
             self.side_status = label("", "credit")
             bar.addWidget(self.side_status)
             bar.addSpacing(18)
             bar.addWidget(label("by Slaktarn", "credit"))
             v.addLayout(bar)
             v.addWidget(self.stack, 1)
+
+            # Launcher music (QtMultimedia; without it the setting says so and stays off).
+            self.music_loaded: Path | None = None
+            self.music_seek = False
+            self.game_running = False
+            try:
+                from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+                self.player = QMediaPlayer(self)
+                self.audio = QAudioOutput(self)
+                self.player.setAudioOutput(self.audio)
+                self.player.mediaStatusChanged.connect(self.music_status)
+            except ImportError:
+                self.player = None
 
             self.build_play()
             self.build_graphics()
@@ -1270,6 +1328,40 @@ def run_window() -> int:
             ch.addWidget(find)
             rows.add("Game folder", "Your own copy of the game (the folder with its executable). "
                      "Valhalla ships without any game files.", cell)
+            rows = group(v, "Launcher music")
+            self.music = Toggle()
+            rows.add("Launcher music", "Plays a music file of your own while this window is open. It stops while the "
+                     "game runs and goes on when it ends. None comes with Valhalla." if self.player is not None else
+                     "Needs Qt Multimedia, which this PySide6 does not have.", self.music)
+            self.music_file_label = label("", "rowdesc")
+            cell = QWidget()
+            ch = QHBoxLayout(cell)
+            ch.setContentsMargins(0, 0, 0, 0)
+            ch.addWidget(self.music_file_label)
+            self.music_choose = QPushButton("Choose…")
+            self.music_choose.setObjectName("ghost")
+            self.music_choose.clicked.connect(self.choose_music)
+            ch.addWidget(self.music_choose)
+            rows.add("Music file", "MP3, OGG, Opus, FLAC, WAV or M4A, on this PC.", cell)
+
+            def bar(low: int, high: int) -> tuple[QWidget, QSlider, QLabel]:
+                cell = QWidget()
+                h = QHBoxLayout(cell)
+                h.setContentsMargins(0, 0, 0, 0)
+                b = QSlider(Qt.Horizontal)
+                b.setRange(low, high)
+                b.setFixedWidth(150)
+                value = label("", "rowdesc")
+                value.setFixedWidth(40)
+                h.addWidget(b)
+                h.addWidget(value)
+                return cell, b, value
+
+            cell, self.music_start, self.music_start_label = bar(0, 600)
+            self.music_start.sliderReleased.connect(self.seek_music)
+            rows.add("Start at", "Where it begins, and begins again when it ends.", cell)
+            cell, self.music_volume, self.music_volume_label = bar(0, 100)
+            rows.add("Volume", "How loud. MUTE MUSIC in the top bar silences it at once.", cell)
             rows = group(v, "This PC")
             for what, found, ok in system_info():
                 value = label(found, "rowdesc")
@@ -1386,14 +1478,14 @@ def run_window() -> int:
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing,
                     self.stats_overlay, self.skip_intro, self.hw_log,
-                    self.keyboard_mouse, self.mouse_invert_y]
+                    self.keyboard_mouse, self.mouse_invert_y, self.music]
 
         def connect_changes(self) -> None:
             for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide, self.stats_overlay_style):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
-            for w in (self.ambient, self.mouse_sens, self.mouse_sens_y, self.mouse_aim):
+            for w in (self.ambient, self.mouse_sens, self.mouse_sens_y, self.mouse_aim, self.music_start, self.music_volume):
                 w.valueChanged.connect(self.changed)
 
         def show_settings(self) -> None:
@@ -1420,6 +1512,9 @@ def run_window() -> int:
             self.mouse_aim.setValue(int(round(s.mouse_aim * 100)))
             self.mouse_invert_y.setChecked(s.mouse_invert_y)
             self.key_guide.setCurrentIndex(max(0, self.key_guide.findText(s.key_guide)))
+            self.music.setChecked(s.music and self.player is not None)
+            self.music_start.setValue(s.music_start)
+            self.music_volume.setValue(s.music_volume)
             for b in self.preset_buttons.buttons():
                 b.setChecked(b.property("preset") == s.preset)
             self.refresh()
@@ -1448,6 +1543,9 @@ def run_window() -> int:
             s.mouse_aim = self.mouse_aim.value() / 100
             s.mouse_invert_y = self.mouse_invert_y.isChecked()
             s.key_guide = self.key_guide.currentText()
+            s.music = self.music.isChecked()
+            s.music_start = self.music_start.value()
+            s.music_volume = self.music_volume.value()
 
         def refresh(self) -> None:
             s = self.s
@@ -1460,6 +1558,12 @@ def run_window() -> int:
                 value.setText(f"{bar.value() / 100:.2f}")
             for w in (self.mouse_sens, self.mouse_sens_y, self.mouse_aim, self.mouse_invert_y, self.key_guide):
                 w.setEnabled(self.keyboard_mouse.isChecked())
+            self.music.setEnabled(self.player is not None)
+            for w in (self.music_choose, self.music_start, self.music_volume):
+                w.setEnabled(self.player is not None and self.music.isChecked())
+            self.music_file_label.setText(Path(s.music_file).name if s.music_file else "None chosen")
+            self.music_start_label.setText(clock(self.music_start.value()))
+            self.music_volume_label.setText(f"{self.music_volume.value()}%")
             up = f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
@@ -1629,6 +1733,8 @@ def run_window() -> int:
             running = bool(game_pids()) or (self.game is not None and self.game.poll() is None)
             self.play_button.setEnabled(not running)
             self.stop_button.setEnabled(running)
+            self.game_running = running
+            self.update_music()
             if running:
                 secs = int(time.time() - self.started_at) if self.started_at else 0
                 fps = last_fps() if secs > 5 or not self.started_at else None
@@ -1827,6 +1933,72 @@ def run_window() -> int:
             log("caches cleared: " + ", ".join(str(p) for p in there))
             self.refresh()
             QMessageBox.information(self, "Valhalla", "The caches are cleared.")
+
+        # Launcher music.
+        def update_music(self) -> None:
+            """Plays, pauses or stops the music as the settings and the game say."""
+            if self.player is None:
+                return
+            from PySide6.QtCore import QUrl
+            from PySide6.QtMultimedia import QMediaPlayer
+            src = music_source(self.s)
+            self.audio.setVolume(music_gain(self.s.music_volume))
+            self.music_button.setVisible(src is not None)
+            self.music_button.setText("MUSIC ON" if self.s.music_muted else "MUTE MUSIC")
+            if src is None:
+                if self.music_loaded is not None:
+                    self.player.stop()
+                    self.player.setSource(QUrl())
+                    self.music_loaded = None
+                return
+            if src != self.music_loaded:
+                self.music_loaded = src
+                self.music_seek = True  # music_status seeks and starts it once it is loaded
+                self.player.setSource(QUrl.fromLocalFile(str(src)))
+                return
+            if self.music_seek:
+                return
+            playing = self.player.playbackState() == QMediaPlayer.PlayingState
+            if music_wanted(self.s, self.game_running):
+                if not playing:
+                    self.player.play()
+            elif playing:
+                self.player.pause()
+
+        def music_status(self, status: object) -> None:
+            from PySide6.QtMultimedia import QMediaPlayer
+            if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia) and self.music_seek:
+                self.music_seek = False
+                self.player.setPosition(music_start_ms(self.s.music_start, self.player.duration()))
+                self.update_music()
+            elif status == QMediaPlayer.EndOfMedia:
+                self.player.setPosition(music_start_ms(self.s.music_start, self.player.duration()))
+                self.update_music()
+            elif status == QMediaPlayer.InvalidMedia:
+                log(f"launcher music: cannot play {self.s.music_file}: {self.player.errorString()}")
+                self.music_seek = False
+
+        def seek_music(self) -> None:
+            if self.player is not None and self.music_loaded is not None and not self.music_seek:
+                self.player.setPosition(music_start_ms(self.music_start.value(), self.player.duration()))
+
+        def mute_music(self) -> None:
+            self.s.music_muted = not self.s.music_muted
+            self.s.save()
+            self.update_music()
+
+        def choose_music(self) -> None:
+            from PySide6.QtWidgets import QFileDialog
+            start = str(Path(self.s.music_file).parent) if self.s.music_file else str(Path.home() / "Music")
+            chosen, _ = QFileDialog.getOpenFileName(self, "Launcher music", start,
+                                                    "Music (" + " ".join("*" + t for t in MUSIC_TYPES) + ")")
+            if not chosen:
+                return
+            self.s.music_file = chosen
+            self.s.music_muted = False
+            self.s.save()
+            self.refresh()
+            self.update_music()
 
         def choose_game_dir(self) -> None:
             from PySide6.QtWidgets import QFileDialog
@@ -2123,6 +2295,31 @@ def selftest() -> int:
     if (tree / "crates").exists():  # (a package has no sources)
         unread = sorted(n for n in names - proton_read if n not in text)
         assert not unread, f"set by the launcher, read nowhere: {unread}"
+    # Launcher music: off and silent until a file of the user's own is chosen; the start second and
+    # the volume as the sliders say; quiet while the game runs; and never in a bug report.
+    import tempfile
+    assert music_source(Settings()) is None and not Settings().music
+    with tempfile.TemporaryDirectory() as d:
+        song = Path(d) / "a.ogg"
+        song.write_bytes(b"x")
+        (Path(d) / "a.txt").write_bytes(b"x")
+        on = Settings(music=True, music_file=str(song))
+        assert music_source(on) == song
+        assert music_source(Settings(music=False, music_file=str(song))) is None
+        assert music_source(Settings(music=True, music_file=str(Path(d) / "a.txt"))) is None
+        assert music_source(Settings(music=True, music_file=str(Path(d) / "gone.ogg"))) is None
+        assert music_wanted(on, game_running=False)
+        assert not music_wanted(on, game_running=True)
+        assert not music_wanted(Settings(music=True, music_file=str(song), music_muted=True), game_running=False)
+        assert "a.ogg" not in report(on) and "music_volume=40" in report(on)
+    assert music_start_ms(20, 180_000) == 20_000 and music_start_ms(20, 0) == 20_000
+    assert music_start_ms(200, 180_000) == 0 and music_start_ms(-5, 180_000) == 0
+    assert music_gain(0) == 0 and music_gain(100) == 1 and abs(music_gain(50) - 0.25) < 1e-9 and music_gain(150) == 1
+    assert Settings().music_start == 20
+    for name in PRESETS:  # a preset leaves the music alone
+        kept_music = apply_preset(Settings(music=True, music_volume=10, music_start=5), name)
+        assert kept_music.music and kept_music.music_volume == 10 and kept_music.music_start == 5
+    assert clock(20) == "0:20" and clock(125) == "2:05"
     print("selftest ok")
     return 0
 

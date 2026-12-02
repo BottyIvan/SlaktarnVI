@@ -76,7 +76,7 @@ To update later, paste the same command again.
 | **Keyboard and mouse** | Built in, with a [key guide on F1](#keyboard-and-mouse) and your own keys in a file |
 | **Controller** | Works as on the console, also beside keyboard and mouse |
 | **Screens** | Windowed or borderless full screen; on an ultrawide screen the picture keeps its shape, with black bars beside it |
-| **Launcher** | Presets, resolution, upscaler, controls, the driver and Proton set-up, shader and pipeline preparation, logs |
+| **Launcher** | Presets, resolution, upscaler, controls, the driver and Proton set-up, shader and pipeline preparation, logs, launcher music (a file of your own, from a chosen second, looped, with volume and mute) |
 | **Numbers on screen** | F3: rendered and displayed rate, upscaler, frame time, 30 s high, low and average, draws, CPU, GPU, RAM, VRAM |
 | **Ray tracing** | Works, slower by about a third, with picture problems: off in the presets |
 
