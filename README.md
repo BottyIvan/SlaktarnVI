@@ -158,9 +158,26 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 
 ## Quick start
 
+**One command** does all of it, from nothing to the launcher, and the same command updates it later:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Slaktarn700/SlaktarnVI/main/install.sh | bash
+```
+
+It clones the source into `~/SlaktarnVI` (or brings it up to date with `git pull`), builds the program, fetches
+the DLLs, builds this project's driver and Proton copy, and starts the launcher; steps already done are
+skipped or quick. If something is missing on your system it names all of it at once, with the command for your
+distribution, and stops: it never uses `sudo` or changes anything outside that folder and your home's caches.
+In a clone, `./install.sh` does the same. Options: `--dir <folder>`, `--no-fsr`, `--no-proton`, `--no-launch`,
+and `--check` (says what is there and what is missing, changes nothing). The first run takes a while: the driver
+and Proton are built from source (10 to 35 minutes, roughly 1 to 2 GB of downloads).
+
+The steps it runs, to do them by hand:
+
 **You need:** your own copy of the title; an AMD Radeon card (RDNA 3 or 4 recommended) with **resizable
-BAR on** in the BIOS ("Above 4G Decoding" and "Re-Size BAR"); Steam's Proton Experimental; Rust; Python 3
-with PySide6; git, a C compiler and the build tools the set-up scripts name; and the DLLs of steps 4 and 5.
+BAR on** in the BIOS ("Above 4G Decoding" and "Re-Size BAR"); Steam's Proton Experimental;
+[rustup](https://rustup.rs) (not your distribution's `rust` or `cargo` package); Python 3 with PySide6; git,
+curl, unzip, a C compiler and the build tools the set-up scripts name.
 
 **1. Get the source and build it**
 
@@ -173,15 +190,31 @@ cd SlaktarnVI
 ```
 
 ```bash
-cargo install cargo-xwin
+./linux/setup-build.sh
+```
+
+It installs, through rustup, the Rust version `rust-toolchain.toml` names with the Windows target, then
+`cargo-xwin`, and builds the Windows program in `target/` (`--diag` for the build with diagnostics). It uses
+rustup's own cargo whichever comes first in your PATH. `cargo-xwin` downloads Microsoft's C runtime and Windows
+SDK headers and libraries on first use; the script asks whether you accept Microsoft's license (or set
+`XWIN_ACCEPT_LICENSE=1` once you have read it).
+
+<details>
+<summary>The same by hand</summary>
+
+```bash
+rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-msvc
 ```
 
 ```bash
-cargo xwin build --locked --release -p victory --bins --target x86_64-pc-windows-msvc
+rustup run 1.98.1 cargo install --locked cargo-xwin
 ```
 
-`cargo-xwin` downloads the Windows SDK headers and libraries on first use; set `XWIN_ACCEPT_LICENSE=1`
-once you have read Microsoft's license.
+```bash
+rustup run 1.98.1 cargo xwin build --locked --release -p victory --bins --target x86_64-pc-windows-msvc
+```
+
+</details>
 
 **2. Build this project's driver** (once, and again when `patches/mesa.patch` changes)
 
@@ -206,19 +239,32 @@ and settings, and no memory that reads as zeros (random crashes in 2 of 60 test 
 with). Steam's own Proton is not changed. About 4 GB of disk and 5 to 20 minutes. Details:
 [docs/proton-patches.md](docs/proton-patches.md).
 
-**4. Microsoft's shader compiler** in `linux/keep/ms-d3d/`: `d3dcompiler_47.dll` and `dxil.dll`, from the
-Windows SDK package on nuget.org.
+**4. Microsoft's shader compiler and AMD FSR**
+
+```bash
+./linux/setup-dlls.sh
+```
+
+Fetches the Windows DLLs the program needs, from their makers' own releases, and keeps each only if its
+SHA-256 is the expected one:
+
+| File | Where it goes | From | Needed |
+|---|---|---|---|
+| `d3dcompiler_47.dll` | `linux/keep/ms-d3d/` | Microsoft's shader compiler, a Windows 10 SDK build (via mozilla/fxc2) | yes: without it the world is black |
+| `dxil.dll` | `linux/keep/ms-d3d/` | Microsoft's DirectX Shader Compiler, release v1.9.2609 | yes |
+| `amd_fidelityfx_upscaler_dx12.dll` | `linux/keep/fidelityfx/` | AMD FidelityFX SDK 2.4 | for FSR only |
+| `amd_fidelityfx_framegeneration_dx12.dll` | `linux/keep/fidelityfx/` | AMD FidelityFX SDK 2.4 | for frame generation only |
+
+About 125 MB of download (`--no-fsr`: about 36 MB, Microsoft's two only). DLLs already there are kept, also ones
+you put there yourself; `--check` says what there is and changes nothing, `--force` fetches all again. The
+launcher does the same from Tools, **Get the DLLs**. Nothing is installed anywhere else.
 
 > [!WARNING]
-> `d3dcompiler_47.dll` must be a Windows 10 or 11 SDK build (file version **10.0.x**). The 6.3.9600 one many
-> games ship knows no shader model 5.1: the world would be black under the interface. The launcher says so
-> before the start.
+> A `d3dcompiler_47.dll` of your own must be a Windows 10 or 11 SDK build (file version **10.0.x**). The 6.3.9600
+> one many games ship knows no shader model 5.1: the world would be black under the interface. The script and
+> the launcher both say so, and the script replaces such a one.
 
-**5. FSR and frame generation (optional)** in `linux/keep/fidelityfx/`: `amd_fidelityfx_upscaler_dx12.dll`
-and `amd_fidelityfx_framegeneration_dx12.dll` from AMD's FidelityFX SDK 2.4
-(`Kits/FidelityFX/signedbin` in GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). The presets do not need them.
-
-**6. Start the launcher**
+**5. Start the launcher**
 
 ```bash
 ./linux/valhalla.sh
@@ -372,10 +418,11 @@ What the launcher sets, for runs without it. Any of these in the environment win
 
 | What you see | Try |
 |---|---|
+| `cargo install cargo-xwin` fails, or the build says `can't find crate for core` or that the target `x86_64-pc-windows-msvc` is not installed | Your distribution's Rust is in use: install rustup and use `./linux/setup-build.sh` (step 1). A `linker cc not found`: install a C compiler |
 | It does not start | The launcher says why; also Tools, "The launcher's log" |
 | "The driver is not built yet" or "of another patch" | Run `./linux/setup-driver.sh` (again after an update) |
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
-| World black under the interface | The 10.0.x `d3dcompiler_47.dll` (step 4) |
+| World black under the interface | `./linux/setup-dlls.sh` (step 4): the 10.0.x `d3dcompiler_47.dll` |
 | Very slow while driving | The [Proton patches](docs/proton-patches.md); ray tracing off |
 | TVs show a green, glitching picture | Turn off "Skip the intro" |
 | It ends without a word | Started from VS Code or another Electron program, it can inherit a realtime limit of 0 and the kernel ends it (found by Fedalv): start it from a terminal of its own or the desktop's menu |

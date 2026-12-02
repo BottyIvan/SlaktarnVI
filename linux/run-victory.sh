@@ -134,10 +134,10 @@ with_ms_d3d() {
     # Only the title needs them: the rest of what is run here does not stop.
     [[ "$2" == run ]] || return 0
     [[ -f "$dir/d3dcompiler_47.dll" ]] ||
-        fail "d3dcompiler_47.dll is missing: the world would be black. Put it in $MSD3D (README, step 2)"
+        fail "d3dcompiler_47.dll is missing: the world would be black. Run setup-dlls.sh beside this script, or put it in $MSD3D (README)"
     # The version resource's text, UTF-16: 6.3.9600 knows no shader model 5.1.
     if LC_ALL=C grep -qaP '6\x00\.\x003\x00\.\x009\x006\x000\x000' "$dir/d3dcompiler_47.dll"; then
-        fail "the d3dcompiler_47.dll in $MSD3D is the old 6.3.9600 one many games ship: the world would be black. Use the one of a Windows 10 or 11 SDK (10.0.x; README, step 2)"
+        fail "the d3dcompiler_47.dll in $MSD3D is the old 6.3.9600 one many games ship: the world would be black. Use the one of a Windows 10 or 11 SDK (10.0.x): setup-dlls.sh replaces it"
     fi
 }
 export WINEDLLOVERRIDES="d3dcompiler_47,dxil=n,b;${WINEDLLOVERRIDES:-}"

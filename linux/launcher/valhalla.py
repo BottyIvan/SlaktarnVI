@@ -195,7 +195,7 @@ def shader_compiler() -> tuple[str, bool]:
         if "6.3.9600".encode("utf-16-le") in data:
             return "too old (6.3.9600): the world would be black; use a Windows 10 or 11 SDK's", False
         return "found", True
-    return "missing: the world would be black (put d3dcompiler_47.dll in keep/ms-d3d)", False
+    return "missing: the world would be black (Tools, Get the DLLs; or put d3dcompiler_47.dll in keep/ms-d3d)", False
 
 
 def driver_state() -> tuple[str, bool]:
@@ -1114,6 +1114,12 @@ def run_window() -> int:
             rows.add("The Vulkan driver of this project", "Needed. A copy of Mesa's AMD driver, built from its source with this "
                      "project's patch, for this game only: the system's is not changed. Downloads about 60 MB; some minutes.",
                      self.driver_button)
+            self.dlls_button = QPushButton("Get the DLLs")
+            self.dlls_button.setObjectName("ghost")
+            self.dlls_button.clicked.connect(self.setup_dlls)
+            rows.add("Microsoft's shader compiler and AMD FSR", "Needed: d3dcompiler_47.dll and dxil.dll, without which the "
+                     "world is black; and FSR's two DLLs. From Microsoft's and AMD's own releases, each checked by its "
+                     "SHA-256; DLLs already there are kept. Downloads about 125 MB.", self.dlls_button)
             rows = group(v, "Files")
             b = QPushButton("Open")
             b.setObjectName("ghost")
@@ -1433,6 +1439,16 @@ def run_window() -> int:
             self.nav.button(4).setChecked(True)
             self.run_steps([["bash", str(BASE / "setup-proton.sh")]], env)
 
+        def setup_dlls(self) -> None:
+            if self.tool is not None:
+                return
+            self.console_out.clear()
+            self.dlls_button.setEnabled(False)
+            self.dlls_button.setText("Fetching…")
+            self.go(4)
+            self.nav.button(4).setChecked(True)
+            self.run_steps([["bash", str(BASE / "setup-dlls.sh")]], dict(os.environ))
+
         def setup_driver(self) -> None:
             if self.tool is not None:
                 return
@@ -1455,6 +1471,8 @@ def run_window() -> int:
                 self.setup_button.setText("Set up Proton")
                 self.driver_button.setEnabled(True)
                 self.driver_button.setText("Set up the driver")
+                self.dlls_button.setEnabled(True)
+                self.dlls_button.setText("Get the DLLs")
                 self.refresh()
                 self.tick()
                 self.console_out.appendPlainText("\nDone.")
@@ -1521,6 +1539,9 @@ def run_window() -> int:
 
 def selftest() -> int:
     """The presets and settings give the environments the runs were tested with."""
+    # The Tools page's scripts are where it starts them.
+    for script in ("run-xmem.sh", "setup-driver.sh", "setup-proton.sh", "setup-dlls.sh"):
+        assert (BASE / script).exists(), f"{script} beside run-xmem.sh"
     global can_fsr4
     real, can_fsr4 = can_fsr4, lambda: True  # whatever card is here
     global fsr_there
