@@ -2,6 +2,7 @@ driver/
 driver.*/
 game/
 proton-patched/
+.venv/
 keep/**/*.dll
 *.log
 *-hw.tsv

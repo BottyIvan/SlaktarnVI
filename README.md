@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="#start-here">Start here</a> &nbsp;|&nbsp;
   <a href="#status">Status</a> &nbsp;|&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;|&nbsp;
   <a href="#how-it-works">How it works</a> &nbsp;|&nbsp;
@@ -38,6 +39,30 @@ forks. VIctory-xmem lets a patched AMD driver map the title's memory straight in
 way the console shares it, so nothing is copied back and forth every frame. On top of it this fork adds
 its own launcher, keyboard and mouse play, the light and texture fixes below, and fixes taken from other
 forks with their authors' names ([Credits](#credits-and-license)).
+
+## Start here
+
+**1. Before you begin**
+
+- An **AMD Radeon** card (RDNA 3 or 4 recommended) with **resizable BAR** on: in the BIOS, "Above 4G Decoding"
+  and "Re-Size BAR" (or "Smart Access Memory").
+- **Steam** with **Proton Experimental** installed: in Steam, Library, search "Proton Experimental", Install.
+- Your own copy of the game.
+
+**2. Open a terminal and paste this**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Slaktarn700/SlaktarnVI/main/install.sh | bash
+```
+
+Answer its questions. It asks before it installs anything (sudo then asks for your password) and where your
+game is. The first time takes 20 to 40 minutes.
+
+**3. Play**
+
+Start **SlaktarnVI** from your applications menu, choose the **S70** preset, and press **PLAY**.
+
+To update later, paste the same command again.
 
 ## Features
 
@@ -158,19 +183,31 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 
 ## Quick start
 
-**One command** does all of it, from nothing to the launcher, and the same command updates it later:
+**One command** does all of it, from nothing to PLAY, and the same command updates it later:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Slaktarn700/SlaktarnVI/main/install.sh | bash
 ```
 
-It clones the source into `~/SlaktarnVI` (or brings it up to date with `git pull`), builds the program, fetches
-the DLLs, builds this project's driver and Proton copy, and starts the launcher; steps already done are
-skipped or quick. If something is missing on your system it names all of it at once, with the command for your
-distribution, and stops: it never uses `sudo` or changes anything outside that folder and your home's caches.
-In a clone, `./install.sh` does the same. Options: `--dir <folder>`, `--no-fsr`, `--no-proton`, `--no-launch`,
-and `--check` (says what is there and what is missing, changes nothing). The first run takes a while: the driver
-and Proton are built from source (10 to 35 minutes, roughly 1 to 2 GB of downloads).
+In nine steps, each skipped or quick when it is done already:
+
+| Step | What it does |
+|---|---|
+| 1. This PC | Checks for an AMD Radeon with resizable BAR and for Steam's Proton Experimental, and says how to fix either |
+| 2. Tools and libraries | Names everything your system lacks at once, with the command for Arch/CachyOS, Fedora or Debian/Ubuntu, and offers to run it (sudo asks for your password); offers to install rustup too |
+| 3. The source | Clones into `~/SlaktarnVI`, or brings it up to date with `git pull` (a clone with your own changes is left as it is) |
+| 4. The launcher | Puts its Python library (PySide6) in `linux/.venv` if your system has none |
+| 5. The program | `linux/setup-build.sh`: Rust through rustup, `cargo-xwin`, the build (asks you to accept Microsoft's SDK license) |
+| 6. The DLLs | `linux/setup-dlls.sh`: Microsoft's shader compiler and AMD FSR |
+| 7. The driver | `linux/setup-driver.sh`: this project's copy of the AMD driver |
+| 8. Proton | `linux/setup-proton.sh`: the patched copy of Proton Experimental |
+| 9. Your game | Asks where it is (or `--game <folder>`), offers to prepare its shaders and pipelines, and adds **SlaktarnVI** to your applications menu |
+
+Then it starts the launcher. Nothing is changed outside the folder, your home's caches and the menu entry, unless
+you say yes to installing packages or rustup. In a clone, `./install.sh` does the same. Options: `--game`,
+`--dir`, `--yes` (yes to every question), `--check` (says what is there and what is missing, changes nothing),
+`--no-fsr`, `--no-proton`, `--no-prepare`, `--no-menu`, `--no-launch`; `--help` lists them. The first run takes 20 to
+40 minutes and roughly 1 to 2 GB of downloads: the driver and Proton are built from source.
 
 The steps it runs, to do them by hand:
 
