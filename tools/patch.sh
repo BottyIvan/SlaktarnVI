@@ -2,7 +2,7 @@
 set -eu
 source "$(dirname "$(readlink -f "$0")")/../env.sh"
 name=${1:-}
-dir=$root/deps/$name
+dir=$deps/$name
 patch=$root/patches/$name.patch
 if [ -z "$name" ] || [ ! -f "$patch" ]; then echo "usage: patch.sh mesa|vkd3d|wine"; exit 1; fi
 git -C "$dir" add -u

@@ -9,6 +9,7 @@
 # Linux paths in arguments are fine: Wine maps / to Z:\.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/isolated-env.sh"
 # Where caches, saves and the Proton prefix go: beside these scripts, unless
 # they lie in VIctory's source tree (a clone of the repository: the runtime
 # refuses game-derived output inside it), then ~/.local/share/valhalla
@@ -40,8 +41,9 @@ find_proton() {
 }
 # (A patched copy beside these scripts first, whatever asks: Play and Prepare
 # must use the same Proton, as they share the folder it sets up. PATCHED=0: not.)
-if [[ -z "${PROTON:-}" && "${PATCHED:-1}" == 1 && -x "$HERE/proton-patched/files/bin/wine" && -x "$HERE/proton-patched/files/bin/wineserver" ]]; then
-    PROTON="$HERE/proton-patched"
+patched_proton="${VALHALLA_PROTON_DIR:-$HERE/proton-patched}"
+if [[ -z "${PROTON:-}" && "${PATCHED:-1}" == 1 && -x "$patched_proton/files/bin/wine" && -x "$patched_proton/files/bin/wineserver" ]]; then
+    PROTON="$patched_proton"
 fi
 PROTON="${PROTON:-$(find_proton || true)}"
 [[ -n "$PROTON" ]] || fail "Proton Experimental was not found in Steam's libraries: install it in Steam (Library, Tools), or set PROTON to its folder"

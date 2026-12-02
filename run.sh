@@ -1,5 +1,5 @@
 #!/bin/bash
-source "$(dirname "$(readlink -f "$0")")/env.sh"
+source "$(dirname "$(readlink -f "$0")")/env.sh" || exit 1
 mode=$1; shift
 case "$mode" in
   shaders|warm|play) ;;
@@ -7,10 +7,11 @@ case "$mode" in
 esac
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
-  if [ -f "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
-    exe="$root/target/x86_64-pc-windows-msvc/release/victory.exe"
+  target="${CARGO_TARGET_DIR:-$root/target}"
+  if [ -f "$target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
+    exe="$target/x86_64-pc-windows-msvc/release/victory.exe"
   else
-    exe="$root/target/x86_64-pc-windows-msvc/diag/victory.exe"
+    exe="$target/x86_64-pc-windows-msvc/diag/victory.exe"
   fi
 else
   exe="$EXE"
@@ -26,9 +27,9 @@ export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
-export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dxil.dll")
-if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
-  export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
+export VICTORY_DXC=$(win "$deps/dxc") VICTORY_DXIL=$(win "$deps/dxc/dxil.dll")
+if [ -f "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
+  export VICTORY_FIDELITYFX_DIR=$(win "$deps/fsr4") FSR4_UPGRADE=1
 fi
 export DISABLE_LSFGVK=1
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true

@@ -13,6 +13,7 @@
 # ~/.local/share/valhalla-xmem (VALHALLA_HOME names another), apart from the other build's.
 cd "$(dirname "$0")" || exit 1
 HERE="$PWD"
+source "$HERE/isolated-env.sh" || exit 1
 ulimit -c 0
 export VALHALLA_HOME="${VALHALLA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/valhalla-xmem}"
 mkdir -p "$VALHALLA_HOME"
@@ -52,7 +53,7 @@ else
 fi
 exe="${EXE:-}"
 for built in release diag; do
-    [ -n "$exe" ] || { [ -f "$HERE/../target/x86_64-pc-windows-msvc/$built/victory.exe" ] && exe="$HERE/../target/x86_64-pc-windows-msvc/$built/victory.exe"; }
+    [ -n "$exe" ] || { [ -f "${CARGO_TARGET_DIR:-$HERE/../target}/x86_64-pc-windows-msvc/$built/victory.exe" ] && exe="${CARGO_TARGET_DIR:-$HERE/../target}/x86_64-pc-windows-msvc/$built/victory.exe"; }
 done
 [ -n "$exe" ] && [ -f "$exe" ] || fail "the program is not built yet (${exe:-no victory.exe in target})"
 export VICTORY_EXE="$exe" VICTORY_GAME_DIR="Z:${gamedir//\//\\}"

@@ -15,6 +15,7 @@
 # MESA_SOURCE=<a clone or URL> takes the source from there.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/isolated-env.sh"
 TAG=mesa-26.3.1
 COMMIT=fec8830e9c94b1d67f3d8469467d5529fb2978cd
 SOURCE="${MESA_SOURCE:-https://gitlab.freedesktop.org/mesa/mesa.git}"

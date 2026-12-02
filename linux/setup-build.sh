@@ -15,6 +15,7 @@
 # this script asks. No rights are asked for and nothing outside your home folder is changed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/linux/isolated-env.sh"
 cd "$ROOT"
 PROFILE=release
 for a in "$@"; do
@@ -38,8 +39,10 @@ command -v cc >/dev/null || command -v gcc >/dev/null || command -v clang >/dev/
 TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
 [[ -n "$TOOLCHAIN" ]] || fail "no channel in rust-toolchain.toml"
 say "Rust $TOOLCHAIN with the Windows target (rust-toolchain.toml)"
+rustup_args=()
+[[ -z "${SLAKTARNVI_ENV:-}" ]] || rustup_args+=(--no-self-update)
 "$RUSTUP" toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy \
-    --target x86_64-pc-windows-msvc || fail "rustup could not install Rust $TOOLCHAIN"
+    --target x86_64-pc-windows-msvc "${rustup_args[@]}" || fail "rustup could not install Rust $TOOLCHAIN"
 cargo() { "$RUSTUP" run "$TOOLCHAIN" cargo "$@"; }
 
 if ! cargo xwin --version >/dev/null 2>&1; then

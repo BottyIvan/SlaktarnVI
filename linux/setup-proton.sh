@@ -14,9 +14,10 @@
 # WINE_SOURCE=<a clone or URL> takes it from there.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/isolated-env.sh"
 SOURCE="${WINE_SOURCE:-https://github.com/ValveSoftware/wine.git}"
 WORK="${SETUP_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/valhalla/proton-build}"
-TARGET="$HERE/proton-patched"
+TARGET="${VALHALLA_PROTON_DIR:-$HERE/proton-patched}"
 say() { printf '%s\n' "== $*"; }
 fail() { printf 'VALHALLA: %s\n' "$*" >&2; exit 1; }
 
@@ -65,8 +66,9 @@ command -v gcc >/dev/null || command -v clang >/dev/null || missing+=(gcc)
 if (( ${#missing[@]} )); then
     fail "missing: ${missing[*]}. Arch/CachyOS: sudo pacman -S --needed base-devel git flex bison autoconf; Fedora: sudo dnf install git gcc make flex bison autoconf; Debian/Ubuntu: sudo apt install git build-essential flex bison autoconf; Bazzite: inside a distrobox (Fedora) with Fedora's line. Then start this again."
 fi
-free_kb="$(df -Pk "$HERE" | awk 'NR==2{print $4}')"
-(( free_kb > 5000000 )) || fail "about 5 GB of disk are needed here: $HERE"
+mkdir -p "$(dirname "$TARGET")"
+free_kb="$(df -Pk "$(dirname "$TARGET")" | awk 'NR==2{print $4}')"
+(( free_kb > 5000000 )) || fail "about 5 GB of disk are needed here: $TARGET"
 
 mkdir -p "$WORK"
 SRC="$WORK/$TAG"
@@ -101,7 +103,7 @@ rm -rf -- "${BUILD:?}"; mkdir -p "$BUILD"
     [[ $ntdll == 0 ]] || nice -n 10 make -j"$(nproc)" dlls/ntdll/ntdll.so
 ) >"$WORK/build.log" 2>&1 || fail "the build stopped: $(tail -3 "$WORK/build.log" | tr '\n' ' ') (all of it: $WORK/build.log)"
 
-NEW="$HERE/proton-patched.new"
+NEW="$TARGET.new"
 say "the copy of Proton (about 2 GB)"
 rm -rf -- "${NEW:?}"
 cp -a --reflink=auto "$FROM" "$NEW"

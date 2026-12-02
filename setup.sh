@@ -1,7 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
-deps=$root/deps
 sys=$WINEPREFIX/drive_c/windows/system32
 
 MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)

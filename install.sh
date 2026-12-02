@@ -27,7 +27,7 @@ main() {
     (( EUID != 0 )) || fail "start this as yourself, not as root or with sudo: it asks for sudo itself where needed"
     [[ "$(uname -sm)" == "Linux x86_64" ]] || fail "this is for Linux on a 64-bit PC only"
 
-    DIR="" GAME="" FSR=1 PROTON=1 PREPARE=1 MENU=1 LAUNCH=1 CHECK=0 YES=0
+    DIR="" GAME="" FSR=1 DO_PROTON=1 PREPARE=1 MENU=1 LAUNCH=1 CHECK=0 YES=0
     while (( $# )); do
         case "$1" in
             --dir) DIR="${2:?--dir needs a folder}"; shift ;;
@@ -35,7 +35,7 @@ main() {
             --yes|-y) YES=1 ;;
             --check) CHECK=1 ;;
             --no-fsr) FSR=0 ;;
-            --no-proton) PROTON=0 ;;
+            --no-proton) DO_PROTON=0 ;;
             --no-prepare) PREPARE=0 ;;
             --no-menu) MENU=0 ;;
             --no-launch) LAUNCH=0 ;;
@@ -47,6 +47,11 @@ main() {
     here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || true)"
     if [[ -z "$DIR" ]]; then
         if [[ -n "$here" && -f "$here/.victory-root" && -f "$here/linux/run-xmem.sh" ]]; then DIR="$here"; else DIR="$HOME/SlaktarnVI"; fi
+    fi
+    isolated_loaded=0
+    if [[ -n "${SLAKTARNVI_ENV:-}" && -f "$DIR/linux/isolated-env.sh" ]]; then
+        source "$DIR/linux/isolated-env.sh"
+        isolated_loaded=1
     fi
     # Questions go to the terminal, not to the pipe from curl; without one, every answer is no.
     tty=/dev/null
@@ -166,7 +171,7 @@ main() {
                 [[ -n "$GAME" ]] && args+=(--game "$GAME")
                 (( YES )) && args+=(--yes)
                 (( FSR )) || args+=(--no-fsr)
-                (( PROTON )) || args+=(--no-proton)
+                (( DO_PROTON )) || args+=(--no-proton)
                 (( PREPARE )) || args+=(--no-prepare)
                 (( MENU )) || args+=(--no-menu)
                 (( LAUNCH )) || args+=(--no-launch)
@@ -184,6 +189,9 @@ main() {
     fi
     cd "$DIR"
     L=linux
+    if [[ -n "${SLAKTARNVI_ENV:-}" && "$isolated_loaded" == 0 ]]; then
+        source "$L/isolated-env.sh"
+    fi
     # (Tests of the steps above alone.)
     [[ "${VALHALLA_ONLY_SOURCE:-0}" == 1 ]] && { say "the source is ready: $(git log -1 --format='%h %s')"; return 0; }
 
@@ -191,15 +199,21 @@ main() {
         say "the rest"
         bash $L/setup-dlls.sh --check $( (( FSR )) || echo --no-fsr ) || true
         bash $L/setup-driver.sh --check || true
-        (( PROTON )) && { bash $L/setup-proton.sh --check || true; }
-        [[ -f target/x86_64-pc-windows-msvc/release/victory.exe ]] && note "the program: built" || note "the program: not built yet"
+        (( DO_PROTON )) && { bash $L/setup-proton.sh --check || true; }
+        [[ -f "${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/release/victory.exe" ]] && note "the program: built" || note "the program: not built yet"
         exit 0
     fi
 
     # 4. The launcher's Python library, in a folder of its own unless the system has it.
     say "Step 4 of 9: the launcher"
     py=python3
-    if python3 -c 'import PySide6' 2>/dev/null; then
+    if [[ -n "${SLAKTARNVI_ENV:-}" ]]; then
+        py="$SLAKTARNVI_ENV/python/bin/python"
+        [[ -x "$py" ]] || python3 -m venv "$SLAKTARNVI_ENV/python" || fail "python3 could not make $SLAKTARNVI_ENV/python"
+        "$py" -I -c 'import PySide6' 2>/dev/null ||
+            "$py" -m pip install -q --disable-pip-version-check PySide6 || fail "PySide6 could not be installed into $SLAKTARNVI_ENV/python"
+        note "PySide6: in $SLAKTARNVI_ENV/python"
+    elif python3 -c 'import PySide6' 2>/dev/null; then
         note "PySide6: the system's"
     else
         [[ -x $L/.venv/bin/python3 ]] || python3 -m venv $L/.venv || fail "python3 could not make linux/.venv"
@@ -216,7 +230,7 @@ main() {
     say "Step 7 of 9: this project's driver"
     bash $L/setup-driver.sh
     say "Step 8 of 9: Proton"
-    if (( PROTON )); then bash $L/setup-proton.sh; else note "Steam's, as it is (--no-proton)"; fi
+    if (( DO_PROTON )); then bash $L/setup-proton.sh; else note "not building Proton (--no-proton)"; fi
 
     # 9. Your game, its shaders, the menu entry.
     say "Step 9 of 9: your game"
@@ -259,8 +273,24 @@ PY
     if (( MENU )); then
         apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
         mkdir -p "$apps"
+        desktop_quote() {
+            local value=$1
+            value=${value//\\/\\\\\\\\}
+            value=${value//\"/\\\"}
+            value=${value//\$/\\\$}
+            value=${value//\`/\\\`}
+            value=${value//%/%%}
+            printf '"%s"' "$value"
+        }
+        entry="Exec=$(desktop_quote "$DIR/linux/valhalla.sh")"
+        if [[ -n "${SLAKTARNVI_ENV:-}${SLAKTARNVI_BUILD_TOOLBOX:-}" ]]; then
+            entry="Exec=env"
+            [[ -z "${SLAKTARNVI_ENV:-}" ]] || entry+=" $(desktop_quote "SLAKTARNVI_ENV=$SLAKTARNVI_ENV")"
+            [[ -z "${SLAKTARNVI_BUILD_TOOLBOX:-}" ]] || entry+=" $(desktop_quote "SLAKTARNVI_BUILD_TOOLBOX=$SLAKTARNVI_BUILD_TOOLBOX")"
+            entry+=" $(desktop_quote "$DIR/linux/valhalla.sh")"
+        fi
         printf '%s\n' "[Desktop Entry]" "Type=Application" "Name=SlaktarnVI" "GenericName=Valhalla launcher" \
-            "Comment=Xbox Series compatibility layer for Linux and AMD Radeon" "Exec=\"$DIR/linux/valhalla.sh\"" \
+            "Comment=Xbox Series compatibility layer for Linux and AMD Radeon" "$entry" \
             "Icon=applications-games" "Terminal=false" "Categories=Game;" > "$apps/slaktarnvi.desktop"
         note "in your applications menu: SlaktarnVI"
     fi

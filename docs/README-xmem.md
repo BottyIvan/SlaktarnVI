@@ -23,6 +23,9 @@ echo 'GAME=/path/to/your/dump' > run.conf
 `setup.sh` fetches and builds Mesa, vkd3d-proton, a wineserver for your Wine,
 the Windows SDK and VIctory itself. It names any tool it misses.
 Saves, caches and logs stay in `local/`.
+With `SLAKTARNVI_ENV` set to an absolute path, this older workflow instead uses
+`$SLAKTARNVI_ENV/legacy/{deps,local,target}`, separate from the launcher workflow. It still
+needs system build tools, and `run.sh` attempts privileged GPU power-management operations.
 
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
@@ -49,7 +52,7 @@ Settings go after the mode, or in `run.conf`:
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine
 (`<name>.<submodule>.patch`: in a submodule of it). Edit under
-`deps/<name>`, rebuild with `./setup.sh <name>`, save with
+`deps/<name>` (or `$SLAKTARNVI_ENV/legacy/deps/<name>`), rebuild with `./setup.sh <name>`, save with
 `tools/patch.sh <name>`.
 
 ## Credits

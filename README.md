@@ -221,6 +221,44 @@ you say yes to installing packages or rustup. In a clone, `./install.sh` does th
 `--no-fsr`, `--no-proton`, `--no-prepare`, `--no-menu`, `--no-launch`; `--help` lists them. The first run takes 20 to
 40 minutes and roughly 1 to 2 GB of downloads: the driver and Proton are built from source.
 
+### Reusing an isolated environment
+
+Set `SLAKTARNVI_ENV` to an absolute path when installing and starting the launcher:
+
+```bash
+export SLAKTARNVI_ENV="$HOME/.local/share/slaktarnvi-env"
+./install.sh
+./linux/valhalla.sh
+```
+
+In this mode the launcher uses `$SLAKTARNVI_ENV/python`, and the installer creates that venv if
+needed. Cargo's cache is in `cargo-home`, the current build in `target-current`, the Mesa driver in
+`driver`, the patched Proton in `spin/proton-patched`, Microsoft's DLLs in `keep/ms-d3d`, and the
+FidelityFX DLLs in `spin/keep/fidelityfx`. Existing files in these locations are reused. Build caches
+go under `xwin-cache`, and pip's cache under `pip-cache`. The desktop entry created by the installer
+remembers the environment path.
+
+New saves, settings, logs, caches and the Proton prefix go in `valhalla-xmem` within this directory.
+The previous `spin/victory-data` and existing prefixes are left in place; copy saves deliberately
+after checking compatibility rather than reusing old shader caches. The current build is separate
+from older `target` directories. Individual overrides such as `VALHALLA_HOME`, `CARGO_TARGET_DIR`,
+`DRIVER_DIR`, `VALHALLA_PROTON_DIR`, `MSD3D` and `FIDELITYFX_DIR` still take precedence.
+The older root-level `setup.sh` / `run.sh` workflow uses a separate `legacy` directory there;
+unlike the launcher workflow, its `run.sh` also attempts privileged GPU power-management changes.
+The launcher uses `GAME_DIR` as the initial game folder if none has been saved in its settings;
+`GAME_EXE` can select an executable within it.
+
+This keeps project files together, but is not a sandbox: Python may use the system interpreter,
+Rustup uses its existing toolchains unless `RUSTUP_HOME` is set, and building still needs host
+compilers and libraries. The installer asks before installing system packages. Without
+`SLAKTARNVI_ENV`, the usual paths and behavior are unchanged.
+
+If the build dependencies are in a Toolbx container, set `SLAKTARNVI_BUILD_TOOLBOX` to its name
+when starting the launcher. Its setup and update tools then run in that container; play and shader
+preparation still run on the host. The installer remembers this setting in a desktop entry it
+creates. For command-line setup, run the scripts inside that container and pass
+`SLAKTARNVI_ENV` explicitly (Toolbx does not forward arbitrary environment variables).
+
 The steps it runs, to do them by hand:
 
 **You need:** your own copy of the title; an AMD Radeon card (RDNA 3 or 4 recommended) with **resizable

@@ -39,13 +39,15 @@ LOG_DIR = STORE / "logs"
 LOG_FILE = LOG_DIR / "valhalla.log"  # the game's (the run before: valhalla-previous.log)
 LAUNCHER_LOG = LOG_DIR / "launcher.log"  # this program's, with what the start scripts say
 # The program: this tree's build.
-EXE = next((p for p in (BASE.parent / "target" / "x86_64-pc-windows-msvc" / d / "victory.exe" for d in ("release", "diag")) if p.exists()),
-           BASE.parent / "target" / "x86_64-pc-windows-msvc" / "release" / "victory.exe")
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR") or BASE.parent / "target")
+EXE = next((p for p in (TARGET / "x86_64-pc-windows-msvc" / d / "victory.exe" for d in ("release", "diag")) if p.exists()),
+           TARGET / "x86_64-pc-windows-msvc" / "release" / "victory.exe")
 if os.environ.get("EXE"):
     EXE = Path(os.environ["EXE"])
 DRIVER = Path(os.environ.get("DRIVER_DIR") or BASE / "driver")
 MESA_PATCH = BASE.parent / "patches" / "mesa.patch"
-FIDELITYFX = BASE / "keep" / "fidelityfx"
+MSD3D = Path(os.environ.get("MSD3D") or BASE / "keep" / "ms-d3d")
+FIDELITYFX = Path(os.environ.get("FIDELITYFX_DIR") or BASE / "keep" / "fidelityfx")
 SHADER_CACHE = STORE / "victory-data" / "cache" / "shaders"
 
 
@@ -185,7 +187,7 @@ def dll_fault(data: bytes) -> str:
 
 def shader_compiler() -> tuple[str, bool]:
     """Microsoft's shader compiler, without which the world is black: what is there, and whether it will do."""
-    for folder in (BASE / "keep" / "ms-d3d", EXE.parent):
+    for folder in (MSD3D, EXE.parent):
         try:
             data = (folder / "d3dcompiler_47.dll").read_bytes()
         except OSError:
@@ -423,6 +425,21 @@ def music_wanted(s: "Settings", game_running: bool) -> bool:
     return music_source(s) is not None and not s.music_muted and not game_running
 
 
+def build_step(command: list[str], env: dict[str, str]) -> list[str]:
+    toolbox = env.get("SLAKTARNVI_BUILD_TOOLBOX")
+    if not toolbox:
+        return command
+    names = (
+        "SLAKTARNVI_ENV", "VALHALLA_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+        "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "DRIVER_DIR",
+        "VALHALLA_PROTON_DIR", "MSD3D", "FIDELITYFX_DIR", "PIP_CACHE_DIR",
+        "PROTON", "GAME_DIR", "GAME_EXE", "XWIN_ACCEPT_LICENSE", "SETUP_WORK",
+        "MESA_SOURCE", "WINE_SOURCE", "VALHALLA_REPO", "JOBS",
+    )
+    variables = [f"{name}={env[name]}" for name in names if name in env]
+    return ["toolbox", "run", "--container", toolbox, "env", *variables, *command]
+
+
 def clock(secs: int) -> str:
     return f"{secs // 60}:{secs % 60:02d}"
 
@@ -498,7 +515,8 @@ class Settings:
     music_muted: bool = False  # the top bar's Mute
 
     def game_path(self) -> Path:
-        return Path(self.game_dir).expanduser() if self.game_dir else BASE / "game"
+        folder = self.game_dir or os.environ.get("GAME_DIR")
+        return Path(folder).expanduser() if folder else BASE / "game"
 
     @staticmethod
     def load() -> "Settings":
@@ -724,8 +742,9 @@ def proton_dir() -> Path | None:
     if os.environ.get("PROTON"):
         own = Path(os.environ["PROTON"])
         return own if (own / "files" / "bin" / "wine").exists() else None
-    if os.environ.get("PATCHED", "1") == "1" and (BASE / "proton-patched" / "files" / "bin" / "wineserver").exists():
-        return BASE / "proton-patched"
+    patched = Path(os.environ.get("VALHALLA_PROTON_DIR") or BASE / "proton-patched")
+    if os.environ.get("PATCHED", "1") == "1" and (patched / "files" / "bin" / "wineserver").exists():
+        return patched
     home = Path.home()
     for steam in (home / ".steam/steam", home / ".steam/root", home / ".local/share/Steam",
                   home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
@@ -1789,7 +1808,7 @@ def run_window() -> int:
             self.setup_button.setText("Setting up…")
             self.go(4)
             self.nav.button(4).setChecked(True)
-            self.run_steps([["bash", str(BASE / "setup-proton.sh")]], env)
+            self.run_steps([build_step(["bash", str(BASE / "setup-proton.sh")], env)], env)
 
         def setup_dlls(self) -> None:
             if self.tool is not None:
@@ -1799,7 +1818,8 @@ def run_window() -> int:
             self.dlls_button.setText("Fetching…")
             self.go(4)
             self.nav.button(4).setChecked(True)
-            self.run_steps([["bash", str(BASE / "setup-dlls.sh")]], dict(os.environ))
+            env = dict(os.environ)
+            self.run_steps([build_step(["bash", str(BASE / "setup-dlls.sh")], env)], env)
 
         def setup_driver(self) -> None:
             if self.tool is not None:
@@ -1812,9 +1832,10 @@ def run_window() -> int:
             self.driver_button.setText("Setting up…")
             self.go(4)
             self.nav.button(4).setChecked(True)
-            self.run_steps([["bash", str(BASE / "setup-driver.sh")]], dict(os.environ))
+            env = dict(os.environ)
+            self.run_steps([build_step(["bash", str(BASE / "setup-driver.sh")], env)], env)
 
-        def run_steps(self, steps: list[list[str]], env: dict[str, str]) -> None:
+        def run_steps(self, steps: list[list[str]], env: dict[str, str], failed: bool = False) -> None:
             if not steps:
                 self.tool = None
                 self.prepare_button.setEnabled(True)
@@ -1829,23 +1850,28 @@ def run_window() -> int:
                 self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
                 if getattr(self, "preparing", False):
                     self.preparing = False
-                    if shaders_prepared():
+                    if not failed and shaders_prepared():
                         mark_prepared()
                 if getattr(self, "updating", None) is not None:
                     before, self.updating = self.updating, None
                     after = Path(__file__).stat().st_mtime if Path(__file__).exists() else 0
-                    QMessageBox.information(self, "Valhalla", "The update is done." + (
-                        "\n\nThe launcher itself was updated: close it and start it again." if after != before else
-                        "") + "\n\nIts output is in TOOLS.")
+                    if not failed:
+                        QMessageBox.information(self, "Valhalla", "The update is done." + (
+                            "\n\nThe launcher itself was updated: close it and start it again." if after != before else
+                            "") + "\n\nIts output is in TOOLS.")
                 self.refresh()
                 self.tick()
-                self.console_out.appendPlainText("\nDone.")
+                self.console_out.appendPlainText("\nStopped: see the error above." if failed else "\nDone.")
                 if getattr(self, "play_after_prepare", False):
                     self.play_after_prepare = False
-                    if shaders_prepared():
+                    if not failed and shaders_prepared():
                         self.play()
                     else:
                         QMessageBox.warning(self, "Valhalla", "The shaders were not prepared: see Tools.")
+                return
+            if steps[0][0] == "toolbox" and not shutil.which("toolbox"):
+                self.console_out.appendPlainText("VALHALLA: toolbox is not installed or not in PATH.")
+                self.run_steps([], env, failed=True)
                 return
             proc = QProcess(self)
             proc.setWorkingDirectory(str(BASE))
@@ -1864,7 +1890,11 @@ def run_window() -> int:
             def done(code: int, *_: object) -> None:
                 log(f"ended, code {code}: {' '.join(steps[0][1:])}")
                 if not self.closing:  # (a window being closed has no buttons left to set)
-                    self.run_steps(steps[1:], env)
+                    if code:
+                        self.console_out.appendPlainText(f"VALHALLA: command failed (exit {code}).")
+                        self.run_steps([], env, failed=True)
+                    else:
+                        self.run_steps(steps[1:], env)
             proc.finished.connect(done)
             log("$ " + " ".join(steps[0][1:]))
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
@@ -1913,7 +1943,8 @@ def run_window() -> int:
             self.updating = Path(__file__).stat().st_mtime
             self.go(4)
             self.nav.button(4).setChecked(True)
-            self.run_steps([["bash", str(ROOT / "install.sh"), "--no-launch", "--no-menu", "--no-prepare"]], dict(os.environ))
+            env = dict(os.environ)
+            self.run_steps([build_step(["bash", str(ROOT / "install.sh"), "--no-launch", "--no-menu", "--no-prepare"], env)], env)
 
         def clear_caches(self) -> None:
             if self.tool is not None:

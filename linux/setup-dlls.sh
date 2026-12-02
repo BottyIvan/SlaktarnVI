@@ -18,8 +18,9 @@
 # raw.githubusercontent.com.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-MS="$HERE/keep/ms-d3d"
-FX="$HERE/keep/fidelityfx"
+source "$HERE/isolated-env.sh"
+MS="${MSD3D:-$HERE/keep/ms-d3d}"
+FX="${FIDELITYFX_DIR:-$HERE/keep/fidelityfx}"
 WORK="${SETUP_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/valhalla/dlls}"
 CHECK=0 FSR=1 FORCE=0
 for a in "$@"; do
