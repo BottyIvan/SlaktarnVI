@@ -271,6 +271,6 @@ fn nothing_is_told_without_the_switch() {
     assert!(!kbm::live::enabled());
     let mut host = Host::default();
     let key = KeyState { virtual_key: b'W', ..Default::default() };
-    assert_eq!(host.stand_in(&[key], Some(stick(1.0, 0.0)), true).left_y, 1.0);
+    assert!(host.play(&[key], Some(stick(1.0, 0.0)), true).is_none());
     assert!(!host.plays());
 }

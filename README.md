@@ -1,154 +1,166 @@
-<div align="center">
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="SlaktarnVI: Valhalla, by Slaktarn. An Xbox Series compatibility layer for Linux and AMD Radeon." width="100%">
+</p>
 
-# SlaktarnVI
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-2f3542?style=flat-square"></a>
+  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-2f3542?style=flat-square">
+  <img alt="GPU: AMD Radeon" src="https://img.shields.io/badge/GPU-AMD%20Radeon-e23b3b?style=flat-square">
+  <a href="https://github.com/lobomfz/VIctory-xmem"><img alt="Base: VIctory-xmem" src="https://img.shields.io/badge/base-VIctory--xmem-2f3542?style=flat-square"></a>
+  <img alt="Rust 1.98" src="https://img.shields.io/badge/rust-1.98-2f3542?style=flat-square">
+</p>
 
-### Valhalla, by Slaktarn
+<p align="center">
+  <a href="#status">Status</a> &nbsp;|&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;|&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;|&nbsp;
+  <a href="#presets">Presets</a> &nbsp;|&nbsp;
+  <a href="#keyboard-and-mouse">Keyboard and mouse</a> &nbsp;|&nbsp;
+  <a href="#troubleshooting">Troubleshooting</a> &nbsp;|&nbsp;
+  <a href="#credits-and-license">Credits</a>
+</p>
 
-**A compatibility layer that runs an Xbox Series title natively on a PC, from files you supply.**
-**Linux only. AMD Radeon only.**
-
-[Status](#status) · [Quick start](#quick-start-linux) · [How it works on Linux](#how-it-works-on-linux) · [FSR](#fsr-which-one-do-i-get) · [Keyboard and mouse](#keyboard-and-mouse) · [Problems](#something-is-wrong) · [Not supported](#windows-not-supported)
-
-</div>
+---
 
 > [!WARNING]
-> **This is a Linux build, for AMD Radeon cards.** It runs under Proton on Linux.
-> **Windows, NVIDIA and Intel are not supported**: nothing here is made for or tested on them. On
-> Windows, or with an NVIDIA or Intel card, please use a project made for that.
+> **Linux only, AMD Radeon only.** This build runs under Proton on Linux with a copy of Mesa's AMD
+> driver that it builds for itself. **Windows, NVIDIA and Intel are not supported**, and on this base
+> they cannot be: the program relies on that driver. Please use a project made for your system.
 
 > [!IMPORTANT]
 > **No game files, code or assets are in this repository, and no binaries built from them.**
 > You need your own legally obtained copy of the title. This project is not affiliated with or
 > endorsed by the title's developer or publisher, nor by Microsoft or AMD.
 
-Valhalla is a fork of VIctory by Marvisak, with work from many other forks (see
-[Credits](#credits-and-license)).
+**SlaktarnVI** (Valhalla, by Slaktarn) is a fork of [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)
+by lobomfz, itself built on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and many other
+forks. VIctory-xmem lets a patched AMD driver map the title's memory straight into the graphics card, the
+way the console shares it, so nothing is copied back and forth every frame. On top of it this fork adds
+its own launcher, keyboard and mouse play, the light and texture fixes below, and fixes taken from other
+forks with their authors' names ([Credits](#credits-and-license)).
 
-## What it does
+## Features
 
-| | |
+| Area | What you get |
 |---|---|
-| **Graphics** | Translates the console's Direct3D 12 and its shaders to PC ones, at Series X or Series S settings |
-| **Upscaling** | AMD FSR 4 and FSR 3.1, or the title's own upscaler |
-| **Frame generation** | AMD FSR, one generated frame for each real one |
-| **Keyboard and mouse** | Built in, with a [settings menu on F1](#keyboard-and-mouse): sliders and every key |
+| **Graphics** | The console's Direct3D 12 and its shaders translated to PC ones, at Series X or Series S settings |
+| **Memory** | The title's memory mapped straight into the card by this project's copy of the RADV driver |
+| **Lighting without ray tracing** | A stand-in for the traced indirect light that remembers the light by direction, so turning or looking up does not swing the whole room |
+| **Upscaling** | The title's own upscaler in the presets; AMD FSR 4 and FSR 3.1 by choice |
+| **Frame generation** | AMD FSR, one generated frame for each real one (by choice; see [Frame generation](#frame-generation)) |
+| **Keyboard and mouse** | Built in, with a [key guide on F1](#keyboard-and-mouse) and your own keys in a file |
 | **Controller** | Works as on the console, also beside keyboard and mouse |
-| **Launcher** | Presets, resolution, FSR, controls, shader and pipeline preparation |
-| **Numbers on screen** | F3: frame rate, FSR, frame generation, CPU, GPU, RAM and video memory |
-| **Ray tracing** | Works, slow, with picture problems: turn it off first |
+| **Screens** | Windowed or borderless full screen; on an ultrawide screen the picture keeps its shape, with black bars beside it |
+| **Launcher** | Presets, resolution, upscaler, controls, the driver and Proton set-up, shader and pipeline preparation, logs |
+| **Numbers on screen** | F3: rendered and displayed rate, upscaler, frame time, 30 s high, low and average, draws, CPU, GPU, RAM, VRAM |
+| **Ray tracing** | Works, slower by about a third, with picture problems: off in the presets |
 
 ## Status
 
-Tested on **one PC only** ([below](#tested-system)), 2560x1440 output, FSR 4 Quality, Series X
-settings, **ray tracing off**:
+<p align="center">
+  <img src="docs/assets/performance.svg" alt="Real frames per second on the tested PC: previous release about 18 in the open world and 20 to 22 in the opening scenes; this release a median of 43.1 and 35.3 for the slowest tenth over three hours." width="88%">
+</p>
 
-| | Real frames | With frame generation |
-|---|---|---|
-| Opening scenes (2026-11-29) | 20 to 22 fps | about twice that on screen |
-| A parking lot in the open world (2026-11-30) | about 18 fps | about 36 on screen |
+Tested on **one PC only** ([below](#tested-system)), 2560x1440, Series X settings, **ray tracing off**,
+no frame generation:
 
-Frame generation makes motion smoother; the title still reacts at its real frame rate. Scene
-cuts drop to a few fps for a second or more. The goal is a steady 30 real frames per second
-without ray tracing first, then with it.
+| | Real frames a second |
+|---|---|
+| This release, a 3-hour session in the open world (2026-12-02, preset S70) | **median 43.1**, slowest tenth 35.3, lowest 21.7; no crash |
+| This release, shorter runs with the light memory and the texture fixes (2026-12-02) | median 41 to 45, slowest tenth 35 |
+| Previous release, opening scenes (2026-11-29, FSR 4 Quality) | 20 to 22 |
+| Previous release, a parking lot in the open world (2026-11-30, FSR 4 Quality) | about 18 |
 
-<details>
-<summary><b>What is new</b></summary>
+The two releases differ in base and in upscaler (the previous one used FSR 4 Quality, the presets now use
+the title's own), so the comparison is of what you get, not of equal work. Scene cuts still drop for a
+moment. The goal is a steady 30 real frames a second without ray tracing, then with it.
 
-**2026-12-01: starts and first starts on other PCs**
-- **Set up Proton** (Tools, or `linux/setup-proton.sh`): the two Proton patches, built for you. About
-  twice the frame rate where they were missing (21 against 8 to 11 fps here), and no random crashes of
-  the game while it loads (memory that read as zeros).
-- **A crash of the driver's shader compiler no longer ends the game without a word** (code 3, with
-  GE-Proton 11-11 in 3 starts of 3, now 12 of 12 go on). The pipeline is left out and named in the log.
-- **No face, broken hair on a first start: fixed.** What the game makes once is waited for.
-- The wait for new card memory, which could end a first start at the game's own watchdog, runs side by side.
-- **Cards of 8 GB: no more black walls.** Textures get the memory first. 8 GB is the least; 4 GB stays mostly black.
-- `d3dcompiler_47.dll` or `dxil.dll` that is a web page, not whole, 32-bit or ARM64 is named before the
-  start (code 53, or a black world, before).
-- Prepare and Play use the same Proton, which is set up again when it changes; the launcher says what the
-  codes 3, 5, 53 and 137 mean.
-- Two presets, **S70** and **S700**, instead of five (1080p by itself on 8 GB cards).
-- The HUD and menus at their 4K size on smaller outputs (**Graphics**, on; by Timmybread22): they were 1.5 to 2
-  times too large below 4K.
-- Card memory is waited for 64 buffers at a time (`VICTORY_BATCH_BUFFERS=1`): 26,000 waits in two minutes became
-  10,300. Settings in the environment win over the start script's, and it makes no core dumps (by Timmybread22).
-- Frame generation takes the picture without the HUD, against a shaking minimap (by Timmybread22).
-- For 16 GB of RAM: `VICTORY_WINDOW_KB=1024 VICTORY_WINDOW_TAILS=1` lowers the card's share of the PC's memory by
-  about 1.5 GB; in 2 of 4 runs a texture was black with it. Against tree flicker: `VICTORY_ANTI_FLICKER=1` (by
-  Timmybread22; also off by default). Not tried much here.
-- Fullscreen (off by default; the picture keeps its shape on ultrawide screens) and a compact overlay,
-  both by BottyIvan.
+### What is new
 
-**2026-11-30, third update: picture fixes found in other forks** (not faster)
-- BC7 textures of one kind were read one step off: coloured specks (confetti) on faces and clothes.
-- Clothes' and faces' decorations are baked after the uploads they need (`VICTORY_THIN_BAKE`): against
-  blocks of coloured noise. Not yet seen in the scene where it showed.
-- The ocean's height map is in memory for the title to read, which is what boats float on
-  (`VICTORY_RENDER_XOR`); the terrain's page table is made in time (`VICTORY_UNORDERED_NOW_KB`).
-- Ray tracing (off in the presets): sizes and replaced structures are right
-  (`VICTORY_BVH_SIZE_COPY`, `VICTORY_BVH_KEEP_REPLACED`); not run here yet.
-- Off unless asked for: `VICTORY_PARTICLE_KNEE=0.012` softens bright dust in rooms,
-  `VICTORY_REHYDRATE_PREP=1` for ray tracing.
-- Release builds use thin link-time optimization and AVX2. They took the place of the plain build;
-  no difference in speed was measured.
+<details open>
+<summary><b>2026-12-02: a new base, steadier light, fewer flashes</b></summary>
 
-**2026-11-30, second update: starts that failed without a word**
-- **The launcher has logs** (Tools): its own and the game's, and "Copy a report" for a bug report.
-  When the game does not start or ends by itself it says why.
-- What is missing or wrong is named instead of a black screen or nothing: the game's folder, Proton
-  (now also found in Flatpak and Snap Steam and on other drives), the build, `d3dcompiler_47.dll`
-  missing or too old. One put there later replaces an old copy.
-- `GAME_EXE` is not needed any more: the executable is found by itself.
-- Without AMD's DLLs the title's own upscaler is used.
-- Settings that ruined the game are gone or mended: no Series S profile (the title stopped at its
-  start on some PCs), low memory mode, pipeline wait, 120 fps and unlimited caps; **ray tracing is off
-  in every preset** (it stays a switch); safe mode no longer stretches characters; "Skip the intro"
-  works in release builds. Settings you saved before are mended by themselves.
-- In generated frames the car is no longer painted on the road behind it (its shadow still can be).
-- Phone calls, TVs and other filtered sound are heard (after ReTerryDavis/ReVIctory and zeex64).
-- About 8 ms a frame less on the tested PC (title memory on the card, the render-target pool left
-  to the GPU, guards shared).
-- `scripts/play.ps1` writes a log of each run; Windows is not supported (below).
+- **A new base: VIctory-xmem.** The title's memory is mapped straight into the card by a patched RADV
+  (Mesa's AMD Vulkan driver), which this project builds as a copy for itself (`linux/setup-driver.sh`;
+  your system's driver is not changed). About twice the real frame rate of the previous release on the
+  tested PC.
+- **Light that does not swing as you turn.** Without ray tracing the indirect light is estimated from what
+  is on screen; a bright window or looking up or down used to brighten or darken the whole room. It now
+  remembers the light by the direction it came from, in the title's own camera frame, and a direction
+  never seen does not count (`VICTORY_AMBIENT_MEMORY`, on in the launcher). The title's camera is read as
+  ReVIctory decodes it.
+- **Fewer black and grey flashes on textures**, four fixes on in the launcher:
+  a texture whose memory has not all arrived is shown from its first complete level instead of black
+  (`VICTORY_PARTLY_CLAMP`, from foxhound); a slot keeps its texture while the next one uploads, also when
+  the card is short of memory (`VICTORY_KEEP_SHOWN=2`, from jaxe); slots that wait or were let go show
+  grey, not black (`VICTORY_GRAY_WAITING`, from Leila); the grey stand-in's alpha is under a half, so
+  leaves are not drawn as grey cards while they load (`VICTORY_NEUTRAL_ALPHA=127`, from jaxe).
+- **No more dark 16x16 tiles** in the local lights' shadows (wave-wide branch splits off by default).
+- **Vehicle parts:** four instance-culling pipelines that could not be made before (a loop with two back
+  edges) are made now.
+- **Full screen on any screen:** borderless full screen, with black bars on screens that are not 16:9, also
+  with the interface on a plane of its own (by ARustyOven, and ours for the two-plane case). The numbers'
+  panel reports the frame's size, not the window's (by ARustyOven).
+- **The numbers' panel is ours again** (F3), and the key guide sits beside or below it.
+- **Small card buffers placed together** in shared heaps (by Bushyon, `VICTORY_CARD_POOL=0` to turn off).
+- Shader preparation runs on a larger stack and no longer stops on a deep shader.
 
-**2026-11-30**
-- **FSR drew a black picture in release builds: fixed.** If you had sound and menus but no
-  picture with FSR, update and build again.
-- Frame generation and the numbers' panel work in release builds.
-- Keyboard and mouse play, with a settings menu on F1.
-- FSR 3.1 is used by itself on cards that are not of the RX 9000 series (Linux launcher).
-- Saves: a damaged newest version never costs an older whole one.
-- Ultra Performance works at 3840x2160 and 2560x1440.
-
-**2026-11-29**
-- The shore's sand and the plants on the water are drawn (after ReTerryDavis/ReVIctory).
-- Textures that arrived late or were lost; pipelines prepared on an empty cache; a crash dumper
-  and a stall watch that do not hang.
-
-**Before**: the old `d3dcompiler_47.dll` named in an error, a device removal on Windows, the frame
-recorder under vkd3d-proton, caches and saves outside the source folder, a dead zone for the
-sticks (thanks to pmaho), characters stretched to a point, a 3 fps scene, trees popping.
+**Open pull requests made for the previous base may no longer apply.** Please rebase them on `main`.
 
 </details>
 
 <details>
-<summary><b>Known problems</b></summary>
+<summary><b>Earlier updates (previous base)</b></summary>
 
-- The frame rate, and hitches at scene cuts.
-- Coloured noise on some characters' faces or clothes, in some runs only.
-- Squares low in the sky; a water glitch by the boat's motors when driving fast.
-- Textures that arrive late.
+**2026-12-01: starts and first starts on other PCs**
+- Set up Proton (Tools, or `linux/setup-proton.sh`): the two Proton patches, built for you. About twice the
+  frame rate where they were missing (21 against 8 to 11 fps), and no random crashes while loading.
+- A crash of the driver's shader compiler no longer ends the game without a word; the pipeline is left out
+  and named in the log.
+- No face or broken hair on a first start: what the game makes once is waited for.
+- Cards of 8 GB: textures get the memory first (8 GB is the least; 4 GB stays mostly black).
+- A `d3dcompiler_47.dll` or `dxil.dll` that is a web page, incomplete, 32-bit or ARM64 is named before the start.
+- Two presets, S70 and S700, instead of five; the HUD at its 4K size below 4K (by Timmybread22); fewer
+  card-memory waits (by Timmybread22); frame generation takes the picture without the HUD (by Timmybread22);
+  full screen and a compact overlay (by BottyIvan).
+
+**2026-11-30**
+- Picture fixes from other forks: BC7 textures read one step off (coloured specks), decorations baked after
+  their uploads, the ocean's height map in memory, the terrain's page table in time.
+- The launcher has logs and "Copy a report"; what is missing or wrong is named instead of a black screen;
+  the executable is found by itself; settings that ruined the game are gone or mended.
+- FSR drew a black picture in release builds: fixed. Keyboard and mouse play. FSR 3.1 on cards that are not
+  of the RX 9000 series. A damaged newest save never costs an older whole one. Phone calls, TVs and other
+  filtered sound are heard (after ReTerryDavis/ReVIctory and zeex64).
+
+**2026-11-29 and before**
+- The shore's sand and the plants on the water are drawn (after ReTerryDavis/ReVIctory); late or lost
+  textures; pipelines prepared on an empty cache; a crash dumper and a stall watch that do not hang; a dead
+  zone for the sticks (thanks to pmaho); characters stretched to a point; trees popping.
+
+</details>
+
+### Known problems
+
+- Scene cuts drop the frame rate for a moment; the first start prepares every pipeline (several minutes).
+- Without ray tracing the light still follows the title's own exposure (its eye adaptation) and, out of
+  doors, its own sky light, which change with the view. Ceilings can look dark when you look up while facing
+  a bright window.
+- Bright dust specks float in some sunlit rooms.
+- Textures can still arrive late or flash for a moment in places; please report where.
+- **"Skip the intro" also stops the TVs in the game** (a green, glitching picture): turn it off in the
+  launcher if you want them.
 - Ray tracing is slow and has picture problems.
-- Keyboard and mouse: some button meanings are guesses (change them with F1); in vehicles the
-  mouse buttons do nothing yet.
+- Keyboard and mouse: some button meanings are guesses (change them in `keys.txt`); in vehicles the mouse
+  buttons do nothing yet.
 - Not supported: Windows, NVIDIA, Intel. Not tested here: AMD cards other than RDNA 4. Several fixes came from
   people who reported them.
 
-</details>
+## Quick start
 
-## Quick start (Linux)
-
-**You need:** your own copy of the title, an AMD card (RDNA 3 or 4 recommended) with a current
-Mesa, Steam's Proton Experimental, Rust, Python 3 with PySide6, and the DLLs of steps 2 and 3.
+**You need:** your own copy of the title; an AMD Radeon card (RDNA 3 or 4 recommended) with **resizable
+BAR on** in the BIOS ("Above 4G Decoding" and "Re-Size BAR"); Steam's Proton Experimental; Rust; Python 3
+with PySide6; git, a C compiler and the build tools the set-up scripts name; and the DLLs of steps 4 and 5.
 
 **1. Get the source and build it**
 
@@ -168,112 +180,111 @@ cargo install cargo-xwin
 cargo xwin build --locked --release -p victory --bins --target x86_64-pc-windows-msvc
 ```
 
-`cargo-xwin` downloads the Windows SDK headers and libraries on first use; set
-`XWIN_ACCEPT_LICENSE=1` once you have read Microsoft's license.
+`cargo-xwin` downloads the Windows SDK headers and libraries on first use; set `XWIN_ACCEPT_LICENSE=1`
+once you have read Microsoft's license.
 
-**2. Microsoft's shader compiler** in `linux/keep/ms-d3d/`: `d3dcompiler_47.dll` and `dxil.dll`, from
-the Windows SDK package on nuget.org.
+**2. Build this project's driver** (once, and again when `patches/mesa.patch` changes)
+
+```bash
+./linux/setup-driver.sh
+```
+
+A **copy** of Mesa 26.3.1's AMD Vulkan driver with this project's patch, in `linux/driver`, used by this
+program alone. Your system's driver is not replaced or changed, nothing is installed and no rights are asked
+for; delete `linux/driver` to undo it. About 1.5 GB of disk and 5 to 15 minutes. The launcher can do it too
+(Tools).
+
+**3. Set up Proton** (once, recommended)
+
+```bash
+./linux/setup-proton.sh
+```
+
+A **copy** of Proton Experimental in `linux/proton-patched` with two files built again from Valve's source
+with this project's patches: on the tested PC about 21 fps with it and 8 to 11 without, at the same place
+and settings, and no memory that reads as zeros (random crashes in 2 of 60 test runs without it, 0 of 60
+with). Steam's own Proton is not changed. About 4 GB of disk and 5 to 20 minutes. Details:
+[docs/proton-patches.md](docs/proton-patches.md).
+
+**4. Microsoft's shader compiler** in `linux/keep/ms-d3d/`: `d3dcompiler_47.dll` and `dxil.dll`, from the
+Windows SDK package on nuget.org.
 
 > [!WARNING]
-> `d3dcompiler_47.dll` must be a Windows 10 or 11 SDK build (file version **10.0.x**). The 6.3.9600
-> one many games ship knows no shader model 5.1: the log says `unrecognized compiler target` and the
-> world is black under the interface.
+> `d3dcompiler_47.dll` must be a Windows 10 or 11 SDK build (file version **10.0.x**). The 6.3.9600 one many
+> games ship knows no shader model 5.1: the world would be black under the interface. The launcher says so
+> before the start.
 
-**3. FSR and frame generation** in `linux/keep/fidelityfx/`: `amd_fidelityfx_upscaler_dx12.dll` and
-`amd_fidelityfx_framegeneration_dx12.dll` from AMD's FidelityFX SDK 2.4
-(`Kits/FidelityFX/signedbin` in GPUOpen-LibrariesAndSDKs/FidelityFX-SDK).
+**5. FSR and frame generation (optional)** in `linux/keep/fidelityfx/`: `amd_fidelityfx_upscaler_dx12.dll`
+and `amd_fidelityfx_framegeneration_dx12.dll` from AMD's FidelityFX SDK 2.4
+(`Kits/FidelityFX/signedbin` in GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). The presets do not need them.
 
-**4. Start the launcher**
+**6. Start the launcher**
 
 ```bash
 ./linux/valhalla.sh
 ```
 
-Choose the title's folder (anywhere outside this repository), choose a preset, press Play. The first start after a new build is slow for some seconds: the driver builds
-its cache. Pipelines are recorded while you play, so "Prepare" has something to do after one session.
-
-Graphics > **Fullscreen** requests borderless fullscreen on the primary display at the
-next launch. It is off by default. On a display of another
-shape (ultrawide) the picture keeps its own, with black beside it. The log records success or failure.
-
-### It ends without a word
-
-Started from VS Code or another Electron program, the game can inherit a realtime limit of 0 and the
-kernel kills it silently (found by Fedalv): start it from a terminal of its own or the desktop's menu.
-The log says so when it is the case.
-
-### The presets
-
-**S70**: 1440p, FSR 4 Quality (3.1 on cards that are not of the RX 9000 series), frame generation, ray
-tracing off.
-
-**S700**: 4K output (3840x2160) rendered at 2560x1440, the same FSR, **no frame generation**, ray
-tracing off. It is for cards of 16 GB (up to 15.7 GB in use); cards under 15 GB, and those whose memory
-is not known, get 1440p.
-
-On cards under 9 GB both are 1080p. Change any setting and it is **Custom**. (Low, Medium, High and
-Ultra are gone: two that are tested instead of five.)
-
-### Set up Proton (do this once)
-
-Press **Set up Proton** in Tools, or run `./setup-proton.sh` in `linux/`. It makes a **copy** of
-Proton Experimental with two files built again from Valve's source with this project's patches:
-on the tested PC **about 21 fps with it and 8 to 11 without**, at the same place with the same
-settings, and memory that read as zeros (random crashes) in 2 of 60 test runs without, 0 of 60 with.
-Steam's own Proton is not changed; delete `linux/proton-patched` to undo it. Needs git, a C compiler,
-make, autoconf, flex and bison, and about 400 MB of download. Details: [docs/proton-patches.md](docs/proton-patches.md).
+Choose the title's folder (anywhere outside this repository), choose a preset, and press **Play**. Before
+the first start, or after an update, run **Shaders and pipelines** in Tools: every shader is translated and
+the pipelines are built (several minutes and about 6 GB of cache). Saves, caches, logs and the launcher's
+settings are in `~/.local/share/valhalla-xmem/` (`VALHALLA_HOME=` for another place), never in the source
+folder.
 
 ### Without the launcher
 
-Run from anywhere; `linux/` finds the build by itself in `target/` (diag first, then release;
-`EXE=` names another):
-
 ```bash
-OVERRIDE="GAME_DIR=<its folder, without spaces>" ./linux/s70.sh
+GAME_DIR=/path/to/your/copy ./linux/run-xmem.sh play
 ```
 
-`linux/run-7900.sh` lists the switches it sets and the options for unattended runs (`SECS`,
-`WALK`, `HOLD`, `LOG`). Every run writes a log and `<log>-hw.tsv` (GPU and CPU once a second).
+`./linux/run-xmem.sh shaders` and `warm` prepare the shaders and pipelines. `RT=1` turns on ray tracing,
+`OUT=3840x2160` sets the picture's size, `CONSOLE=series-s` runs as that console, and any `VICTORY_` setting
+in the environment wins over the script's own. The launcher's choices (the light memory, the texture fixes)
+are set by the launcher; without it, set them yourself as in [Settings](#settings).
 
-## How it works on Linux
+## How it works
 
 The program is a Windows program; Proton runs it, and the card's Linux driver draws.
 
 ```mermaid
 flowchart LR
-  A["Your copy of the title"] --> B["Valhalla<br/>loader, system calls,<br/>Direct3D 12 of the console"]
+  A["Your copy<br/>of the title"] --> B["Valhalla<br/>loader, system calls,<br/>the console's Direct3D 12"]
   B --> C["Shaders translated<br/>and kept on disk"]
-  B --> D["Proton (Wine)"]
+  B --> D["Proton (Wine),<br/>patched copy"]
   C --> E["vkd3d-proton<br/>Direct3D 12 to Vulkan"]
   D --> E
-  E --> F["RADV (Mesa)"]
+  E --> F["RADV, this project's copy:<br/>the title's memory mapped<br/>into the card"]
   F --> G["Radeon card"]
-  B --> H["FSR and<br/>frame generation"]
+  B --> H["Stand-in light,<br/>texture fixes, FSR"]
   H --> E
 ```
 
 - **Built on Linux:** `cargo xwin` makes the Windows program here; no Windows is needed.
-- **Proton:** the launcher takes `linux/proton-patched/` if it is there, else `PROTON=`, else Steam's
-  Proton Experimental.
-- **Two Proton patches** (the first is recommended), always on a copy in `linux/proton-patched/`, never on
-  Steam's own. The console's memory tricks make thousands of memory views, and Wine looks them up slowly:
-  `linux/wineserver-view-tree.patch` finds them by address, and without it streaming is much slower. The
-  second, for `ntdll.so`, fixes memory that Wine can lose for a moment. Steps and how to undo them:
-  **[docs/proton-patches.md](docs/proton-patches.md)**.
-- **Where things go:** caches, saves, the launcher's settings and the Proton prefix are in
-  `~/.local/share/valhalla/` (`VALHALLA_HOME=` for another place), never in the source folder.
-- **FSR 4 under Proton:** Proton swaps the upscaler for FSR 4 (`PROTON_FSR4_UPGRADE`, set by the
-  launcher on RX 9000 cards).
+- **The driver:** `linux/driver`, made by `setup-driver.sh` from Mesa's source and `patches/mesa.patch`,
+  used through `VK_DRIVER_FILES` by this program alone.
+- **Proton:** the launcher takes `linux/proton-patched/` if it is there, else `PROTON=`, else Steam's Proton
+  Experimental. The console's memory tricks make thousands of memory views, and Wine looks them up slowly:
+  `linux/wineserver-view-tree.patch` finds them by address. The second patch, for `ntdll.so`, fixes memory
+  that Wine can lose for a moment.
+- **Patches:** `patches/` holds what changes in Mesa, vkd3d-proton and Wine (from VIctory-xmem).
 
-## FSR: which one do I get?
+## Presets
 
-| Your card | FSR 4 | FSR 3.1 | What the launcher picks |
+| Preset | Output | Upscaler | Frame generation | Ray tracing | Screen |
+|---|---|---|---|---|---|
+| **S70** | 2560x1440 | the title's own | off | off | full screen, 60 fps cap |
+| **S700** | 3840x2160, rendered at 2560x1440 | the title's own | off | off | full screen, 60 fps cap; for cards of 16 GB (up to 15.7 GB in use) |
+
+On cards under 9 GB both are 1080p; S700 on cards under 15 GB, or whose memory is not known, is 1440p. Both
+turn on the light memory and the four texture fixes. Change any setting and it is **Custom**. FSR 4 renders as
+many pixels as the title's own upscaler at Quality (44.8 against 46.8 fps standing, equal while driving), so
+the presets use the title's.
+
+## FSR
+
+| Your card | FSR 4 | FSR 3.1 | What the launcher picks with "AMD FSR" |
 |---|---|---|---|
 | **RX 9000** (RDNA 4) | yes, best picture | yes | FSR 4 (turn "FSR 4" off for 3.1) |
 | **RX 7000, RX 6000 and others** | no | yes | **FSR 3.1, by itself** |
-
-Both were seen working on an RX 9070 XT; older cards are not tested here, reports are welcome.
-By hand: `VICTORY_FSR_VERSION=4` or `3`. "Game upscaler" in the launcher uses the title's own.
 
 | Mode | Share of each side | At 1440p | At 4K |
 |---|---|---|---|
@@ -284,36 +295,34 @@ By hand: `VICTORY_FSR_VERSION=4` or `3`. "Game upscaler" in the launcher uses th
 | Ultra Performance | 33% at 4K, 37.5% at 1440p, else 50% | 960x540 | 1280x720 |
 
 > [!TIP]
-> A lower mode helps only where the **graphics card** is the limit. On the tested PC the processor's
-> side is, so Quality looks best and costs almost nothing. Ultra Performance was tested with FSR alone,
-> not in the title.
+> A lower mode helps only where the **graphics card** is the limit. By hand: `VICTORY_FSR_VERSION=4` or `3`.
+> Under Proton, FSR 4 comes through `PROTON_FSR4_UPGRADE`, which the launcher sets on RX 9000 cards.
 
-**Frame generation** adds one frame for each real one (2x), in every build. FSR offers no 3x.
+### Frame generation
 
-In the launcher's Performance page, **Stats overlay** controls its initial visibility
-and **Overlay style** selects Full or Compact. Compact shows rendered FPS (excluding
-generated frames) and frame time as outlined text without a background. F3 toggles
-either style. Outside the launcher, set `VICTORY_PANEL=1` and optionally
-`VICTORY_PANEL_STYLE=compact` (the default style is full).
+One generated frame for each real one (2x), with FSR. On this base the real rate falls a lot with it (20 to 23
+real fps while driving, 37 without), so it is off in the presets and not recommended yet. Motion looks smoother
+with it; the title still reacts at its real rate.
 
 ## Keyboard and mouse
 
-On in the launcher (**Controls**). **Click into the window** to hold the mouse; **F2**, **Esc** or
-**Alt+Tab** free it. A controller works at the same time.
+On in the launcher (**Controls**). **Click into the window** to hold the mouse; **F2**, **Esc** or **Alt+Tab**
+free it. A controller works at the same time. The title sees the keys as a pad.
 
-| Ours | |
+| Key | Always |
 |---|---|
-| **F1** | [Settings menu](#the-f1-menu): mouse and keys |
+| **F1** | The key guide: which key is which button, in the lower right corner |
 | **F2** | Holds or frees the mouse |
-| **F3** | Numbers on the picture |
-| **Caps Lock** | Changes between the on foot and vehicle keys by hand |
-| **Page Up, Page Down** | [Mouse sensitivity](#mouse-sensitivity) |
+| **F3** | The numbers' panel |
+| **Caps Lock** | Changes between the on foot and vehicle keys by hand (**F** does it as you get in or out) |
+| **Page Up, Page Down** | Mouse sensitivity, more and less |
+| **Esc, Enter, Backspace, arrows** | Pause, A, B, D-pad (menus) |
 
 | Key | On foot | In a vehicle |
 |---|---|---|
 | **W A S D** | Move | Accelerate, brake, steer |
 | **Mouse** | Look | Look |
-| **Left, right mouse** | Fire (RT), aim (LT) | – |
+| **Left, right mouse** | Fire (RT), aim (LT) | |
 | **Space** | Jump (A) | Handbrake (RB) |
 | **Shift** | Run (X) | A |
 | **Ctrl** | Crouch (L3) | Horn (L3) |
@@ -325,151 +334,98 @@ On in the launcher (**Controls**). **Click into the window** to hold the mouse; 
 | **Tab** (hold) | Weapon wheel (LB) | Weapon wheel (LB) |
 | **H** | R3 | Horn (L3) |
 | **C**, middle mouse | R3 | R3 |
+| **I J K L** | Look (right stick) | Look (right stick) |
 | **P** | Phone out, and away again; the wheel scrolls in it | the same |
-| **M** | Map, and away again; mouse moves it, wheel zooms, click marks | the same |
+| **M** | Map, and away again; the mouse moves it, the wheel zooms, a click marks | the same |
 | **G, Z** | D-pad left, D-pad down | the same |
 | **1 2 3 4** | D-pad up, down, left, right | the same |
-| **Esc** | Pause | Pause |
-| **Enter, Backspace, arrows** | A, B, D-pad (menus) | the same |
+| **Mouse wheel** | | D-pad right, left |
 
-### The F1 menu
+Mouse sensitivity is set in the launcher (**Controls**: sensitivity, up and down, while aiming, invert) and
+while playing with Page Up and Page Down, on top of the launcher's. If fast turns stay slow at a high value,
+raise the camera speed in the title's own settings: it turns the view as with a pad's stick.
 
-Press **F1** while playing: a menu opens in the lower right corner.
+Some button meanings are **guesses**: the title knows only a pad. Change any key in
+`~/.local/share/valhalla-xmem/keys.txt` (changes count while it runs). All of it:
+[docs/keyboard-mouse.md](docs/keyboard-mouse.md).
 
-```text
-Settings, on foot
->Mouse               Sensitivity [##--------] 100%
- Mouse               Up and down [##--------] 100%
- Mouse               While aiming [##--------] 100%
- Mouse               Up looks down: no
- Keys                All to the defaults
- RT      LMB         Fire
- LT      RMB         Aim
- ...
-                     F1 or Esc closes, Caps Lock: layout
-```
+## Settings
 
-| In the menu | |
+What the launcher sets, for runs without it. Any of these in the environment wins over the start script.
+
+| Setting | What it does |
 |---|---|
-| **Choose a line** | Up and down arrows, or the mouse wheel |
-| **Move a slider** | Left and right arrows |
-| **Change a key** | Enter or a click, then press the new key, mouse button or wheel; Esc for no change |
-| **Invert** (up looks down) | Left, right or Enter |
-| **All keys to the defaults** | Enter, and Enter once more |
-| **The other layout** (on foot, vehicle) | Caps Lock |
-| **Close** | F1 or Esc |
+| `VICTORY_AMBIENT_MEMORY=1` | The stand-in light remembers the light by direction (launcher: on) |
+| `VICTORY_PARTLY_CLAMP=1` | Textures not all there yet are shown from their first complete level (launcher: on) |
+| `VICTORY_KEEP_SHOWN=2` | A slot keeps its texture while the next one uploads (launcher: on) |
+| `VICTORY_GRAY_WAITING=1` | Waiting or released slots show grey, not black (launcher: on) |
+| `VICTORY_NEUTRAL_ALPHA=127` | The grey stand-in's alpha under a half (launcher: on) |
+| `VICTORY_AMBIENT=0.8` | The stand-in light's strength (launcher: Indirect light) |
+| `VICTORY_FULLSCREEN=1`, `VICTORY_PILLARBOX=1` | Borderless full screen; black bars on screens that are not 16:9 |
+| `VICTORY_OUTPUT=2560x1440` | The picture's size |
+| `VICTORY_PANEL=1` (or `compact`) | The numbers' panel at the start (F3 shows and hides it) |
+| `VICTORY_KBM=1` | Keyboard and mouse play |
+| `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
+| `RT=1` | The title's ray tracing |
 
-Changes count at once and are kept for the next start. A key that had another job is named in the last
-line. The title gets no keys and no mouse while the menu is open, but **it is not paused**, and a
-controller plays on. W A S D are changed in `keys.txt` alone; Esc, Enter, Backspace, the arrows, Caps Lock,
-F1 and F2 stay as they are.
-
-### Mouse sensitivity
-
-| Where | How |
-|---|---|
-| **While playing, quickest** | **Page Up** for more, **Page Down** for less, 10% a press; hold to slide. The value shows for 4 seconds |
-| **While playing, all of it** | **F1**: sensitivity, up and down, while aiming, invert |
-| **Before starting** | Launcher, **Controls**: sliders from 20% to 500% |
-
-The value in the game (10% to 500%, kept in `mouse.txt`) is **on top of** the launcher's: 200% there and
-150% here make 300%. If fast turns stay slow at a high value, raise the **camera speed in the title's own
-settings**: the title turns the view as with a pad's stick, and no faster than that.
-
-### The key file
-
-Some of these button meanings are **guesses**: the title knows only a pad. Change them with F1, or in
-`keys.txt` (changes count while it runs). All of it: [docs/keyboard-mouse.md](docs/keyboard-mouse.md).
-
-## Something is wrong?
+## Troubleshooting
 
 | What you see | Try |
 |---|---|
-| Sound, menus, **no picture**, with FSR | Update and build again: release builds before 2026-11-30 (3b5c751) had this fault |
 | It does not start | The launcher says why; also Tools, "The launcher's log" |
-| World black, log says `unrecognized compiler target` | The 10.0.x `d3dcompiler_47.dll` (step 2) |
-| Very slow while driving | The [wineserver patch](docs/proton-patches.md); ray tracing off |
-| Mouse stuck, or the wrong keys | Alt+Tab or F2; F1, then "All to the defaults"; Caps Lock for the other layout |
+| "The driver is not built yet" or "of another patch" | Run `./linux/setup-driver.sh` (again after an update) |
+| "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
+| World black under the interface | The 10.0.x `d3dcompiler_47.dll` (step 4) |
+| Very slow while driving | The [Proton patches](docs/proton-patches.md); ray tracing off |
+| TVs show a green, glitching picture | Turn off "Skip the intro" |
+| It ends without a word | Started from VS Code or another Electron program, it can inherit a realtime limit of 0 and the kernel ends it (found by Fedalv): start it from a terminal of its own or the desktop's menu |
+| Mouse stuck, or the wrong keys | Alt+Tab or F2; Caps Lock for the other layout; check `keys.txt` |
 | W fires on foot | The vehicle keys are in use: Caps Lock |
-| Something looks wrong | "Safe mode" in the launcher, and say whether it helps |
 
-Reports are welcome: say what you did and add "Copy a report" from the launcher's Tools (read it
-first; your home folder's name is left out). The whole logs are in `~/.local/share/valhalla/logs`. **No game files or links to them, please.**
+Reports are welcome: say what you did and add "Copy a report" from the launcher's Tools (read it first; your
+home folder's name is left out). The whole logs are in `~/.local/share/valhalla-xmem/`. **No game files or
+links to them, please.**
 
 ## Tested system
 
-| | |
+| Part | Version |
 |---|---|
 | OS | CachyOS, kernel 7.3.5-2-cachyos |
-| GPU | AMD Radeon RX 9070 XT (RDNA 4, gfx1201), 16 GB |
-| GPU driver | **Mesa 26.3.1** (RADV, `vulkan-radeon 26.3.1-5`), Vulkan 1.4.363 |
-| Firmware | `linux-firmware 20261019` |
+| GPU | AMD Radeon RX 9070 XT (RDNA 4, gfx1201), 16 GB, resizable BAR on |
+| GPU driver | This project's RADV, built from **Mesa 26.3.1** with `patches/mesa.patch` |
 | CPU | AMD Ryzen 7 9800X3D (8 cores) |
-| RAM | 32 GB (30 GB usable); about 22 GB are in use in all while it runs |
+| RAM | 32 GB |
 | Proton | Proton Experimental `experimental-11.0-20261112`, with both [patches](docs/proton-patches.md) |
 | Rust | 1.98.1 (`rust-toolchain.toml`), target `x86_64-pc-windows-msvc`, `cargo-xwin 0.24.1` |
 | Python | 3.14 with PySide6 6.12 (the launcher) |
 
-## Windows (not supported)
-
-**Windows is not supported by this fork.** VIctory, which this is built on, runs natively on Windows;
-this fork is made, tuned and tested on Linux only. What follows is kept for those who want to try on
-their own, without support: please do not open issues for it. The Linux
-launcher, the wineserver patch and `linux/*.sh` are not needed there.
-
-<details>
-<summary><b>Steps for Windows</b></summary>
-
-You need Windows 10 or 11 (x64), a CPU with AVX2, a Direct3D 12 GPU with shader model 6.6
-and mesh shaders, a current AMD Adrenalin driver, Rust through rustup, and the Visual Studio Build
-Tools with the "Desktop development with C++" workload and a Windows SDK. Windows has its own
-`d3dcompiler_47.dll`; `dxil.dll` comes with the Windows SDK. In a normal PowerShell window:
-
-```powershell
-git clone https://github.com/Slaktarn700/SlaktarnVI
-cd SlaktarnVI
-Copy-Item victory.example.toml victory.toml        # then set your paths in it, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics --bins
-```
-
-Run with the settings this fork uses (characters stretch without them):
-
-```powershell
-.\scripts\play.ps1 -Exe "D:\Games\<your copy>\<the executable>"
-```
-
-2560x1440 with FSR and frame generation, with the two FidelityFX DLLs in a folder of their own:
-
-```powershell
-.\scripts\play.ps1 -Exe "D:\Games\<your copy>\<the executable>" -S70 -FidelityFX "D:\FidelityFX"
-```
-
-`-Safe` leaves out the newest, faster ways, `-Build release` uses `target\release`, and
-`-More @{VICTORY_PANEL='1'}` passes any other switch. Ahead of the first run:
-
-```powershell
-.\target\diag\valhalla.exe shaders "<the title's shader archives>"   # every shader translated, minutes
-.\target\diag\valhalla.exe warm --used                                # pipelines earlier runs drew with
-```
-
-</details>
-
 ## For developers
 
-The build with the diagnostics the logs need (frame lines, A/B phases, captures):
+The build with the diagnostics the logs need:
 
 ```bash
 cargo xwin build --locked --profile diag -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
 ```
 
-Tests on Linux run under Proton through `scripts/proton-run.sh` as the cargo runner
-([docs/linux-wine.md](docs/linux-wine.md)); one, `switches::documented_switches_are_read`, fails under
-Wine only. `linux/ab-report.py` sums up an in-run A/B (`VICTORY_AB=<seconds>,<switch>`). Pull requests go
-through the checks in `.github/workflows`. More: [docs/architecture.md](docs/architecture.md).
+`cargo xtask policy` checks that only small text files we wrote are in the tree. Tests are Windows programs
+too (`cargo xwin test --no-run`); the card's tests run under Proton on a real Radeon. Pull requests go through
+the checks in `.github/workflows`; a pull request that changes files able to run code at build time waits for
+the owner's review. Upstream's own scripts (`setup.sh`, `run.sh`, `build.sh`) are kept, and its README is in
+[docs/README-xmem.md](docs/README-xmem.md).
 
 ## Credits and license
 
-GPL-3.0-or-later, as VIctory (see [LICENSE](LICENSE)). This fork builds on VIctory by Marvisak and takes
-changes from the forks of fxceless, DexNom, myokex, avatarmanz, Belobug, ivall, ReTerryDavis, HexNomad23,
-fcompanies, MJ26gaming, borntofrag34, readmet3xt-lab, trustno1-coder and others, each noted where it is used in the code. Thank you to everyone who reports, measures and
-sends patches.
+GPL-3.0-or-later, as VIctory and VIctory-xmem (see [LICENSE](LICENSE)).
+
+- **Base:** [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its contributors, on
+  [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, through the forks of avatarmanz,
+  fxceless, DexNom, Belobug, FQY55kai, myokex, triippywhale, trustno1-coder, PastiiJay, Geckomacabre and
+  cxy0072019-sketch.
+- **Taken into this fork, under their authors' names:** ARustyOven, Bushyon, TreXito, psychonaut0, Not4Eric,
+  MathiewMay, LOCKhart07, k-qno1, Unverifiedd; earlier Timmybread22, BottyIvan and Molier.
+- **Ideas and code ported by hand, credited in the code:** ReVIctory by ReTerryDavis and zeex64 (the
+  title's camera, light rules), foxhound by readmet3xt-lab (partly mapped textures), jaxe by eikkapine (keeping
+  textures shown, the grey stand-in's alpha), Leila by tshado (grey for waiting slots), VIctory-Belobug-AMD by
+  beloooo (the stand-in light), and the forks of ivall, HexNomad23, fcompanies, MJ26gaming and borntofrag34.
+
+Thank you to everyone who reports, measures and sends patches.

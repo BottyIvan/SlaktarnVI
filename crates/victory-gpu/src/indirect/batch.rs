@@ -2,10 +2,6 @@
 //! execution between two points where they may change are bounded together,
 //! at the first of them.
 //!
-//! The executions that come after it are not known yet when the pass is
-//! recorded, so it reads what to clamp from a table of jobs in upload
-//! memory, which the CPU goes on filling while the list is recorded: the
-//! pass is as wide as the table and its threads past the count do nothing.
 //! An execution that asks for a record already in the table (the title's
 //! tile classes) reads the same clamped one.
 //!
@@ -14,7 +10,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Around, Clamp, uav_barrier};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -35,16 +31,16 @@ ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-// The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
-// (4-7), words (8-11) and the executions that read it (16-31); the
-// record's offset in the source; its place in the scratch buffer; nothing.
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
-RWStructuredBuffer<uint> budget : register(u1);
+RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
+#if PREFIX
+groupshared uint group_start;
+#endif
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
@@ -118,8 +114,35 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
+#if PREFIX
+        uint total = 0;
+        uint biggest = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            biggest = max(biggest, c);
+            total = min(BUDGET + 1u, total + c);
+            fits[j] = total;
+        }
+        uint before = 0;
+        if (total > 0) {
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
+                if (prev == before) break;
+                before = prev;
+            }
+        }
+        group_start = before;
+        if (biggest >= (1u << 22)) {
+            uint told;
+            budget.InterlockedMax(16, biggest, told);
+        }
+#else
         uint before;
-        InterlockedOr(budget[0], 0, before);
+        budget.InterlockedOr(0, 0, before);
+        [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
@@ -130,7 +153,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (next == before) break;
             uint prev;
-            InterlockedCompareExchange(budget[0], before, next, prev);
+            budget.InterlockedCompareExchange(0, before, next, prev);
             if (prev == before) break;
             before = prev;
         }
@@ -152,22 +175,29 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // the largest cost there was (small ones are not told).
         uint told;
         if (refused > 0) {
-            InterlockedAdd(budget[3], refused, told);
+            budget.InterlockedAdd(12, refused, told);
         }
         if (biggest >= (1u << 22)) {
-            InterlockedMax(budget[4], biggest, told);
+            budget.InterlockedMax(16, biggest, told);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0 && all_asked > 0) {
         uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
+        budget.InterlockedMax(4, largest_asked, was);
+        budget.InterlockedAdd(8, all_asked, was);
     }
     if (!active) {
         return;
     }
+#if PREFIX
+    if (cost > 0 && fits[gi] > BUDGET - group_start) {
+        uint told;
+        budget.InterlockedAdd(12, 1, told);
+#else
     if (fits[gi] == 0) {
+#endif
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
@@ -196,6 +226,10 @@ pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
 pub(crate) struct Table {
     /// The table in upload memory ([`TABLE`] bytes).
     at: usize,
+    #[cfg(feature = "diagnostics")]
+    sized: bool,
+    #[cfg(feature = "diagnostics")]
+    meshes: u32,
     /// The place of the first clamped record in the scratch buffer.
     base: u32,
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
@@ -216,8 +250,17 @@ impl Table {
     /// before.
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
-        unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        unsafe {
+            let header = at.cast::<u32>();
+            for (i, v) in [0, 0, 1, 1].into_iter().enumerate() {
+                header.add(i).write_volatile(v);
+            }
+        }
+        let mut table = Table::default();
+        table.at = at as usize;
+        table.base = base;
+        table.sources = sources;
+        table
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -236,7 +279,17 @@ impl Table {
         {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+            unsafe {
+                table.add(4 + 4 * i as usize).write_volatile(job(
+                    source,
+                    kind,
+                    self.times[i as usize],
+                ))
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                self.meshes += u32::from(kind == 10);
+            }
             return Some(place(i));
         }
         let i = self.times.len() as u32;
@@ -252,7 +305,14 @@ impl Table {
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
             to.add(3).write_volatile(0);
+            if i.is_multiple_of(64) {
+                table.add(1).write_volatile(i / 64 + 1);
+            }
             table.write_volatile(i + 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            self.meshes += u32::from(kind == 10);
         }
         Some(place(i))
     }
@@ -262,28 +322,52 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
-    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
+    record_sized(
+        c,
+        l,
+        dst.0,
+        Around::States(dst.1),
+        budget,
+        sources,
+        jobs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_sized(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    around: Around,
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    dispatch: Option<(&ID3D12CommandSignature, &ID3D12Resource, u64)>,
+) {
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        let first = [
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ];
-        crate::host::rec::ours(&first);
-        l.ResourceBarrier(&first);
+        match around {
+            Around::States(before) => l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]),
+            Around::Named(precise, stages) => {
+                if stages != 0 {
+                    crate::waits::record(precise, &crate::waits::after(stages));
+                }
+            }
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -292,11 +376,60 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
-        crate::host::rec::dispatched();
-        // Nothing else the pass writes is read before the next full wait
-        // (the budget, by the next pass): only the records have to be there.
-        crate::host::rec::ours(std::slice::from_ref(&after));
-        l.ResourceBarrier(&[after]);
+        if let Some((signature, table, offset)) = dispatch {
+            l.ExecuteIndirect(signature, 1, table, offset + 4, None::<&ID3D12Resource>, 0);
+        } else {
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        }
+        match around {
+            Around::States(_) => l.ResourceBarrier(&[transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            )]),
+            Around::Named(precise, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::waits::count(match around {
+        Around::Named(_, 0) => crate::waits::Count::ClampsAsRecorded,
+        _ => crate::waits::Count::ClampsAfterWait,
+    });
+}
+
+#[cfg(feature = "diagnostics")]
+static WORK: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+impl Table {
+    pub(super) fn count_sized(mut self, sized: bool) -> Self {
+        self.sized = sized;
+        self
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Table {
+    fn drop(&mut self) {
+        if self.sized {
+            use std::sync::atomic::Ordering::Relaxed;
+            WORK[0].fetch_add(1, Relaxed);
+            WORK[1].fetch_add(self.times.len().div_ceil(64) as u64, Relaxed);
+            WORK[2].fetch_add(u64::from(self.meshes), Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line(frames: f64) {
+    let [batches, groups, meshes] = WORK
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if batches > 0.0 {
+        let reserve = batches * f64::from(JOBS.div_ceil(64));
+        tracing::info!(
+            "sized indirect batches per frame: {batches:.1} passes, {groups:.1} of {reserve:.1} GPU groups, {meshes:.1} mesh draws"
+        );
     }
 }

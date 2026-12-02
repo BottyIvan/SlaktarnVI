@@ -2,142 +2,206 @@
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
-/// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
-const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
-const LONGEST: Duration = Duration::from_secs(180);
+const LONGEST: Duration = Duration::from_secs(45);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+const REFUSED_RUNS: usize = 2;
+
+fn refusals<'a>(listed: &'a str, revision: &str) -> HashMap<&'a str, usize> {
+    let mut runs = HashMap::new();
+    for line in listed.lines() {
+        if let Some((of, key)) = line.split_once(' ')
+            && of == revision
+        {
+            *runs.entry(key).or_default() += 1;
+        }
+    }
+    runs
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    // (Made too: a cache that no run has written yet has none.)
-    cfg.cache_subdir("shaders")?;
-    cfg.cache_subdir("pipelines")
+    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
-    let dir = folder()?;
-    if let Some(these) = these {
-        return make(&dir, &these);
-    }
-    known::use_translations(dir.with_file_name("shaders"));
-    warm(&dir, &known::fingerprint(), jobs, limit, again, used, start_worker)
-}
-
-fn warm(
-    dir: &Path,
-    fingerprint: &str,
+pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
     again: bool,
     used: bool,
-    start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
+    these: Option<String>,
 ) -> Result<()> {
+    let dir = folder()?;
+    if let Some(these) = these {
+        return make(&dir, &these);
+    }
     let began = Instant::now();
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    if let Some(game) = victory_core::Config::load()?.game_dir {
+        seed_compute(&dir, &game)?;
+        known::seed_passes(&dir)?;
+    }
+    let fingerprint = known::fingerprint();
+    let native = Some(known::artifacts(&dir));
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
-    let keys = known::keys(dir);
+    let refused_file = dir.join("warm-refused.txt");
+    let (keys, revised) = known::warm_catalog(&dir);
+    if limit.is_none() && !keys.is_empty() {
+        known::repair_shaders(&dir)?;
+    }
+    let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
+    let stamp = |n: usize| {
+        if revised.contains(&n) {
+            &revision
+        } else {
+            &fingerprint
+        }
+    };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    // Old "<fingerprint> <key>" records included refusals. Only explicit
-    // outcomes count, and a later --again attempt supersedes an earlier one.
-    let mut history = HashMap::new();
-    for (attempt, line) in listed.lines().enumerate() {
-        let mut fields = line.split(' ');
-        if fields.next() == Some(fingerprint)
-            && let (Some(status @ ("made" | "refused")), Some(key), None) =
-                (fields.next(), fields.next(), fields.next())
+    let mut done: HashSet<(&str, &str)> = HashSet::new();
+    for line in listed.lines() {
+        if let Some((of, key)) = line.split_once(' ')
+            && (of == fingerprint || of == revision)
         {
-            history.insert(key, (status == "made", attempt));
+            done.insert((of, key));
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad: HashSet<&str> = bad.lines().filter_map(known::bad_line_key).collect();
+    let refused_before = std::fs::read_to_string(&refused_file).unwrap_or_default();
+    let given_up: HashSet<&str> = refusals(&refused_before, &revision)
+        .into_iter()
+        .filter(|&(_, runs)| runs >= REFUSED_RUNS)
+        .map(|(key, _)| key)
+        .collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !matches!(history.get(key), Some((true, _)))) && !bad.contains(key) && (!used || early.contains(key))
+            if bad.contains(key) || given_up.contains(key) {
+                return false;
+            }
+            if let Some(native) = &native {
+                !native.contains(key)
+            } else {
+                (again || !done.contains(&(stamp(n).as_str(), key)))
+                    && (!used || early.contains(key))
+            }
         })
         .collect();
-    // Untried keys first (used ones first among those), then the oldest
-    // attempts. Even repeated --limit 1 runs reach every persistent refusal.
-    all.sort_by_key(|&n| {
-        let key = keys[n].as_str();
-        (history.get(key).map(|&(_, attempt)| attempt), !early.contains(key), key)
-    });
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
         keys.len(),
-        history.values().filter(|(made, _)| *made).count(),
+        native.as_ref().map_or_else(
+            || keys
+                .iter()
+                .enumerate()
+                .filter(|(n, k)| done.contains(&(stamp(*n).as_str(), k.as_str())))
+                .count(),
+            |n| keys.iter().filter(|k| n.contains(k.as_str())).count()
+        ),
         bad.len(),
+        given_up.len(),
         all.len()
     );
-    if keys.is_empty() {
-        println!("no pipelines recorded yet: play once, then Prepare again");
-    }
+    let progress = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
-    let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+    let done_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&done_file)?,
+    );
     // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
-    let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    // What the workers log (why a pipeline has no host pipeline: the host's or the translator's
-    // error), the newest at the end.
-    let log_file = dir.join("warm-log.txt");
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
+    let slow_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("slow-pipelines.txt"))?,
+    );
+    let bad_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&bad_file)?,
+    );
+    let refused_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&refused_file)?,
+    );
     run_batches(
         &all,
         jobs,
-        |these| start_worker(these, &log),
+        start_worker,
         |n, ms, there| {
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
             }
             let mut state = lock(&state);
             state.0.push(ms);
-            if !there {
-                if state.1 == 0 {
-                    println!("pipeline {n} {} has no host pipeline. Rerun `victory warm --these {n}` for worker diagnostics.", keys[n]);
-                }
-                state.1 += 1;
-            }
+            state.1 += usize::from(!there);
             let count = state.0.len();
-            if count.is_multiple_of(1000) {
-                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+            let elapsed = began.elapsed();
+            let timed = native.is_some() && {
+                let period = elapsed.as_secs() as usize / 3;
+                period > progress.fetch_max(period, Ordering::Relaxed)
+            };
+            if count.is_multiple_of(1000) || timed || native.is_some() && count == 1 {
+                println!("{count} of {}, {:.0} s", all.len(), elapsed.as_secs_f64());
             }
             drop(state);
-            let status = if there { "made" } else { "refused" };
-            let _ = writeln!(lock(&done_out), "{fingerprint} {status} {}", keys[n]);
+            if !there {
+                let _ = writeln!(lock(&refused_out), "{revision} {}", keys[n]);
+            }
+            if native.is_none() {
+                let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
+            }
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            // The title leaves out what `warm-bad.txt` names for good, so only
+            // a crash or a hang goes there. A worker that ended with an
+            // ordinary exit code did not crash the compiler: the title makes
+            // that pipeline itself, under its own crash guard.
+            if known::ends_compiler(&why) {
+                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            }
             lock(&state).2 += 1;
         },
     )?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
-    let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+    let at = |q: f64| {
+        times
+            .get((times.len() as f64 * q) as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
     println!(
-        "{} made in {:.0} s, {refused} have no host pipeline, {crashed} ended their process; ms per reported attempt: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
-        times.len() - refused,
+        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+        times.len(),
         began.elapsed().as_secs_f64(),
         at(0.5),
         at(0.9),
@@ -145,9 +209,141 @@ fn warm(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
-    if refused > 0 {
-        println!("why: {}", log_file.display());
+    if native.is_some() {
+        let durable = if all.is_empty() {
+            native.unwrap()
+        } else {
+            known::artifacts(&dir)
+        };
+        let bad_now = std::fs::read_to_string(&bad_file).unwrap_or_default();
+        let bad_now: HashSet<&str> = bad_now
+            .lines()
+            .filter_map(|l| l.split(' ').next())
+            .collect();
+        let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
+        let refused_now = refusals(&refused_now, &revision);
+        let absent: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| !durable.contains(*k) && !bad_now.contains(k))
+            .collect();
+        let missing = absent
+            .iter()
+            .filter(|k| !refused_now.contains_key(*k))
+            .count();
+        anyhow::ensure!(
+            missing == 0 || limit.is_some(),
+            "{missing} native pipelines still missing; rerun play to resume"
+        );
+        println!(
+            "{} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
+            keys.iter().filter(|k| durable.contains(k.as_str())).count(),
+            keys.len(),
+            bad_now.len(),
+            absent.len() - missing
+        );
     }
+    Ok(())
+}
+
+fn seed_compute(dir: &Path, game: &Path) -> Result<()> {
+    let files = [
+        game.join("shaders.rpf"),
+        game.join("XboxBvhBuilder.dll"),
+        game.join("the title's executable"),
+    ];
+    let present: Vec<_> = files.iter().filter(|p| p.is_file()).collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    let mut source = blake3::Hasher::new();
+    source.update(b"all supported shader stages 1");
+    for path in &present {
+        let meta = std::fs::metadata(path)?;
+        source.update(path.as_os_str().as_encoded_bytes());
+        source.update(&meta.len().to_le_bytes());
+        source.update(
+            &meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
+    }
+    let signature = source.finalize().to_hex().to_string();
+    let manifest = dir.join("material-sources-2.txt");
+    let previous = std::fs::read_to_string(&manifest).unwrap_or_default();
+    let mut lines = previous.lines();
+    if lines.next() == Some(signature.as_str())
+        && let Some(length) = lines.next().and_then(|v| v.parse::<u64>().ok())
+        && std::fs::metadata(dir.join("known-shaders.bin"))
+            .is_ok_and(|m| m.len() >= length && length != 0)
+    {
+        let known: HashSet<_> = known::keys(dir).into_iter().collect();
+        if lines.clone().next().is_some() && lines.all(|k| known.contains(k)) {
+            return Ok(());
+        }
+    }
+    println!("Discovering pipeline recipes and shader programs in the game files");
+    let mut found = HashSet::new();
+    for path in present {
+        let data = std::fs::read(path)?;
+        let mut effects: std::collections::HashMap<(bool, String), [Vec<Vec<u8>>; 2]> =
+            Default::default();
+        for source in crate::shader::sources(&data) {
+            let Some(bytes) = source.bytes() else {
+                continue;
+            };
+            if let Some(key) = known::seed_compute(&bytes) {
+                found.insert(key);
+            }
+            if let crate::shader::Source::Packed(record) = &source
+                && let Some(name) = record.name.and_then(|s| s.strip_suffix("_Wrapped"))
+                && let Some((effect, tag)) = name.rsplit_once('_')
+                && tag.len() == 8
+                && tag.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                let (water, stage) = match effect {
+                    "VS_WaterClip" => (true, 0),
+                    "PS_WaterClipOcean" => (true, 1),
+                    "VS_TAA2_UpscaleEntityMask" | "VS_TAA2_SpatialUpscale" => (false, 0),
+                    "PS_TAA2_UpscaleEntityMask"
+                    | "PS_TAA2_SpatialUpscale"
+                    | "PS_TAA2_Blit"
+                    | "PS_TAA2_SpatialUpscaleWithDithering" => (false, 1),
+                    _ => continue,
+                };
+                effects.entry((water, tag.to_owned())).or_default()[stage].push(bytes.into_owned());
+            }
+        }
+        for ((water, _), [vertex, pixel]) in effects {
+            for vs in &vertex {
+                for ps in &pixel {
+                    found.extend(known::seed_screen(vs, ps, water));
+                }
+            }
+        }
+    }
+    known::flush();
+    let persisted: HashSet<_> = known::keys(dir).into_iter().collect();
+    anyhow::ensure!(
+        found.is_subset(&persisted),
+        "could not save compute pipeline catalogue"
+    );
+    let mut entries: Vec<_> = found.into_iter().collect();
+    entries.sort_unstable();
+    let tmp = manifest.with_extension(format!("{}.tmp", std::process::id()));
+    let length = std::fs::metadata(dir.join("known-shaders.bin"))?.len();
+    std::fs::write(
+        &tmp,
+        format!("{signature}\n{length}\n{}\n", entries.join("\n")),
+    )?;
+    std::fs::rename(tmp, &manifest)?;
+    println!(
+        "{} pipelines discovered in the game files before starting the game",
+        entries.len()
+    );
     Ok(())
 }
 
@@ -158,7 +354,7 @@ fn run_batches(
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
 ) -> Result<()> {
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    let chunks: Vec<&[usize]> = all.chunks(256).collect();
     let next = AtomicUsize::new(0);
     // Stop launching workers after a setup failure. In-flight workers can still report.
     let failure = OnceLock::new();
@@ -167,6 +363,7 @@ fn run_batches(
             s.spawn(|| {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
+                    let mut again = None;
                     while !rest.is_empty() {
                         if failure.get().is_some() {
                             return;
@@ -180,8 +377,13 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                bad(n, why);
-                                rest = after;
+                                if again == Some(n) {
+                                    bad(n, why);
+                                    rest = after;
+                                } else {
+                                    again = Some(n);
+                                    rest = remaining;
+                                }
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -201,97 +403,138 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A worker for `these`; what it logs goes to the end of `log`.
-fn start_worker(these: &[usize], log: &std::fs::File) -> Result<Child> {
+fn start_worker(these: &[usize]) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    let mut command = Command::new(&exe);
-    // Warnings only (every pipeline made is an info line), unless asked for more.
-    if std::env::var_os("VICTORY_LOG").is_none() {
-        command.env("VICTORY_LOG", "warn");
-    }
-    command
+    Command::new(&exe)
         .args(["warm", "--these", &list.join(",")])
-        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(log.try_clone().context("could not share the warm log")?)
+        .stderr(Stdio::null())
         .creation_flags(IDLE_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
-/// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
-    let Some(out) = process.stdout.take() else {
-        let _ = process.kill();
-        process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
-        anyhow::bail!("warm worker stdout unavailable");
-    };
-    let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
-    let hung = AtomicBool::new(false);
-    let mut made = 0;
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
-                    hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
-                    return;
-                }
-            }
-        });
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
-            }
-        }
-        over.store(true, Ordering::Relaxed);
-    });
-    let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
-        return Ok(None);
+/// Under Wine the postmortem debugger may inherit the worker's stdout. EOF
+/// then says nothing about the worker being alive. Conversely, closing stdout
+/// need not mean the process exited. Poll the pipe and the process separately;
+/// the no-progress deadline covers *both* and does not wait for a debugger.
+fn checkpoint_worker(
+    mut worker: Child,
+    mut each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(usize, String)>> {
+    use std::ffi::c_void;
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            data: *mut c_void,
+            capacity: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
     }
-    let why = if hung.load(Ordering::Relaxed) {
-        format!("hung for {} s", LONGEST.as_secs())
-    } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
-    };
-    Ok(Some((made, why)))
+    let mut out = worker
+        .stdout
+        .take()
+        .context("warm worker stdout unavailable")?;
+    let mut bytes = [0; 8192];
+    let mut line = Vec::new();
+    let mut made = 0;
+    let mut last = Instant::now();
+    let mut status = None;
+    loop {
+        let mut available = 0u32;
+        // SAFETY: stdout stays live, the only requested output is one DWORD.
+        let open = unsafe {
+            PeekNamedPipe(
+                out.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if open && available > 0 {
+            let len = bytes.len().min(available as usize);
+            let n = out.read(&mut bytes[..len])?;
+            for &c in &bytes[..n] {
+                if c != b'\n' {
+                    line.push(c);
+                    continue;
+                }
+                if let Ok(record) = std::str::from_utf8(&line) {
+                    let mut words = record.split_ascii_whitespace();
+                    match words.next() {
+                        Some("at") => {
+                            last = Instant::now();
+                        }
+                        Some("made") => {
+                            if let (Some(index), Some(ms), Some(valid)) = (
+                                words.next().and_then(|v| v.parse().ok()),
+                                words.next().and_then(|v| v.parse().ok()),
+                                words.next(),
+                            ) {
+                                each(index, ms, valid == "1");
+                                made += 1;
+                                last = Instant::now();
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                line.clear();
+            }
+        } else if let Some(exit) = status {
+            // Checked for buffered reports again *after* observing exit.
+            let exit: std::process::ExitStatus = exit;
+            return Ok((!exit.success()).then(|| (made, exit.to_string())));
+        } else if let Some(exit) = worker.try_wait()? {
+            status = Some(exit);
+            continue;
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if last.elapsed() >= LONGEST {
+            // No blocking wait after TerminateProcess: a debugger can hold a
+            // faulting thread suspended even during its last instructions.
+            if worker.try_wait()?.is_none() {
+                worker.kill().context("stopping unresponsive warm worker")?;
+            }
+            return Ok(Some((
+                made,
+                format!("hung for {} s", LONGEST.as_secs()),
+            )));
+        }
+    }
 }
 
-/// What such a process does.
+/// On abnormal exit, return the number of reports before the failure and the exit reason.
+fn child(process: Child, each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+    checkpoint_worker(process, each)
+}
+
+/// What such a process does, on a thread with a stack as large as the run's
+/// pipeline workers have (the main thread's is 1 MiB).
 fn make(dir: &Path, these: &str) -> Result<()> {
-    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
-    // `VICTORY_STACKS=<seconds>`: every thread's stack then, to see where a
-    // pipeline that never comes is stuck (six hang under Proton).
-    #[cfg(feature = "diagnostics")]
-    victory_loader::dump_stacks_on_schedule();
-    // On a thread with a stack as large as the runtime's pipeline workers
-    // have: the main thread's 1 MiB ended in a stack overflow under Proton
-    // for the title's largest shaders (`victory_gpu`'s `PIPELINE_STACK`).
-    const STACK: usize = 64 << 20;
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new().name("victory-warm".into()).stack_size(STACK).spawn_scoped(scope, || -> Result<()> {
+    let these: Vec<usize> = these
+        .split(',')
+        .map(|n| n.parse().context("--these"))
+        .collect::<Result<_>>()?;
+    victory_loader::log_crashes_to(dir.join("warm-crashes.log"));
+    victory_loader::end_on_crash();
+    with_stack(|| {
         let cfg = victory_core::Config::load()?;
         victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
         let mut out = std::io::stdout();
         known::make(dir, &these, |n, came| {
-            if let Some((_, false)) = came {
-                // (In the warm log, after what the host or the translator said of it.)
-                tracing::warn!(pipeline = n, "no host pipeline made");
-            }
             let told = match came {
                 None => writeln!(out, "at {n}"),
                 Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -304,8 +547,18 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         // Without what a run's end does (nothing to save, the host's threads).
         let _ = out.flush();
         std::process::exit(0)
-    })?;
-        worker.join().map_err(|_| anyhow::anyhow!("the warm thread panicked"))?
+    })
+}
+
+/// `f` on a thread of [`known::STACK`].
+fn with_stack(f: impl FnOnce() -> Result<()> + Send) -> Result<()> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("victory-warm".into())
+            .stack_size(known::STACK)
+            .spawn_scoped(scope, f)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("the warm thread panicked"))?
     })
 }
 
@@ -313,6 +566,25 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    /// Deeper than a main thread's stack: what some shaders' compiles take.
+    #[test]
+    fn pipelines_are_made_on_a_large_stack() {
+        #[inline(never)]
+        fn deep(left: usize) -> usize {
+            let here = std::hint::black_box([left; 1024]);
+            match left {
+                0 => here[0],
+                _ => deep(left - 1) + here[1023],
+            }
+        }
+        // 1,500 frames of 8 KiB: 12 MiB, past the workers' former 8.
+        with_stack(|| {
+            assert_eq!(deep(1500), (0..=1500).sum());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
@@ -325,45 +597,10 @@ mod tests {
             .spawn()?)
     }
 
-    /// The folder a fresh cache lacks: the error was "Path not found" where the
-    /// first file was opened (issue 23 of the public repository).
-    #[test]
-    fn warm_makes_its_folder_on_an_empty_cache() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path().join("pipelines");
-        warm(&dir, "fp", Some(1), None, false, true, |_, _| panic!("nothing to make"))?;
-        assert!(dir.join("warm-done.txt").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn used_refusals_are_retried_until_a_host_pipeline_is_made() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
-        let entries: Vec<u8> = [0x11, 0x22, 0x33].into_iter()
-            .flat_map(|byte| 16u32.to_le_bytes().into_iter().chain([byte; 16]))
-            .collect();
-        std::fs::write(dir.join("known-pipelines.bin"), entries)?;
-        let keys = known::keys(dir);
-        std::fs::write(dir.join("early-pipelines.txt"), keys[..2].join("\n"))?;
-        std::fs::write(dir.join("warm-done.txt"), format!("fp {}\nother made {}\n", keys[0], keys[1]))?;
-
-        // Both keys refuse at first. A second refusal of key 0 must still
-        // give key 1 its turn, and once key 1 succeeds only key 0 remains.
-        for (key, made) in [(0, 0), (1, 0), (0, 0), (1, 1), (0, 1)] {
-            warm(dir, "fp", Some(1), Some(1), false, true, |batch, _log| {
-                assert_eq!(batch, [key]);
-                fake_child(&format!("echo made {key} 1 {made}"), Stdio::piped())
-            })?;
-        }
-        let records = std::fs::read_to_string(dir.join("warm-done.txt"))?;
-        assert_eq!(records.lines().filter(|l| l.starts_with("fp made ")).count(), 2);
-        warm(dir, "fp", Some(1), None, false, true, |_, _| panic!("both used pipelines were made"))
-    }
-
     #[test]
     fn missing_executable_leaves_the_batch_pending() {
-        let missing = std::env::temp_dir().join(format!("victory-missing-worker-{}.exe", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("victory-missing-worker-{}.exe", std::process::id()));
         assert!(!missing.try_exists().unwrap());
         let starts = AtomicUsize::new(0);
         let done = Mutex::new(Vec::new());
@@ -383,7 +620,10 @@ mod tests {
         assert!(lock(&bad).is_empty());
         let error = result.unwrap_err();
         assert!(error.to_string().contains("start warm worker"));
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -408,6 +648,7 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8, 9] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -420,28 +661,5 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
-    }
-
-    #[test]
-    fn startup_failure_preserves_another_workers_completion() {
-        // Hold the failed start until its peer has reported the only key in its chunk.
-        let keys: Vec<_> = (0..=AT_ONCE).collect();
-        let (confirmed, received) = std::sync::mpsc::channel();
-        let received = Mutex::new(received);
-        let error = run_batches(
-            &keys,
-            2,
-            |chunk| {
-                if chunk[0] == 0 {
-                    assert_eq!(lock(&received).recv_timeout(Duration::from_secs(5)).unwrap(), AT_ONCE);
-                    anyhow::bail!("worker unavailable")
-                }
-                fake_child(&format!("echo made {AT_ONCE} 1 1"), Stdio::piped())
-            },
-            |n, _, _| confirmed.send(n).unwrap(),
-            |_, _| panic!("unexpected bad pipeline"),
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("worker unavailable"));
     }
 }

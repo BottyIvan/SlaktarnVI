@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-labelledby="t d">
+  <title id="t">Real frames per second on the tested PC</title>
+  <desc id="d">Previous release: about 18 fps in the open world and 21 in the opening scenes. This release: median 43.1 fps and 35.3 for the slowest tenth over a three-hour session. Ray tracing off, no frame generation. The goal is 30.</desc>
+  <rect width="960" height="360" rx="14" fill="#0f141c"/>
+  <g font-family="Inter, Segoe UI, Helvetica Neue, Arial, sans-serif">
+    <text x="36" y="46" font-size="21" font-weight="700" fill="#f5f7fa">Real frames per second, tested PC</text>
+    <text x="36" y="72" font-size="14" fill="#8b95a5">RX 9070 XT, Ryzen 7 9800X3D, 2560x1440, Series X settings, ray tracing off, no frame generation</text>
+    <!-- Axis: 0 to 50 fps over x 300 to 900 (12 px a frame). -->
+    <g stroke="#ffffff" stroke-opacity="0.07">
+      <line x1="300" y1="96" x2="300" y2="300"/>
+      <line x1="420" y1="96" x2="420" y2="300"/>
+      <line x1="540" y1="96" x2="540" y2="300"/>
+      <line x1="660" y1="96" x2="660" y2="300"/>
+      <line x1="780" y1="96" x2="780" y2="300"/>
+      <line x1="900" y1="96" x2="900" y2="300"/>
+    </g>
+    <g font-size="12" fill="#6b7585" text-anchor="middle">
+      <text x="300" y="322">0</text><text x="420" y="322">10</text><text x="540" y="322">20</text>
+      <text x="660" y="322">30</text><text x="780" y="322">40</text><text x="900" y="322">50 fps</text>
+    </g>
+    <!-- Bars. -->
+    <g font-size="14">
+      <text x="36" y="125" fill="#aab3c2">Previous release, open world</text>
+      <rect x="300" y="110" width="216" height="24" rx="4" fill="#4b5563"/>
+      <text x="526" y="127" fill="#cdd5e1" font-weight="600">about 18</text>
+
+      <text x="36" y="173" fill="#aab3c2">Previous release, opening scenes</text>
+      <rect x="300" y="158" width="252" height="24" rx="4" fill="#4b5563"/>
+      <text x="562" y="175" fill="#cdd5e1" font-weight="600">20 to 22</text>
+
+      <text x="36" y="221" fill="#f5f7fa" font-weight="600">This release, 3 hours, median</text>
+      <rect x="300" y="206" width="517" height="24" rx="4" fill="#e23b3b"/>
+      <text x="827" y="223" fill="#f5f7fa" font-weight="700">43.1</text>
+
+      <text x="36" y="269" fill="#f5f7fa" font-weight="600">This release, slowest tenth</text>
+      <rect x="300" y="254" width="424" height="24" rx="4" fill="#ff7a45"/>
+      <text x="734" y="271" fill="#f5f7fa" font-weight="700">35.3</text>
+    </g>
+    <!-- The goal. -->
+    <line x1="660" y1="98" x2="660" y2="300" stroke="#f5f7fa" stroke-opacity="0.55" stroke-width="2" stroke-dasharray="6 5"/>
+    <text x="666" y="108" font-size="12" fill="#f5f7fa" fill-opacity="0.75">goal: 30</text>
+    <text x="36" y="346" font-size="12" fill="#6b7585">The two releases differ in base and upscaler (previous: FSR 4 Quality; this one: the title's own); see Status.</text>
+  </g>
+</svg>

@@ -1,5 +1,5 @@
 //! Rule #1, statically: the repository only ever contains small text files
-//! that we wrote. See docs/asset-policy.md.
+//! that we wrote.
 //!
 //! This is an allowlist, not a blocklist: a file passes only if its name is
 //! on the list, it is not too big, it is text, and it does not smuggle data
@@ -10,12 +10,16 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The translator's one file is 890 KiB of source.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "patch",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "patch", "py",
+    // Drawings for the README, written by hand: text, and the checks below keep
+    // pictures embedded in them (long base64 runs) out.
+    "svg",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -31,7 +35,7 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23)",
 )];
 
 /// Signatures of formats that must never be committed.
@@ -83,21 +87,18 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         eprintln!("POLICY: {v}");
     }
     bail!(
-        "{} asset-policy violation(s). Nothing from the game may be committed; \
-         see docs/asset-policy.md",
+        "{} asset-policy violation(s). Nothing from the game may be committed",
         violations.len()
     )
 }
 
 pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
     let git = |args: &[&str]| -> Result<Option<Vec<String>>> {
-        let out = match Command::new("git").args(args).current_dir(root).output() {
-            Ok(out) => out,
-            // No git to start (a Windows build of xtask run under Wine, whose
-            // prefix has none): as outside a repository, the walk below.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).context("running git"),
-        };
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .context("running git")?;
         if !out.status.success() {
             return Ok(None);
         }
@@ -230,9 +231,17 @@ mod tests {
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
     fn repository_passes_policy() {
-        // Under Wine, with no git to start, the files come from the walk of
-        // `list_files` (the same files as git's list in this tree).
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn accepts_a_drawing_but_not_a_picture_inside_one() {
+        let drawing = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>\n";
+        assert!(check("docs/assets/chart.svg", drawing).is_empty());
+        let mut inside = b"<svg><image href=\"data:image/png;base64,".to_vec();
+        inside.extend(std::iter::repeat_n(b'A', 600));
+        inside.extend_from_slice(b"\"/></svg>\n");
+        assert!(!check("docs/assets/photo.svg", &inside).is_empty());
     }
 
     #[test]

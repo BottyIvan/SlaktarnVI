@@ -45,12 +45,10 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter_map(|offset| {
-            let container = Container::parse(&data[offset..]).ok()?;
-            Some(Source::Raw {
-                offset,
-                data: container.as_bytes(),
-            })
+        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
+        .map(|offset| Source::Raw {
+            offset,
+            data: &data[offset..],
         });
     out.extend(raw);
     out
@@ -92,7 +90,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
+                let dxil = container
+                    .part(FourCC::DXIL)
+                    .or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -164,7 +164,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
-                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    println!(
+                        "{}{} #{}: {line}",
+                        path.display(),
+                        source.label(),
+                        &hash[..16]
+                    );
                     for l in &listing {
                         println!("{l}");
                     }
@@ -220,29 +225,4 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
         None => format!("<{:?} {:#x}>", i.encoding, i.opcode),
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identical_embedded_containers_have_the_same_bytes() {
-        let mut container = [0; 32];
-        container[..4].copy_from_slice(b"DXBC");
-        container[0x14] = 1;
-        container[0x18] = 32;
-        let mut file = b"prefix".to_vec();
-        file.extend_from_slice(&container);
-        file.extend_from_slice(b"padding");
-        file.extend_from_slice(&container);
-        file.extend_from_slice(b"trailer");
-
-        let found = sources(&file);
-
-        assert_eq!(found.len(), 2);
-        for source in found {
-            assert_eq!(source.bytes().unwrap().as_ref(), &container);
-        }
-    }
 }

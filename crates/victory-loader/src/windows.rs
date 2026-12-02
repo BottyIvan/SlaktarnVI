@@ -206,7 +206,7 @@ impl LoadedImage {
     }
 
     /// Address of an export, by name or ordinal.
-    pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
+    pub(crate) fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
             // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
@@ -279,47 +279,6 @@ impl LoadedImage {
         Ok(report)
     }
 
-    /// Points every import of `symbol` (by name, from any DLL) at `address`
-    /// after [`Self::bind_imports`]; the number of slots changed.
-    pub fn override_import(&self, symbol: &str, address: usize) -> Result<usize> {
-        let slots: Vec<(u32, usize)> = self
-            .info
-            .imports
-            .iter()
-            .chain(&self.info.delay_imports)
-            .flat_map(|m| &m.entries)
-            .filter(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name == symbol))
-            .map(|e| (e.iat_slot_rva, address))
-            .collect();
-        self.write_slots(&slots)?;
-        Ok(slots.len())
-    }
-
-    /// After [`Self::bind_imports`]: for each import from `dll`, `wrap` gets its
-    /// name and the address bound and may give another address to bind
-    /// instead (a wrapper that calls the first). Returns how many it wrapped.
-    pub fn wrap_imports(&self, dll: &str, wrap: &dyn Fn(&str, usize) -> Option<usize>) -> Result<usize> {
-        let mut slots = Vec::new();
-        for module in self.info.imports.iter().chain(&self.info.delay_imports) {
-            if !module.dll.eq_ignore_ascii_case(dll) {
-                continue;
-            }
-            for entry in &module.entries {
-                let ImportSymbol::Name { name, .. } = &entry.symbol else {
-                    continue;
-                };
-                let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
-                // SAFETY: the parser only yields slots inside the image; bound already.
-                let bound = unsafe { slot.read() } as usize;
-                if let Some(address) = wrap(name, bound) {
-                    slots.push((entry.iat_slot_rva, address));
-                }
-            }
-        }
-        self.write_slots(&slots)?;
-        Ok(slots.len())
-    }
-
     /// Protects and restores each slot on its own: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
@@ -346,7 +305,7 @@ impl LoadedImage {
     ///
     /// # Safety
     /// Runs title code. Imports must be bound first.
-    pub unsafe fn run_tls_callbacks(&self, reason: u32) {
+    pub(crate) unsafe fn run_tls_callbacks(&self, reason: u32) {
         // SAFETY: forwarded from the caller.
         unsafe { self.tls_callbacks(reason, std::ptr::null_mut()) }
     }

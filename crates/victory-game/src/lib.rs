@@ -1,7 +1,6 @@
 //! Everything specific to the title: its container formats, build
 //! identities, and the hooks we place in its code (located by per-build
-//! offsets or byte-pattern signatures). What may and may not be stored here
-//! is defined in docs/asset-policy.md.
+//! offsets or byte-pattern signatures).
 
 pub mod sgd5;
 
@@ -15,7 +14,7 @@ pub struct KnownBuild {
 }
 
 /// Builds we support. Empty until the executable is available.
-pub const KNOWN_BUILDS: &[KnownBuild] = &[];
+pub(crate) const KNOWN_BUILDS: &[KnownBuild] = &[];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {

@@ -20,15 +20,12 @@
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
-//!
-//! Each pipeline has a budget of its own as well, over all frames
-//! ([`each_budget`]): one whose build outlasts the frame's budget, or that is
-//! never made, no longer takes it again in every frame that binds it (#73).
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use crate::clock::Instant;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -41,22 +38,12 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
-    /// Its worker was lost to it ([`worker_lost`]): it will not be made.
-    lost: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
-    /// A compute pass (one shader, of that stage).
-    compute: bool,
-    /// Microseconds draws have waited for it, over all frames
-    /// ([`each_budget`]).
-    waited_us: AtomicU64,
-    /// The last frame whose wait for it was counted into `waited_us`, plus
-    /// one: the recording threads of a frame wait side by side ([`wait_compute`]).
-    counted_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -72,35 +59,30 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let made = OnceLock::new();
-        // A listed shader's pipeline is never handed to the driver (one the
-        // RDNA 4 compiler crashes on): it is done, with no host pipeline.
-        #[cfg(all(windows, feature = "diagnostics"))]
-        if let Some(hash) = super::skipped_among(&shaders) {
-            tracing::info!(hash, "VICTORY_SKIP_PIPELINES: host pipeline not made");
-            let _ = made.set(None);
-        }
+        key.update(
+            graphics
+                .as_ref()
+                .map(|g| g.describe())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
-            compute: graphics.is_none() && matches!(shaders.as_slice(), [cs] if cs.stage == "compute"),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            made,
-            lost: AtomicBool::new(false),
+            made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
-            waited_us: AtomicU64::new(0),
-            counted_frame: AtomicU64::new(0),
         }
     }
 
-    /// Whether its first use waits apart from the frame's budget
-    /// ([`compute_budget`]).
-    fn waits_alone(&self) -> bool {
-        self.compute && !compute_budget().is_zero()
+    pub(crate) fn without_host() -> Pending {
+        let p = Pending::new(Vec::new(), None);
+        let _ = p.made.set(None);
+        p.used.store(true, Ordering::Relaxed);
+        p
     }
 
     pub(super) fn key(&self) -> &str {
@@ -108,29 +90,242 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
-            let _building = crate::timeline::span("pipeline: build a host pipeline");
-            let began = Instant::now();
-            let made = refused_on_panic(&self.shaders, || HostPipeline::new(&self.shaders, self.graphics.as_deref()));
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            made
-        });
+        // Not through `OnceLock::get_or_init`: a worker the driver's compiler
+        // crashed under stays inside the call for good (see [`guard_start`]),
+        // and anyone else asking would wait for it forever.
+        if self.made.get().is_none() {
+            let made = if is_bad_key(&self.key) {
+                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                None
+            } else {
+                let _building = crate::timeline::span("pipeline: build a host pipeline");
+                let began = Instant::now();
+                let made = super::prepared::restoring(&self.key, || {
+                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                });
+                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                made
+            };
+            let _ = self.made.set(made);
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
 }
 
-/// `make()`, with a panic taken as a refusal (#73). Unwound past the worker,
-/// a panic would end it with `made` never set: the pipeline would stay
-/// MAKING for good (never queued again), its place in [`WAITING`] and a slow
-/// slot ([`Queue::slow_now`]) would never be given back, and every frame
-/// that binds it would wait for it again.
-fn refused_on_panic(shaders: &[Arc<Shader>], make: impl FnOnce() -> Option<HostPipeline>) -> Option<HostPipeline> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
-        tracing::warn!(?shaders, "making a host pipeline panicked: taken as refused");
-        None
-    })
+/// Pipelines not made for being on the list of those the driver's compiler
+/// crashes on.
+static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// The keys of the pipelines the driver's compiler crashed on (`warm-bad.txt`
+/// beside the pipeline library, one key to a line, then anything; `#` begins a
+/// comment; a line whose end was not the compiler's is passed over, see
+/// [`super::known::bad_line_key`]), loaded on first use.
+static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(|| {
+        let listed = super::library::folder()
+            .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
+            .unwrap_or_default();
+        listed
+            .lines()
+            .filter_map(super::known::bad_line_key)
+            .map(str::to_owned)
+            .collect()
+    });
+    f(keys)
+}
+
+fn is_bad_key(key: &str) -> bool {
+    bad_keys(|keys| keys.contains(key))
+}
+
+/// Worker threads that can be told apart by the guard, over the run.
+const MAX_SLOTS: usize = 128;
+/// Per worker slot: its compile crashed (set in the handler), where.
+static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The event the handler signals (a Win32 handle).
+static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// What each slot's worker is making, and whether it takes passes over the
+/// screen alone. Never locked by the handler.
+static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This worker's slot (`usize::MAX`: none).
+    static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Whether this thread is inside the compile of a pipeline.
+    static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A worker's compile of `p`: noted for the guard while it lasts.
+struct Compile {
+    slot: usize,
+}
+
+impl Compile {
+    fn begin(slot: usize, p: &Arc<Pending>, screens_only: bool) -> Compile {
+        if slot < MAX_SLOTS {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.len() < MAX_SLOTS {
+                jobs.resize(MAX_SLOTS, None);
+            }
+            jobs[slot] = Some((p.clone(), screens_only));
+            COMPILING.set(true);
+        }
+        Compile { slot }
+    }
+}
+
+impl Drop for Compile {
+    fn drop(&mut self) {
+        if COMPILING.replace(false) && self.slot < MAX_SLOTS {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.get_mut(self.slot) {
+                *job = None;
+            }
+        }
+    }
+}
+
+/// Installs the handler for the driver's compiler crashing (AMD's does on an
+/// RX 9070 XT, and not on the same pipelines in every run: an access of the
+/// first pages in `amdxc64.dll`) and the thread that deals with what it
+/// left. The handler does the least there is: it notes where, signals, and
+/// leaves the worker asleep for good. No allocation, no lock, no file: the
+/// crash may have been under any of them. The watcher puts the pipeline on
+/// the list of those left out (`warm-bad.txt`), says it is not made, gives
+/// the worker's place in the counts back and starts another worker.
+fn guard_start() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: an unnamed auto-reset event, no security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            tracing::warn!("no event for the driver's compiler crashes: they are not caught");
+            return;
+        }
+        CRASH_EVENT.store(event as usize, Ordering::Release);
+        let spawned = std::thread::Builder::new().name("victory-pipeline-watch".into()).spawn(watch);
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
+            return;
+        }
+        // SAFETY: a handler that lives as long as the process.
+        unsafe {
+            AddVectoredExceptionHandler(1, Some(compiler_crashed));
+        }
+        tracing::info!("the driver's compiler crashing on a worker is caught");
+    });
+}
+
+/// The handler: a worker inside a compile read or wrote one of the first
+/// pages. See [`guard_start`].
+unsafe extern "system" fn compiler_crashed(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
+    const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+    const CONTINUE_SEARCH: i32 = 0;
+    // SAFETY: the system passes a live record.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != ACCESS_VIOLATION
+        || record.NumberParameters < 2
+        || record.ExceptionInformation[1] >= 0x10000
+    {
+        return CONTINUE_SEARCH;
+    }
+    if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
+        return CONTINUE_SEARCH;
+    }
+    let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
+    if slot >= MAX_SLOTS {
+        return CONTINUE_SEARCH;
+    }
+    let _ = COMPILING.try_with(|c| c.set(false));
+    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the system passes a live context.
+    FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
+    CRASHED[slot].store(true, Ordering::Release);
+    let event = CRASH_EVENT.load(Ordering::Acquire);
+    if event != 0 {
+        // SAFETY: the event lives as long as the process.
+        unsafe { SetEvent(event as windows_sys::Win32::Foundation::HANDLE) };
+    }
+    loop {
+        // SAFETY: a plain sleep.
+        unsafe { Sleep(u32::MAX - 1) };
+    }
+}
+
+/// The thread that deals with the workers the compiler crashed under.
+fn watch() {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    loop {
+        let event = CRASH_EVENT.load(Ordering::Acquire);
+        // SAFETY: the event lives as long as the process.
+        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
+        for slot in 0..MAX_SLOTS {
+            if CRASHED[slot].swap(false, Ordering::AcqRel) {
+                lost(slot);
+            }
+        }
+    }
+}
+
+/// The worker at `slot` is gone with the pipeline it was making.
+fn lost(slot: usize) {
+    let job = {
+        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get_mut(slot).and_then(Option::take)
+    };
+    let Some((p, screens_only)) = job else {
+        return;
+    };
+    tracing::error!(
+        key = p.key,
+        shaders = ?p.shaders,
+        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
+    );
+    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    if !known && let Some(dir) = super::library::folder() {
+        use std::io::Write;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("warm-bad.txt"));
+        if let Ok(mut f) = file {
+            let _ = writeln!(f, "{} ended the compiler in a run: {:?}", p.key, p.shaders);
+        }
+    }
+    let _ = p.made.set(None);
+    if p.was_slow.swap(false, Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    }
+    if !spawn_worker(screens_only) {
+        tracing::warn!("no worker to take the place of the one the compiler crashed under");
+    }
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
@@ -139,7 +334,6 @@ fn refused_on_panic(shaders: &[Arc<Shader>], make: impl FnOnce() -> Option<HostP
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None if p.lost.load(Ordering::Relaxed) => Some(format!("lost to the driver's compiler {:?}", p.shaders)),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -168,161 +362,13 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
-    })
+    std::time::Duration::from_millis(500)
 }
 
-/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// As [`wait_budget`], for passes over the screen. Below the title's 30 s
+/// watchdog.
 fn screen_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
-        Duration::from_millis(millis)
-    })
-}
-
-/// What the first uses of compute passes may wait for their pipelines in a
-/// frame, apart from the frame's budget and whatever else waits in it
-/// (`VICTORY_COMPUTE_WAIT_MS`; half a second, 0: as before).
-///
-/// A compute pass can be one the title runs once and whose result it keeps:
-/// dropped, it is not run again. The table of each character's face is made
-/// so; on a first start, with no pipeline in any cache, its program was not
-/// ready within the frame's budget (30 ms with the launcher's settings) and
-/// the face was not drawn for the rest of the run (issues 25 and 27 of the
-/// public repository, a cold start of 2026-12-01). Their pipelines are made
-/// before the others too. After borntofrag34/VIctory-AMD-Linux, who found
-/// it. Half a second and not more: 10 s a frame froze a cold start there.
-fn compute_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500);
-        if millis != 0 {
-            tracing::info!(millis, "compute passes wait for their host pipeline by a budget of their own (VICTORY_COMPUTE_WAIT_MS)");
-        }
-        Duration::from_millis(millis)
-    })
-}
-
-/// The most a compute pass's pipeline is waited for over all frames
-/// (`VICTORY_COMPUTE_WAIT_EACH_MS`; 10 s, 0: no end). One that is never made
-/// (a compiler that does not come back on it) took the whole half second of
-/// every frame: 3.7 fps for the rest of the run instead of 17, the card and
-/// the CPU idle (2026-12-01, a program this card's compiler did not finish).
-fn compute_each() -> Option<Duration> {
-    static EACH: OnceLock<Option<Duration>> = OnceLock::new();
-    *EACH.get_or_init(|| {
-        let millis = std::env::var("VICTORY_COMPUTE_WAIT_EACH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
-        (millis != 0).then(|| Duration::from_millis(millis))
-    })
-}
-
-/// Whether the pipelines of compute passes are started when the title
-/// creates them, while it loads, known from an earlier run or not
-/// (`VICTORY_COMPUTE_EARLY=0`: those of earlier runs alone, as before).
-fn compute_early() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_EARLY").is_none_or(|v| v != "0"))
-}
-
-/// The first wait in a frame sets its end for all; one for an older frame
-/// ends with the newest.
-fn compute_deadline(current: &mut Option<(u64, Instant)>, frame: u64, now: Instant, budget: Duration) -> Instant {
-    if let Some((newest, deadline)) = *current
-        && frame <= newest
-    {
-        return deadline;
-    }
-    let deadline = now + budget;
-    *current = Some((frame, deadline));
-    deadline
-}
-
-/// Waits for a compute pass's pipeline until it is made, or `budget` after
-/// the frame's first such wait, whichever thread that was: all of a frame's
-/// waits end together, and none takes another's time.
-fn wait_compute(p: &Pending, frame: u64, budget: Duration) {
-    let left = pipeline_left(compute_each(), Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
-    if left.is_zero() {
-        return;
-    }
-    static UNTIL: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
-    let until = compute_deadline(&mut UNTIL.lock().unwrap_or_else(|e| e.into_inner()), frame, Instant::now(), budget);
-    let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
-    let started = Instant::now();
-    let until = started.checked_add(left).map_or(until, |own| own.min(until));
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
-        let rest = until.saturating_duration_since(Instant::now());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
-    waiting.end();
-    // (Once a frame, not once a thread: they wait at the same time.)
-    if p.counted_frame.swap(frame.wrapping_add(1), Ordering::Relaxed) != frame.wrapping_add(1) {
-        p.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-    let made = p.made.get().is_some();
-    COMPUTE_WAITS[usize::from(made)].fetch_add(1, Ordering::Relaxed);
-    if !made && !p.lost.load(Ordering::Relaxed) {
-        let n = COMPUTE_WAITS[0].load(Ordering::Relaxed);
-        if n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                waited = COMPUTE_WAITS[1].load(Ordering::Relaxed),
-                shaders = ?p.shaders,
-                "a compute pass dropped: its pipeline is not made in time (what it makes once is missing)"
-            );
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::PipelineWaitUs, started.elapsed().as_micros() as u64);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = started;
-}
-
-/// Waits of compute passes whose pipeline was not made in time, and was.
-static COMPUTE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Waiting allowed for one pipeline over all frames, `None` for no limit
-/// (#73). The frame's budget alone let a pipeline whose build outlasts it,
-/// or that is never made, take the whole budget again in every frame that
-/// binds it: four such pipelines held every world frame at 500 ms waited
-/// (fxceless/victory-fork#1181; #61 and #67 have that shape). Past it a draw
-/// is dropped at once, as one past the frame's budget, and finds the
-/// pipeline when a worker has made it.
-/// `VICTORY_PIPELINE_WAIT_EACH_MS` (500 by default; 0: no limit, as before).
-/// Passes over the screen are allowed their own budget ([`screen_budget`]),
-/// once in all instead of in every frame.
-fn each_budget(screen: bool) -> Option<Duration> {
-    static EACH: OnceLock<Option<Duration>> = OnceLock::new();
-    let each = *EACH.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_EACH_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per pipeline (0: none)");
-        (millis != 0).then(|| Duration::from_millis(millis))
-    });
-    each.map(|each| if screen { screen_budget() } else { each })
-}
-
-/// What is left of a pipeline's own budget (`each`) once `waited` was
-/// waited for it.
-fn pipeline_left(each: Option<Duration>, waited: Duration) -> Duration {
-    each.map_or(Duration::MAX, |each| each.saturating_sub(waited))
+    std::time::Duration::from_millis(10000)
 }
 
 /// Whether passes over the screen go before the others.
@@ -344,9 +390,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(
+                match p.made.get() {
+                    Some(Some(_)) => C::FirstReady,
+                    Some(None) => C::FirstRefused,
+                    None => C::FirstPending,
+                },
+                1,
+            );
+        }
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
+    if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
@@ -356,114 +414,156 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.lost.load(Ordering::Relaxed) {
-        return false;
-    }
-    p.make();
+    start(p, REQUESTED);
+    join(p, Duration::from_secs(8));
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+fn join(p: &Pending, budget: Duration) {
+    let (lock, done) = &DONE;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = done
+        .wait_timeout_while(held, budget, |_| p.made.get().is_none())
+        .unwrap_or_else(|e| e.into_inner());
+}
+
+pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = ready(p) {
+        return Some(made);
+    }
+    if p.made.get().is_some() || p.graphics.is_some() || p.shaders.is_empty() {
+        return None;
+    }
+    const MOST: Duration = Duration::from_secs(8);
+    static WAITED: AtomicU64 = AtomicU64::new(0);
+    static SINCE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let frame = crate::frame::current();
+    let began = Instant::now();
+    let left = {
+        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let first = match *since {
+            Some((of, first)) if of == frame => first,
+            _ => {
+                *since = Some((frame, began));
+                began
+            }
+        };
+        let left = MOST.saturating_sub(began.duration_since(first));
+        if left.is_zero() {
+            return None;
+        }
+        left
+    };
+    join(p, left);
+    let took = began.elapsed();
+    let n = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_power_of_two() {
+        tracing::info!(
+            n,
+            ms = took.as_millis() as u64,
+            frame,
+            shaders = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+            "a dispatch waited for its host pipeline past the frame's budget"
+        );
+    }
+    p.made.get()?.as_ref()
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
-pub(crate) fn early(p: &Arc<Pending>) {
-    if p.shaders.is_empty() {
-        return;
-    }
-    if super::library::wanted_early(&p.key) || (p.waits_alone() && compute_early()) {
+pub(crate) fn early(p: &Arc<Pending>, compute: bool) {
+    let prepare = compute;
+    if !p.shaders.is_empty() && (super::library::wanted_early(&p.key) || prepare) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
 }
 
-/// Whether the frame's budget is one for all threads together: a thread
-/// that waits takes what is left of it and gives back what it did not
-/// use. Counted only when a wait had ended, the budget was one per thread:
-/// each of the title's five recording threads began its first wait of a
-/// frame with nothing counted yet and waited the whole half second, 2.5 s
-/// of waiting in every frame in which pipelines were being made (runs
-/// 34-49: "2504 ms waiting for pipelines" in each such frame).
-/// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
-fn shared_budget() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+struct Waited {
+    frame: u64,
+    spent: Duration,
+    waiting: u32,
+    since: Instant,
 }
 
-/// Waits for `p` while frame `frame` and `p` itself ([`each_budget`]) have
-/// budget left.
-fn wait(p: &Pending, frame: u64) {
-    if p.waits_alone() {
-        return wait_compute(p, frame, compute_budget());
+impl Waited {
+    fn count(&mut self, now: Instant) {
+        if self.waiting > 0 {
+            self.spent += now.saturating_duration_since(self.since);
+        }
+        self.since = now;
     }
+}
+
+/// Waits for `p` while frame `frame` has budget left.
+fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = if screen {
+        screen_budget()
+    } else {
+        wait_budget()
+    };
     if budget.is_zero() {
         return;
     }
-    let own = pipeline_left(
-        each_budget(screen),
-        Duration::from_micros(p.waited_us.load(Ordering::Relaxed)),
-    );
-    if own.is_zero() {
-        return;
-    }
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
-    let left = {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
+    static WAITED: [Mutex<Option<Waited>>; 2] = [const { Mutex::new(None) }; 2];
+    let waited_of = &WAITED[usize::from(screen)];
+    let started = Instant::now();
+    {
+        let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = waited.get_or_insert(Waited {
+            frame,
+            spent: Duration::ZERO,
+            waiting: 0,
+            since: started,
+        });
+        waited.count(started);
+        if waited.frame != frame {
+            waited.frame = frame;
+            waited.spent = Duration::ZERO;
         }
-        let left = budget.saturating_sub(spent.1).min(own);
-        if shared {
-            spent.1 += left;
+        if waited.spent >= budget {
+            return;
         }
-        left
-    };
-    if left.is_zero() {
-        return;
+        waited.waiting += 1;
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
-    let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
+    while p.made.get().is_none() {
+        let left = {
+            let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
+            let waited = waited.as_mut().expect("set above");
+            waited.count(Instant::now());
+            budget.saturating_sub(waited.spent)
+        };
+        if left.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = done
+            .wait_timeout(held, left.min(Duration::from_millis(2)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
     drop(held);
-    let waited = started.elapsed().min(left);
-    p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    {
+        let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = waited.as_mut().expect("set above");
+        waited.count(Instant::now());
+        waited.waiting -= 1;
+    }
     waiting.end();
-    if screen && waited > Duration::from_millis(500) {
+    let stood = started.elapsed();
+    if screen && stood > Duration::from_millis(500) {
         tracing::info!(
-            ms = waited.as_millis() as u64,
+            ms = stood.as_millis() as u64,
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
-            "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+            "a pass over the screen was waited for"
         );
     }
-    {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
-        }
-    }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, stood.as_micros() as u64);
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -478,26 +578,51 @@ const MAKING: u8 = 3;
 /// through the whole of the title's loading, 97 pipelines made in 20 s, and
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
-/// `VICTORY_PIPELINE_SLOW=0`: in the order the title creates them, as before.
-fn slow_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
-            usize::MAX
-        } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+const SLOW_LIMIT: usize = 4;
+
+struct Ahead {
+    entries: BTreeMap<(u32, u64), Arc<Pending>>,
+    seq: u64,
+}
+
+impl Ahead {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            seq: 0,
         }
-    })
+    }
+
+    fn push(&mut self, p: &Arc<Pending>) {
+        self.entries
+            .insert((super::library::rank(&p.key), self.seq), p.clone());
+        self.seq += 1;
+    }
+
+    fn next_key(&mut self, position: u32) -> Option<(u32, u64)> {
+        loop {
+            let next = self
+                .entries
+                .range((position, 0)..(u32::MAX, 0))
+                .next()
+                .or_else(|| self.entries.first_key_value())?;
+            let key = *next.0;
+            if next.1.queue_state.load(Ordering::Relaxed) == EARLY {
+                return Some(key);
+            }
+            self.entries.remove(&key);
+        }
+    }
 }
 
 struct Queue {
-    /// Requested passes over the screen and compute passes: before all others,
-    /// and the only ones [`SCREEN_WORKERS`] take.
+    /// Requested passes over the screen: before all others, and the only ones
+    /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
-    early: VecDeque<Arc<Pending>>,
+    early: Ahead,
     /// Those of the early ones known to take long, and how many of them are
-    /// being made ([`slow_limit`]).
-    slow: VecDeque<Arc<Pending>>,
+    /// being made ([`SLOW_LIMIT`]).
+    slow: Ahead,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
 }
@@ -506,8 +631,8 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
-            early: VecDeque::new(),
-            slow: VecDeque::new(),
+            early: Ahead::new(),
+            slow: Ahead::new(),
             slow_now: 0,
             requested: VecDeque::new(),
         }
@@ -516,7 +641,7 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        self.push_as(p, priority, super::library::slow(&p.key))
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -525,33 +650,39 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && ((p.screen && screens_first()) || p.waits_alone()) {
+        if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
-            self.slow.push_back(p.clone());
+            self.slow.push(p);
         } else {
-            self.early.push_back(p.clone());
+            self.early.push(p);
         }
         Some(prev == NOT_QUEUED)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
+            p = self.requested.pop_front().or_else(|| {
+                let pos = super::library::position();
+                let quick = self.early.next_key(pos);
+                let slow = (self.slow_now < slow_limit)
+                    .then(|| self.slow.next_key(pos))
+                    .flatten();
+                let priority = |k: (u32, u64)| (k.0 == u32::MAX, k.0 < pos, k.0);
+                if let Some(k) = slow
+                    && quick.is_none_or(|q| priority(k) < priority(q))
+                {
+                    let p = self.slow.entries.remove(&k)?;
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
+                    Some(p)
+                } else {
+                    self.early.entries.remove(&quick?)
                 }
-            }
+            });
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -577,7 +708,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            PEAK.fetch_max(
+                WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -588,33 +722,21 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-/// The stack of a thread that makes host pipelines. Under Proton the
-/// driver's side of D3D12 (vkd3d-proton) turns each shader into SPIR-V in its
-/// own Windows code, on the asking thread, and for the title's largest
-/// shaders that goes deeper than a thread's usual 1-2 MiB: the thread ended
-/// on a stack overflow with no word (Wine ends it), and its pipelines stayed
-/// "being made" for good (six of them, 2026-11-26). Address space only: what
-/// is used is what a compile reaches.
-pub(crate) const PIPELINE_STACK: usize = 64 << 20;
-
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
-/// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    match asked {
-        Some(n) => n.clamp(1, 64),
-        None => (processors * 2 / 3).clamp(2, 16),
-    }
+/// How many workers make pipelines: `asked`, else two thirds of the logical
+/// processors, 2 to 16. They run below the title's own threads, and a cold
+/// cache queues hundreds at once.
+fn worker_count(processors: usize) -> usize {
+    (processors * 2 / 3).clamp(2, 16)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -622,16 +744,12 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-        );
+        let workers = worker_count(std::thread::available_parallelism().map_or(2, |n| n.get()));
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        guard_start();
         for i in 0..workers + screens {
-            if worker(i, i >= workers) {
+            if spawn_worker(i >= workers) {
                 running = true;
             }
         }
@@ -639,81 +757,54 @@ fn workers() -> bool {
     })
 }
 
-/// Starts worker `i` (the host driver compiles on it: [`PIPELINE_STACK`]);
-/// whether it runs.
-fn worker(i: usize, screens_only: bool) -> bool {
+/// Starts one worker: one for passes over the screen alone, or one of the
+/// others.
+fn spawn_worker(screens_only: bool) -> bool {
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
-        .name(format!("victory-pipelines-{i}"))
-        .stack_size(PIPELINE_STACK)
+        .name(format!("victory-pipelines-{slot}"))
+        .stack_size(super::known::STACK)
         .spawn(move || {
-            WORKER.set(Some((i, screens_only)));
-            // Below the title's own threads (loading, recording), and the
-            // streaming one, which is below normal itself
-            // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            WORKER_SLOT.set(slot);
+            // Below the title's own threads (loading, recording),
+            // and the streaming one, which is below normal itself.
+            let lowest = !screens_only;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let priority = if lowest {
+                    THREAD_PRIORITY_LOWEST
+                } else {
+                    THREAD_PRIORITY_BELOW_NORMAL
+                };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
                 let p = next(screens_only);
-                MAKING_NOW.set(Some(p.clone()));
-                p.make();
-                MAKING_NOW.set(None);
-                ended(&p);
+                {
+                    // (If the compiler crashes in here this thread never
+                    // returns: `lost` does what follows for it.)
+                    let _compile = Compile::begin(slot, &p, screens_only);
+                    p.make();
+                }
+                if p.was_slow.load(Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.slow_now -= 1;
+                    AVAILABLE.notify_all();
+                }
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
             }
         });
-    if let Err(e) = &spawned {
+    if let Err(e) = spawned {
         tracing::warn!(error = %e, "no pipeline worker");
-    }
-    spawned.is_ok()
-}
-
-/// A worker is through with `p`, made or lost.
-fn ended(p: &Pending) {
-    if p.was_slow.load(Ordering::Relaxed) {
-        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        queue.slow_now -= 1;
-        AVAILABLE.notify_all();
-    }
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-        drained();
+        false
     } else {
-        super::library::save(false);
+        true
     }
-}
-
-thread_local! {
-    /// The pipeline this worker makes.
-    static MAKING_NOW: std::cell::Cell<Option<Arc<Pending>>> = const { std::cell::Cell::new(None) };
-    /// Which worker this thread is, and whether for passes over the screen.
-    static WORKER: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
-}
-
-/// The host driver's compiler crashed under this thread (`what` it was),
-/// which will not run again. If it is a worker that makes a pipeline, the
-/// pipeline counts as lost from now on (nothing waits for it, its draws are
-/// dropped), and another worker takes this one's place. False for any other
-/// thread. After Marvisak/VIctory 2401.
-pub(super) fn worker_lost(what: &str) -> bool {
-    let Ok(Some(p)) = MAKING_NOW.try_with(std::cell::Cell::take) else {
-        return false;
-    };
-    p.lost.store(true, Ordering::Relaxed);
-    tracing::error!(shaders = ?p.shaders, "{what} making a pipeline: its draws are dropped, the run goes on");
-    super::library::let_go();
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
-    ended(&p);
-    if let Ok(Some((i, screens_only))) = WORKER.try_with(std::cell::Cell::get) {
-        worker(i, screens_only);
-    }
-    true
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -736,74 +827,13 @@ fn drained() {
 
 #[cfg(test)]
 mod tests {
-    /// All waits of a frame for compute pipelines end together; a later
-    /// frame's have the whole budget again.
-    #[test]
-    fn waits_for_compute_pipelines_end_with_their_frame() {
-        use super::compute_deadline;
-        let (start, budget) = (std::time::Instant::now(), std::time::Duration::from_millis(500));
-        let later = start + std::time::Duration::from_millis(300);
-        let mut current = None;
-        assert_eq!(compute_deadline(&mut current, 8, start, budget), start + budget);
-        assert_eq!(compute_deadline(&mut current, 8, later, budget), start + budget);
-        assert_eq!(compute_deadline(&mut current, 7, later, budget), start + budget);
-        assert_eq!(compute_deadline(&mut current, 9, later, budget), later + budget);
-    }
-
-    /// A compute pipeline that is never made is waited for until its own
-    /// limit is spent, then no more, frame after frame; the threads of one
-    /// frame that wait side by side count once.
-    #[test]
-    fn a_compute_pipeline_that_stays_being_made_is_not_waited_for_without_end() {
-        use super::*;
-        let Some(each) = compute_each() else { return };
-        let budget = Duration::from_millis(40);
-        let p = Pending::new(Vec::new(), None);
-        // Never queued, so never made.
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| wait_compute(&p, u64::MAX - 200, budget));
-            }
-        });
-        let one = Duration::from_micros(p.waited_us.load(Ordering::Relaxed));
-        assert!(one >= Duration::from_millis(20) && one < Duration::from_millis(100), "counted {one:?} for one frame of 40 ms");
-        // 20 ms of its limit left: that is all it gets.
-        p.waited_us.store(each.saturating_sub(Duration::from_millis(20)).as_micros() as u64, Ordering::Relaxed);
-        let started = Instant::now();
-        wait_compute(&p, u64::MAX - 199, Duration::from_millis(500));
-        assert!(started.elapsed() < Duration::from_millis(200), "past its own limit: {:?}", started.elapsed());
-        for frame in [u64::MAX - 198, u64::MAX - 197] {
-            let started = Instant::now();
-            wait_compute(&p, frame, Duration::from_millis(500));
-            assert!(started.elapsed() < Duration::from_millis(10), "waited again in frame {frame}");
-        }
-    }
-
-    /// A pipeline whose worker the driver's compiler never came back on is
-    /// not waited for, nor made again; a thread that makes none is not parked.
-    #[test]
-    fn a_lost_pipeline_is_not_waited_for() {
-        assert!(!super::worker_lost("a test"), "this thread makes no pipeline");
-        let p = std::sync::Arc::new(super::Pending::new(Vec::new(), None));
-        super::WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        super::MAKING_NOW.set(Some(p.clone()));
-        assert!(super::worker_lost("a test"));
-        let began = std::time::Instant::now();
-        assert!(super::ready(&p).is_none());
-        assert!(!super::now(&p));
-        assert!(began.elapsed() < std::time::Duration::from_millis(200));
-        assert!(!super::worker_lost("a test"), "once");
-    }
-
     use super::*;
 
     #[test]
-    fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+    fn worker_count_follows_the_processors() {
+        assert_eq!(worker_count(1), 2);
+        assert_eq!(worker_count(24), 16);
+        assert_eq!(worker_count(64), 16);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
@@ -820,48 +850,16 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)));
     }
 
+    /// A pipeline the compiler crashed on is not made again: no compile.
     #[test]
-    fn a_pipelines_own_budget_is_what_was_not_waited_of_it() {
-        let ms = Duration::from_millis;
-        assert_eq!(pipeline_left(Some(ms(500)), ms(200)), ms(300));
-        assert_eq!(pipeline_left(Some(ms(500)), ms(600)), Duration::ZERO);
-        assert_eq!(pipeline_left(None, ms(60_000)), Duration::MAX);
-    }
-
-    /// A pipeline that is never made is waited for until its own budget is
-    /// spent, then no more, frame after frame (#73).
-    #[test]
-    fn a_pipeline_that_stays_being_made_stops_taking_the_frame_budget() {
-        let Some(each) = each_budget(false) else { return };
-        if wait_budget().is_zero() {
-            return;
-        }
-        let p = Pending::new(Vec::new(), None);
-        // Never queued, so never made; 20 ms of its own budget left.
-        let nearly = each.saturating_sub(Duration::from_millis(20));
-        p.waited_us.store(nearly.as_micros() as u64, Ordering::Relaxed);
-
-        let started = Instant::now();
-        wait(&p, u64::MAX - 73);
-        assert!(started.elapsed() >= Duration::from_millis(15));
-        assert!(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)) >= each - Duration::from_millis(1));
-
-        // Later frames have their whole budget, the pipeline none.
-        for frame in [u64::MAX - 72, u64::MAX - 71] {
-            let started = Instant::now();
-            wait(&p, frame);
-            assert!(started.elapsed() < Duration::from_millis(10), "waited again in frame {frame}");
-        }
-    }
-
-    /// A panic while making a pipeline is a refusal, not a worker that ends
-    /// with the pipeline left "being made" for good (#73).
-    #[test]
-    fn a_panic_while_making_is_a_refusal() {
-        assert!(refused_on_panic(&[], || panic!("(expected)")).is_none());
-        let p = Pending::new(Vec::new(), None);
-        p.made.get_or_init(|| refused_on_panic(&p.shaders, || panic!("(expected)")));
+    fn a_pipeline_on_the_bad_list_is_not_compiled() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "bad-pipeline-test".to_owned();
+        bad_keys(|keys| keys.insert(p.key.clone()));
+        let before = SKIPPED_BAD.load(Ordering::Relaxed);
+        p.make();
         assert!(matches!(p.made.get(), Some(None)));
+        assert!(SKIPPED_BAD.load(Ordering::Relaxed) > before);
     }
 
     #[test]

@@ -6,10 +6,11 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
-pub mod bvh;
+pub(crate) mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+mod envs;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -17,8 +18,6 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
-#[cfg(all(test, windows))]
-mod test_display;
 
 /// The version of what the translator makes, part of the key of every
 /// cached translation (`victory-gpu`'s `shader_cache`): **bump it with any
@@ -28,7 +27,7 @@ mod test_display;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 18;
+pub const TRANSLATOR_VERSION: u32 = 12;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

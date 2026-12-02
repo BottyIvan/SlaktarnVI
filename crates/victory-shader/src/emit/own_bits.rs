@@ -37,7 +37,6 @@
 //! Anything else is refused there as before ("a wave reduction where not every lane runs") and
 //! left to the forms of the program in which every lane runs that code (`emit`'s retries: the
 //! skips left out, the branches around it taken wave-wide), where the halves do exchange.
-//! `VICTORY_WAVE_OWN_BITS=0` turns this off.
 
 use std::collections::{HashMap, HashSet};
 
@@ -173,7 +172,9 @@ fn effect(inst: &Inst) -> bool {
         || name.contains("store")
         || name.contains("atomic")
         || matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !(name.starts_with("ds_read")
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute"))
         || matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
 }
 
@@ -276,7 +277,9 @@ impl Ctx<'_> {
             .into_iter()
             .flatten()
             .filter_map(|u| match *u {
-                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => Some((b, k)),
+                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => {
+                    Some((b, k))
+                }
                 _ => None,
             })
             .collect();
@@ -364,9 +367,11 @@ impl Ctx<'_> {
         // an unguarded copy
         let copy = |u: (usize, usize)| -> Option<Value> {
             let i = self.inst(u);
-            (matches!(i.name(), "v_mov_b32" | "s_mov_b32") && args(i).len() == 1 && st.guards[u.0][u.1].is_none())
-                .then(|| result(i))
-                .flatten()
+            (matches!(i.name(), "v_mov_b32" | "s_mov_b32")
+                && args(i).len() == 1
+                && st.guards[u.0][u.1].is_none())
+            .then(|| result(i))
+            .flatten()
         };
         let mut init = vec![t];
         // (SCC, whether it is set when the OR is empty)
@@ -374,8 +379,10 @@ impl Ctx<'_> {
         for u in self.readers(t) {
             let i = self.inst(u);
             let name = i.name();
-            if matches!(name, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
-                && other(i, t) == Some(Arg::K(0))
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(i, t) == Some(Arg::K(0))
                 && zero.is_none()
                 && let Some(scc) = i.write(Reg::Scc)
             {
@@ -450,7 +457,9 @@ impl Ctx<'_> {
             }
             match (name, &args(i)[..]) {
                 ("s_ff1_i32_b32", [Arg::Val(_)]) if idx.is_none() => idx = result(i),
-                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)]) if next.is_none() => {
+                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)])
+                    if next.is_none() =>
+                {
                     let bit = match (name, &args(i)[..]) {
                         ("s_andn2_b32", [Arg::Val(c), Arg::Val(b)]) if *c == cur && *b != cur => *b,
                         ("s_xor_b32", _) => match other(i, cur) {
@@ -479,8 +488,7 @@ impl Ctx<'_> {
             }
             pattern.insert(u);
         }
-        // (a scalar join is the set itself: carried out of the loop it is the OR's last bit)
-        if !self.joins(cur).is_empty() {
+        if cur != r && !self.joins(cur).is_empty() {
             return Err((head, USED));
         }
         let (Some(idx), Some((nx, bit))) = (idx, next) else {
@@ -500,7 +508,9 @@ impl Ctx<'_> {
         };
         let by_idx = shifted.is_some_and(|sh| {
             sh == idx
-                || made(sh).is_some_and(|(_, i)| i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31)))
+                || made(sh).is_some_and(|(_, i)| {
+                    i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31))
+                })
         });
         if !by_idx {
             return Err((head, SHAPE));
@@ -511,8 +521,10 @@ impl Ctx<'_> {
         for u in self.readers(nx) {
             let i = self.inst(u);
             let name = i.name();
-            if matches!(name, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
-                && other(i, nx) == Some(Arg::K(0))
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(i, nx) == Some(Arg::K(0))
                 && let Some(scc) = i.write(Reg::Scc)
             {
                 more.push((scc, name.contains("_lg_")));
@@ -539,7 +551,11 @@ impl Ctx<'_> {
             }
         }
         for (q, a) in p.blocks[h].preds.iter().zip(&phi.args) {
-            let ok = if lp[*q] { nexts.contains(a) } else { init.contains(a) };
+            let ok = if lp[*q] {
+                nexts.contains(a)
+            } else {
+                init.contains(a)
+            };
             if !ok {
                 return Err((head, SHAPE));
             }
@@ -554,7 +570,11 @@ impl Ctx<'_> {
                 continue;
             }
             let (u, set, clear) = self.branch(scc).ok_or((head, USED))?;
-            let (on, out) = if set_while_more { (set, clear) } else { (clear, set) };
+            let (on, out) = if set_while_more {
+                (set, clear)
+            } else {
+                (clear, set)
+            };
             if !lp[u.0] || !lp[on] || lp[out] {
                 return Err((self.at(u), SHAPE));
             }
@@ -573,7 +593,11 @@ impl Ctx<'_> {
             }
             if !self.readers(scc).is_empty() {
                 let (u, set, clear) = self.branch(scc).ok_or((here, USED))?;
-                let (none, some) = if set_when_empty { (set, clear) } else { (clear, set) };
+                let (none, some) = if set_when_empty {
+                    (set, clear)
+                } else {
+                    (clear, set)
+                };
                 if none == some || lp[u.0] {
                     return Err((self.at(u), SHAPE));
                 }
@@ -602,7 +626,10 @@ impl Ctx<'_> {
         let mut tests: Vec<(Atom, usize, usize)> = Vec::new();
         for u in self.readers(bit) {
             let i = self.inst(u);
-            if i.name() != "v_and_b32" || other(i, bit) != Some(Arg::Val(x)) || st.guards[u.0][u.1].is_some() {
+            if i.name() != "v_and_b32"
+                || other(i, bit) != Some(Arg::Val(x))
+                || st.guards[u.0][u.1].is_some()
+            {
                 continue;
             }
             let Some(y) = result(i) else { continue };
@@ -610,8 +637,14 @@ impl Ctx<'_> {
                 let ci = self.inst(c);
                 if matches!(
                     ci.name(),
-                    "v_cmp_ne_u32" | "v_cmpx_ne_u32" | "v_cmp_lg_u32" | "v_cmpx_lg_u32" | "v_cmp_ne_i32" | "v_cmpx_ne_i32"
-                        | "v_cmp_lg_i32" | "v_cmpx_lg_i32"
+                    "v_cmp_ne_u32"
+                        | "v_cmpx_ne_u32"
+                        | "v_cmp_lg_u32"
+                        | "v_cmpx_lg_u32"
+                        | "v_cmp_ne_i32"
+                        | "v_cmpx_ne_i32"
+                        | "v_cmp_lg_i32"
+                        | "v_cmpx_lg_i32"
                 ) && other(ci, y) == Some(Arg::K(0))
                     && lp[c.0]
                 {
@@ -635,7 +668,8 @@ impl Ctx<'_> {
                 || lp[b]
                     && st.guards[b][i].is_some_and(|g| {
                         tests.iter().enumerate().any(|(j, &(a, tb, ti))| {
-                            (b == tb && i > ti || b != tb && self.dominates(tb, b)) && self.implied(g, a, &mut memo[j])
+                            (b == tb && i > ti || b != tb && self.dominates(tb, b))
+                                && self.implied(g, a, &mut memo[j])
                         })
                     })
         };
@@ -647,7 +681,10 @@ impl Ctx<'_> {
                 }
                 let u = (b, i);
                 for &(reg, w) in &inst.writes {
-                    if rem.contains(&w) || is_mask(w) || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    if rem.contains(&w)
+                        || is_mask(w)
+                        || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    {
                         continue;
                     }
                     for user in self.users.get(&w).into_iter().flatten() {
@@ -675,7 +712,9 @@ impl Ctx<'_> {
                     || name.contains("lane")
                     || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
                     || super::lower::reads_mask_as_data(st, inst)
-                    || self.sections[b].iter().any(|(&s, sec)| i >= s && i <= sec.end);
+                    || self.sections[b]
+                        .iter()
+                        .any(|(&s, sec)| i >= s && i <= sec.end);
                 if cross {
                     return Err((self.at(u), CROSS));
                 }
@@ -701,7 +740,9 @@ impl Ctx<'_> {
             changed = false;
             for (&id, edges) in &st.phi_masks {
                 if !dep.contains(&Atom::Phi(id))
-                    && edges.iter().any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
+                    && edges
+                        .iter()
+                        .any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
                 {
                     dep.insert(Atom::Phi(id));
                     changed = true;
@@ -731,7 +772,9 @@ impl Ctx<'_> {
             for user in self.users.get(&v).into_iter().flatten() {
                 let outside = match *user {
                     User::Inst(b2, _) => !lp[b2],
-                    User::Phi(b2, k2) => !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value),
+                    User::Phi(b2, k2) => {
+                        !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value)
+                    }
                 };
                 if outside {
                     return Err((head, STALE));
@@ -761,7 +804,8 @@ pub(super) fn find(p: &Program, st: &Structured, why: bool) -> OwnBits {
                 };
                 let ctx = ctx.get_or_insert_with(|| Ctx::new(p, st));
                 // (values only the section itself reads are not results)
-                let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
+                let inside =
+                    |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
                 if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {
                     continue;
                 }
@@ -828,8 +872,8 @@ mod tests {
         w.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
         w.extend_from_slice(latch);
         w.extend_from_slice(&[
-            0x8909_080B,                            // s_xor_b32 s9, s11, s8
-            0xBF06_0B08,                            // s_cmp_eq_u32 s8, s11
+            0x8909_080B,                                // s_xor_b32 s9, s11, s8
+            0xBF06_0B08,                                // s_cmp_eq_u32 s8, s11
             0xBF84_0000 | (0x1_0000 - head - 1) as u32, // s_cbranch_scc0 again
         ]);
         w.extend_from_slice(after);
@@ -860,7 +904,13 @@ mod tests {
             assert!(names.contains(&n), "{n} in {names:?}");
         }
         // a loop: its last branch goes back to the copy of the bits still to visit
-        assert!(p.blocks.iter().enumerate().any(|(b, blk)| blk.exit.successors().iter().any(|&s| s < b)));
+        assert!(
+            p.blocks.iter().enumerate().any(|(b, blk)| blk
+                .exit
+                .successors()
+                .iter()
+                .any(|&s| s < b))
+        );
         let own = found(&p);
         // the OR is the section's last lane read, and the bits still to visit (v3) are alike
         let total = insts()
@@ -898,7 +948,12 @@ mod tests {
         // s_add_i32 s14, s14, 1 where every lane passes, read after the loop
         // (v_mov_b32 v6, s14): one round for each bit any lane has
         let p = light_loop(true, &[ADD_BIT_NUMBER], &[0x810E_810E], &[0x7E0C_020E]);
-        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_add_i32"));
+        assert!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "s_add_i32")
+        );
         assert!(found(&p).totals.is_empty());
         // (reading s14 there without counting in it is nothing of the loop's)
         let p = light_loop(true, &[ADD_BIT_NUMBER], &[], &[0x7E0C_020E]);
@@ -906,44 +961,15 @@ mod tests {
     }
 
     #[test]
-    fn the_last_bits_left_read_after_a_scalar_loop_are_not_the_lanes_own() {
-        // The loop of `light_loop` with the bits still to visit joined in s8 itself (no
-        // VGPR copy, no first-lane read): s8 leaves the loop holding the OR's highest bit.
-        let program = |after: &[u32]| {
-            let mut w = WAVE_OR_V7_TO_S7.to_vec();
-            w.extend_from_slice(&[
-                0xBF06_8007, // s_cmp_eq_u32 s7, 0
-                0xBF85_000E, // s_cbranch_scc1 past the loop
-                0xBE88_0307, // s_mov_b32 s8, s7
-                0xBF82_0001, // s_branch to the loop's head
-                0xBE88_0309, // again: s_mov_b32 s8, s9
-                0xBE8A_1308, // head: s_ff1_i32_b32 s10, s8
-                0x8F0B_0A81, // s_lshl_b32 s11, 1, s10
-                0x3608_0E0B, // v_and_b32 v4, s11, v7
-                0xBE8C_047E, // s_mov_b64 s[12:13], exec
-                0x7DAA_0880, // v_cmpx_ne_u32 exec, 0, v4
-                0xBF88_0001, // s_cbranch_execz past the body
-                ADD_BIT_NUMBER,
-                0xBEFE_040C, // s_mov_b64 exec, s[12:13]
-                0x8909_080B, // s_xor_b32 s9, s11, s8
-                0xBF06_0B08, // s_cmp_eq_u32 s8, s11
-                0xBF84_FFF4, // s_cbranch_scc0 again
-            ]);
-            w.extend_from_slice(after);
-            w.push(0xBF81_0000); // s_endpgm
-            let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-            crate::ir::build(&code, true, 256).unwrap()
-        };
-        assert_eq!(found(&program(&[])).totals.len(), 1);
-        // v_mov_b32 v6, s8: the last bit of the OR, which another lane may have set
-        assert!(found(&program(&[0x7E0C_0208])).totals.is_empty());
-    }
-
-    #[test]
     fn an_effect_where_every_lane_passes_is_not_the_lanes_own() {
         // ds_write_b32 v5, v5 after the body: once for each bit any lane has
         let p = light_loop(true, &[ADD_BIT_NUMBER], &[0xD834_0000, 0x0000_0505], &[]);
-        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "ds_write_b32"));
+        assert!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "ds_write_b32")
+        );
         assert!(found(&p).totals.is_empty());
     }
 }

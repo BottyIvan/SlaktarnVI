@@ -2,8 +2,7 @@
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! the title presents so on Series S.
 //!
-//! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
-//! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
+//! From the codec-d/cool_fox fork (641835a4, 581b0cb9).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -32,20 +31,17 @@ float4 ps(V v) : SV_Target {
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
-"#;
-
-/// Whether a second presented plane is composed over the first
-/// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
-/// the title presents a second plane (the Series S profile does; Series X
-/// presents one), so the default costs nothing elsewhere.
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANES").is_none_or(|v| v != "0"))
+// The second plane alone, scaled (its colour stays multiplied by its alpha).
+[RootSignature(RS)]
+float4 alone(V v) : SV_Target {
+    return saturate(over.SampleLevel(smooth_, v.uv, 0));
 }
+"#;
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    alone: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -78,17 +74,18 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (vs, ps) = (
+        let (vs, ps, alone) = (
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
+            compile(s!("alone"), s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
+            let bytes = |b: &ID3DBlob| {
+                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+            };
             let device = &host.device;
-            // Not the blob: under Wine the host refuses the signature inside
-            // it (E_FAIL), while a description read from the source's `RS`
-            // and serialized here works, as the title's own signatures do.
-            let root: ID3D12RootSignature = crate::rootstring::make(device, SOURCE)?;
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
                 BytecodeLength: b.GetBufferSize(),
@@ -115,9 +112,12 @@ impl Composer {
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             let pso = device.CreateGraphicsPipelineState(&desc)?;
+            desc.PS = code(&alone);
+            let alone = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Composer {
                 root,
                 pso,
+                alone,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -135,8 +135,60 @@ impl Composer {
         list: &ID3D12GraphicsCommandList,
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
-        (width, height): (u32, u32),
+        size: (u32, u32),
     ) -> windows::core::Result<()> {
+        let pso = self.pso.clone();
+        self.draw(host, slot, list, planes, back, size, None, &pso)
+    }
+
+    /// As [`Composer::record`], into the box `inside` (left, top, width,
+    /// height) of `back`, which is of `size`, the rest cleared to black
+    /// (`crate::pillarbox`: a full screen window of another shape than the
+    /// frame).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_inside(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        inside: (u32, u32, u32, u32),
+    ) -> windows::core::Result<()> {
+        let pso = self.pso.clone();
+        self.draw(host, slot, list, planes, back, size, Some(inside), &pso)
+    }
+
+    /// `over` alone, scaled onto `to` of `size`, which is a render target in
+    /// the composer's format; `over` is readable by the pixel stage. In one
+    /// slot either this or [`Composer::record`].
+    pub(crate) fn scale(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        over: (&ID3D12Resource, DXGI_FORMAT),
+        to: &ID3D12Resource,
+        size: (u32, u32),
+    ) -> windows::core::Result<()> {
+        let pso = self.alone.clone();
+        self.draw(host, slot, list, [over, over], to, size, None, &pso)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        inside: Option<(u32, u32, u32, u32)>,
+        pso: &ID3D12PipelineState,
+    ) -> windows::core::Result<()> {
+        let (left, top, w, h) = inside.unwrap_or((0, 0, width, height));
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -176,25 +228,30 @@ impl Composer {
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);
+            if inside.is_some() {
+                list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+            }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
+            list.SetPipelineState(pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+                TopLeftX: left as f32,
+                TopLeftY: top as f32,
+                Width: w as f32,
+                Height: h as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]);
             list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                left: left as i32,
+                top: top as i32,
+                right: (left + w) as i32,
+                bottom: (top + h) as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
@@ -332,6 +389,201 @@ mod tests {
                 );
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
+        }
+    }
+
+    /// Two planes drawn into the box of a wider back buffer: the frame in the
+    /// middle at its own size, black on both sides whatever was there.
+    #[test]
+    fn composes_into_a_box_with_black_around_it_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping boxed composite: no D3D12 device");
+            return;
+        };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut compositor = Composer::new(host, format).unwrap();
+        let list = host.new_list().unwrap();
+        let texture = |width: u64| -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            // SAFETY: plain creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        // A red frame with nothing over it, 3 wide, into a window 7 wide that
+        // holds white before.
+        let (base, overlay, output) = (texture(3), texture(3), texture(7));
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let cmds = &list.list;
+        let inside = crate::pillarbox::fit((3, 1), (7, 1));
+        assert_eq!(inside, (2, 0, 3, 1));
+        // SAFETY: an open list, live textures in the states said.
+        unsafe {
+            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[1.0, 0.0, 0.0, 1.0], None);
+            cmds.ClearRenderTargetView(host.rtv(Some(&overlay), None), &[0.0; 4], None);
+            cmds.ClearRenderTargetView(host.rtv(Some(&output), None), &[1.0; 4], None);
+            cmds.ResourceBarrier(&[
+                crate::host::transition(&base, target, read),
+                crate::host::transition(&overlay, target, read),
+            ]);
+            compositor
+                .record_inside(
+                    host,
+                    0,
+                    cmds,
+                    [(&base, format), (&overlay, format)],
+                    &output,
+                    (7, 1),
+                    inside,
+                )
+                .unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &output,
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::capture::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let pixels: Vec<[u8; 4]> = std::slice::from_raw_parts(start, 28)
+                .chunks(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect();
+            buffer.Unmap(0, None);
+            let (black, red) = ([0, 0, 0, 255], [255, 0, 0, 255]);
+            assert_eq!(pixels, [black, black, red, red, red, black, black]);
+        }
+    }
+
+    /// The interface plane alone, brought to another size: its colours and
+    /// its alpha as they are, and between its texels what lies between.
+    #[test]
+    fn scales_a_plane_alone_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping plane scaling readback: no D3D12 device");
+            return;
+        };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut compositor = Composer::new(host, format).unwrap();
+        let list = host.new_list().unwrap();
+        let texture = |width: u64| -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            // SAFETY: plain creation on our device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        // Six texels to four, as 3840 to 2560: each takes one and a half.
+        let (plane, output) = (texture(6), texture(4));
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let cmds = &list.list;
+        // SAFETY: an open list and live textures in the states given.
+        unsafe {
+            let rtv = host.rtv(Some(&plane), None);
+            let half = [0.0, 0.5, 0.0, 0.5];
+            for i in 0..6 {
+                let color = if i < 3 { [0.0; 4] } else { half };
+                let rect = windows::Win32::Foundation::RECT {
+                    left: i,
+                    right: i + 1,
+                    top: 0,
+                    bottom: 1,
+                };
+                cmds.ClearRenderTargetView(rtv, &color, Some(&[rect]));
+            }
+            cmds.ClearRenderTargetView(
+                host.rtv(Some(&output), None),
+                &[1.0, 1.0, 1.0, 1.0],
+                None,
+            );
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &plane,
+                target,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            compositor
+                .scale(host, 0, cmds, (&plane, format), &output, (4, 1))
+                .unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &output,
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::capture::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let pixels: [u8; 16] = std::slice::from_raw_parts(start, 16).try_into().unwrap();
+            buffer.Unmap(0, None);
+            // Texel centres 0.25, 1.75, 3.25, 4.75 of the six.
+            let wanted = [0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 128, 0, 128, 0, 128];
+            for (actual, expected) in pixels.iter().zip(wanted) {
+                assert!(actual.abs_diff(expected) <= 1, "unexpected {pixels:?}");
+            }
         }
     }
 }

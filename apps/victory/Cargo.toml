@@ -6,13 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-# The program is Valhalla (this fork's own variant, by Slaktarn); the
-# package keeps its name for the merges.
-autobins = false
-
-[[bin]]
-name = "valhalla"
-path = "src/main.rs"
 
 [dependencies]
 victory-core.workspace = true

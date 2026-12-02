@@ -14,15 +14,12 @@
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::{frame_phase, watch_stalls};
-/// `VICTORY_AB` switches for the front end's own code (its `memcmp`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::{ab_bit, ab_on};
+pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
+#[cfg(windows)]
+pub use victory_gpu::node_probe;
 
 pub mod modules;
-#[cfg(windows)]
-pub mod rehydrate_prep;
 mod registry;
 pub mod runtime;
 
@@ -37,6 +34,8 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+#[cfg(windows)]
+pub use victory_gpu::um::require as require_unified_memory;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

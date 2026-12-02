@@ -1,12 +1,10 @@
 //! What the walking programs' reads of title memory by address cost this
-//! card: a chase of 64-byte nodes, each read in four loads of four dwords,
-//! after a look in a directory (as the translator makes them today) or with
-//! the place reckoned from the address alone (as views over windows of title
-//! address space would let it be), through one view or a view picked per lane
-//! (`NonUniformResourceIndex`). From upstream's d13e9e0c, for Microsoft's
-//! `d3dcompiler_47` (`cs_5_1`, no `dxc.exe`, no wave operations), with the
-//! cases without the directory. Ignored by default; run it with
-//! `cargo test -p victory-gpu --lib host::rtbench -- --ignored --nocapture`.
+//! card, as the translator makes them (renderer port RT, part 2): a chase of
+//! 64-byte nodes, each read in four loads of four dwords after a look in a
+//! directory, through a raw view picked per lane (`NonUniformResourceIndex`)
+//! or one the wave shares. Ignored by default; run it with
+//! `cargo test -p victory-gpu --release --lib host::rtbench -- --ignored --nocapture`.
+//! Needs `dxc.exe` of a Windows SDK (`VICTORY_DXC`, else the newest SDK's).
 
 use super::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -17,9 +15,6 @@ const COPIES: u32 = 8;
 const STEPS: u32 = 48;
 /// Threads: a 1440p frame's pixels, a ray each.
 const THREADS: u32 = 2560 * 1440;
-/// `spread` of a case without the directory: the node's page reckoned from
-/// its number.
-const NO_DIRECTORY: u32 = 99;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=9)), UAV(u0)"
@@ -30,13 +25,36 @@ RWByteAddressBuffer outb : register(u0);
 
 uint4 node(uint copy, uint at, out uint4 b, out uint4 c, out uint4 d) {
     uint4 a;
-    [branch] if (mode == 0) {
+    if (mode == 0) {
         a = nodes[0].Load4(at); b = nodes[0].Load4(at + 16); c = nodes[0].Load4(at + 32); d = nodes[0].Load4(at + 48);
-    } else {
+    } else if (mode == 1) {
         a = nodes[NonUniformResourceIndex(copy)].Load4(at);
         b = nodes[NonUniformResourceIndex(copy)].Load4(at + 16);
         c = nodes[NonUniformResourceIndex(copy)].Load4(at + 32);
         d = nodes[NonUniformResourceIndex(copy)].Load4(at + 48);
+    } else if (mode == 2) {
+        // One loop for the node's four loads, a pass per copy the wave reads.
+        a = 0; b = 0; c = 0; d = 0;
+        [loop] for (;;) {
+            uint first = WaveReadLaneFirst(copy);
+            [branch] if (copy == first) {
+                a = nodes[first].Load4(at); b = nodes[first].Load4(at + 16);
+                c = nodes[first].Load4(at + 32); d = nodes[first].Load4(at + 48);
+                break;
+            }
+        }
+    } else {
+        // The wave's own copy where all its lanes share it, else as mode 1.
+        uint first = WaveReadLaneFirst(copy);
+        [branch] if (WaveActiveAllTrue(copy == first)) {
+            a = nodes[first].Load4(at); b = nodes[first].Load4(at + 16);
+            c = nodes[first].Load4(at + 32); d = nodes[first].Load4(at + 48);
+        } else {
+            a = nodes[NonUniformResourceIndex(copy)].Load4(at);
+            b = nodes[NonUniformResourceIndex(copy)].Load4(at + 16);
+            c = nodes[NonUniformResourceIndex(copy)].Load4(at + 32);
+            d = nodes[NonUniformResourceIndex(copy)].Load4(at + 48);
+        }
     }
     return a;
 }
@@ -47,16 +65,10 @@ void main(uint id : SV_DispatchThreadID) {
     // Neighbouring rays start near each other, as a frame's do.
     uint p = ((id >> 6) * 2654435761u + (id & 63) * 4099u) & mask;
     uint acc = 0;
-    [loop] for (uint i = 0; i < steps; i++) {
-        // The directory: the copy and the byte offset of the node's page;
-        // or both from the node's number, as a window by address would.
-        uint2 e;
-        [branch] if (spread == 99) {
-            e = uint2(0, (p >> 10) * 1024 * 64);
-        } else {
-            e = dir.Load2((p >> 10) * 8);
-        }
-        uint copy = (e.x + ((id >> (spread & 31)) & 7)) & 7;
+    for (uint i = 0; i < steps; i++) {
+        // The directory: the copy and the byte offset of the node's page.
+        uint2 e = spread == 99 ? uint2(0, (p >> 10) * 1024 * 64) : dir.Load2((p >> 10) * 8);
+        uint copy = (e.x + ((id >> spread) & 7)) & 7;
         if (spread == 0 || spread == 99) { copy = e.x; }
         uint at = e.y + (p & 1023) * 64;
         uint4 b, c, d;
@@ -69,6 +81,24 @@ void main(uint id : SV_DispatchThreadID) {
 }
 "#;
 
+fn dxc() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("VICTORY_DXC") {
+        return Some(p.into());
+    }
+    let bin = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<_> = std::fs::read_dir(bin)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    versions.sort();
+    versions
+        .into_iter()
+        .rev()
+        .map(|v| v.join(r"x64\dxc.exe"))
+        .find(|p| p.exists())
+}
+
 #[test]
 #[ignore]
 fn bench_title_memory_reads() {
@@ -76,7 +106,25 @@ fn bench_title_memory_reads() {
         eprintln!("no host GPU");
         return;
     };
-    let code = super::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the bench compiles");
+    let Some(dxc) = dxc() else {
+        eprintln!("no dxc.exe");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("victory-rtbench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("b.hlsl"), SOURCE).unwrap();
+    let out = std::process::Command::new(&dxc)
+        .args(["-T", "cs_6_0", "-E", "main", "-O3", "-Fo"])
+        .arg(dir.join("b.cso"))
+        .arg(dir.join("b.hlsl"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let code = std::fs::read(dir.join("b.cso")).unwrap();
     let device = &host.device;
     // SAFETY: plain object creation with valid descriptions; everything
     // outlives the lists run below.
@@ -98,9 +146,12 @@ fn bench_title_memory_reads() {
                 ..Default::default()
             })
             .unwrap();
-        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-        let list: ID3D12GraphicsCommandList =
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap();
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let event = CreateEventW(None, false, false, None).unwrap();
         let frequency = queue.GetTimestampFrequency().unwrap() as f64;
@@ -134,14 +185,26 @@ fn bench_title_memory_reads() {
             *words.add((dir_bytes / 4) as usize + i) = x;
         }
         let directory = host.uav_buffer(dir_bytes).unwrap();
-        let copies: Vec<ID3D12Resource> = (0..COPIES).map(|_| host.uav_buffer(node_bytes).unwrap()).collect();
+        let copies: Vec<ID3D12Resource> = (0..COPIES)
+            .map(|_| host.uav_buffer(node_bytes).unwrap())
+            .collect();
         let outb = host.uav_buffer(u64::from(THREADS) * 4).unwrap();
         list.CopyBufferRegion(&directory, 0, &up, 0, dir_bytes);
         for c in &copies {
             list.CopyBufferRegion(c, 0, &up, dir_bytes, node_bytes);
         }
-        let mut barriers = vec![transition(&directory, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
-        barriers.extend(copies.iter().map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)));
+        let mut barriers = vec![transition(
+            &directory,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )];
+        barriers.extend(copies.iter().map(|c| {
+            transition(
+                c,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )
+        }));
         list.ResourceBarrier(&barriers);
         run(&list, &mut done);
         let heap: ID3D12DescriptorHeap = device
@@ -152,9 +215,13 @@ fn bench_title_memory_reads() {
                 NodeMask: 0,
             })
             .unwrap();
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
         let start = heap.GetCPUDescriptorHandleForHeapStart();
-        for (i, (buffer, bytes)) in std::iter::once((&directory, dir_bytes)).chain(copies.iter().map(|c| (c, node_bytes))).enumerate() {
+        for (i, (buffer, bytes)) in std::iter::once((&directory, dir_bytes))
+            .chain(copies.iter().map(|c| (c, node_bytes)))
+            .enumerate()
+        {
             device.CreateShaderResourceView(
                 buffer,
                 Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -170,12 +237,21 @@ fn bench_title_memory_reads() {
                         },
                     },
                 }),
-                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step },
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start.ptr + i * step,
+                },
             );
         }
         let mut stamps: Option<ID3D12QueryHeap> = None;
         device
-            .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut stamps)
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2,
+                    NodeMask: 0,
+                },
+                &mut stamps,
+            )
             .unwrap();
         let stamps = stamps.unwrap();
         let back = host.read_back_buffer(16).unwrap();
@@ -183,7 +259,12 @@ fn bench_title_memory_reads() {
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
-            list.SetComputeRoot32BitConstants(0, 4, [mode, STEPS, NODES - 1, spread].as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(
+                0,
+                4,
+                [mode, STEPS, NODES - 1, spread].as_ptr().cast(),
+                0,
+            );
             list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             list.SetComputeRootUnorderedAccessView(2, outb.GetGPUVirtualAddress());
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
@@ -198,13 +279,15 @@ fn bench_title_memory_reads() {
             back.Unmap(0, None);
             ms
         };
-        let cases: [(&str, u32, u32); 6] = [
-            ("directory, one view (uniform)", 0, 0),
-            ("no directory, one view (uniform)", 0, NO_DIRECTORY),
-            ("directory, view per lane, all lanes one copy (as today)", 1, 0),
-            ("no directory, view per lane, all lanes one copy (as windows)", 1, NO_DIRECTORY),
-            ("directory, view per lane, 2 copies a wave", 1, 5),
-            ("directory, view per lane, 8 copies a wave", 1, 1),
+        let cases: [(&str, u32, u32); 8] = [
+            ("one view (uniform)", 0, 0),
+            ("one view, no directory", 0, 99),
+            ("view per lane, all lanes one copy", 1, 0),
+            ("one loop per node, all lanes one copy", 2, 0),
+            ("the wave's view if shared, all lanes one copy", 3, 0),
+            ("view per lane, 2 copies a wave", 1, 5),
+            ("one loop per node, 2 copies a wave", 2, 5),
+            ("view per lane, 8 copies a wave", 1, 0x1f & 1),
         ];
         for &(_, mode, spread) in &cases {
             time(mode, spread);
@@ -212,7 +295,11 @@ fn bench_title_memory_reads() {
         for (name, mode, spread) in cases {
             let mut t: Vec<f64> = (0..5).map(|_| time(mode, spread)).collect();
             t.sort_by(f64::total_cmp);
-            println!("rtbench: {name}: {:.2} ms (median of 5; {STEPS} nodes a thread, {THREADS} threads)", t[2]);
+            println!(
+                "{name}: {:.2} ms (median of 5; {STEPS} nodes a thread, {THREADS} threads)",
+                t[2]
+            );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }

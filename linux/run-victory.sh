@@ -89,7 +89,8 @@ mkdir -p "$VKD3D_SHADER_CACHE_PATH"
 # Where victory keeps saves / shader cache unless victory.toml says otherwise.
 export VICTORY_DATA_DIR="${VICTORY_DATA_DIR:-$STORE/victory-data/data}"
 export VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$STORE/victory-data/cache}"
-mkdir -p "$VICTORY_DATA_DIR" "$VICTORY_CACHE_DIR"
+# (Not for a path as Windows writes it, Z:\...: a folder of that name would be made here.)
+for dir in "$VICTORY_DATA_DIR" "$VICTORY_CACHE_DIR"; do [[ "$dir" == ?:* ]] || mkdir -p "$dir"; done
 
 # Microsoft's own shader compiler (keep/ms-d3d, from the Windows SDK package on
 # nuget.org): Wine's lacks [RootSignature], ByteAddressBuffer methods and more,

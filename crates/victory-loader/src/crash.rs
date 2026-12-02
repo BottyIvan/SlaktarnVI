@@ -13,14 +13,20 @@
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
-    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadStackLimits, TerminateProcess,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -60,8 +66,11 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let text = format!(
+        "{text}
+{}",
+        title_output()
+    );
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -72,9 +81,16 @@ fn append_to_log(text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = write!(
+            f,
+            "unix time {now}, process {}\n{text}\n",
+            std::process::id()
+        );
     }
 }
 
@@ -101,13 +117,13 @@ fn title_output() -> String {
     let Ok(said) = SAID.try_lock() else {
         return String::new();
     };
-    said.iter().map(|l| format!("  title said: {l}\n")).collect()
+    said.iter()
+        .map(|l| format!("  title said: {l}\n"))
+        .collect()
 }
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
-    #[cfg(feature = "diagnostics")]
-    crate::stacks::prepare();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -118,6 +134,20 @@ pub fn report_crashes() {
     // ours and calls `report_unhandled` first.
     unsafe {
         AddVectoredExceptionHandler(0, Some(handler));
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
+pub fn end_on_crash() {
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        unsafe {
+            report_unhandled(info);
+            let code = (*(*info).ExceptionRecord).ExceptionCode as u32;
+            TerminateProcess(GetCurrentProcess(), code);
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    unsafe {
         SetUnhandledExceptionFilter(Some(filter));
     }
 }
@@ -158,7 +188,11 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 // Flags are left as they are: a Zen 3 changes none, for
                 // known counters or not (measured in user mode).
                 let known = context.Rcx as u32 <= 1;
-                let cycles = if known { std::arch::x86_64::_rdtsc() } else { 0 };
+                let cycles = if known {
+                    std::arch::x86_64::_rdtsc()
+                } else {
+                    0
+                };
                 context.Rax = cycles & 0xffff_ffff;
                 context.Rdx = cycles >> 32;
             }
@@ -344,9 +378,21 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
     }
     if (7..=0x1000 - 8).contains(&page) {
         // SAFETY: inside the page the CPU fetched the instruction from.
-        let (before, after) =
-            unsafe { (&*((at - 7) as *const [u8; 7]), &*((at + 3) as *const [u8; 5])) };
-        if let [rex @ (0x48 | 0x4c), 0x89, load, add_rex @ (0x48 | 0x49), 0x83, add, 0x40] = *before
+        let (before, after) = unsafe {
+            (
+                &*((at - 7) as *const [u8; 7]),
+                &*((at + 3) as *const [u8; 5]),
+            )
+        };
+        if let [
+            rex @ (0x48 | 0x4c),
+            0x89,
+            load,
+            add_rex @ (0x48 | 0x49),
+            0x83,
+            add,
+            0x40,
+        ] = *before
             && let [cmp @ .., 0x72, 0xf1] = after
             && let Some((a, b)) = compare_registers(cmp)
             && load & 0xc7 == 0xc0
@@ -366,8 +412,7 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
                 context.Rax = next;
                 *gpr(context, a) = next.wrapping_add(0x40);
             }
-            context.EFlags =
-                context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
+            context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
             context.Rip += 8;
             return true;
         }
@@ -382,7 +427,10 @@ fn compare_registers(code: &[u8]) -> Option<(u8, u8)> {
     let &[rex @ 0x48..=0x4f, 0x39, modrm] = code else {
         return None;
     };
-    (modrm >> 6 == 3).then_some((modrm & 7 | (rex & 1) << 3, (modrm >> 3) & 7 | (rex & 4) << 1))
+    (modrm >> 6 == 3).then_some((
+        modrm & 7 | (rex & 1) << 3,
+        (modrm >> 3) & 7 | (rex & 4) << 1,
+    ))
 }
 
 /// The general register numbered `n` as instructions encode it.
@@ -444,12 +492,20 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         ((b(at + 3), b(at + 4)), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
+        let f = if prefix == 0x66 {
+            xmm[src].Low
+        } else {
+            xmm[src].High as u64
+        };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
-    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
     if prefix == 0x66 {
         // extrq: register form takes its fields from src, works on dst.
         if immediate && (modrm >> 3) & 7 != 0 {
@@ -494,16 +550,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
-    // Every other thread's stack too, once: a title that ends itself (a hang
-    // watchdog writing to address 0) names only its watchdog here, not the
-    // thread that stopped (builds with diagnostics, as the stack dump).
-    #[cfg(feature = "diagnostics")]
-    {
-        // SAFETY: as above.
-        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode } as u32;
-        // (What is to be saved of the crash, above, is on disk by now.)
-        crate::stacks::dump_or_end(code);
-    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -541,8 +587,7 @@ unsafe fn thrown(p: &[usize]) -> String {
         let types = p[3] + rva(p[2] + 12);
         let name = |i: usize| {
             let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
+            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char).to_string_lossy()
         };
         let first = name(0);
         let value = match &*first {
@@ -666,30 +711,6 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    unwind_steps(context, low, high, frames, &mut |step| {
-        step();
-        true
-    });
-}
-
-/// [`unwind_into`] with each step of the system's unwinder run in a guarded
-/// call (`crate::guarded`): for other threads' stacks, where Wine's unwinder
-/// can fault on a suspended thread's frames. A step that faults ends the
-/// walk; the frames found so far stay.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn unwind_into_guarded(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    unwind_steps(context, low, high, frames, &mut |step| crate::guarded::guarded(step));
-}
-
-/// The walk; `run` runs a step of the system's unwinder and says whether it
-/// came back.
-fn unwind_steps(
-    context: CONTEXT,
-    low: usize,
-    high: usize,
-    frames: &mut Vec<u64>,
-    run: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
-) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -702,55 +723,29 @@ fn unwind_steps(
         if rsp < low || rsp + 8 > high {
             break;
         }
-        // Only addresses in a loaded module are looked up: under Wine a
-        // suspended thread's walk reaches addresses of Wine's own Unix side
-        // or garbage, and Wine's lookup of such an address faulted inside
-        // ntdll (the first stack dump of a run ended the process, 2026-11-26).
-        // Where the walk leaves the modules it stops.
-        if frames.len() > 1 && !in_module(context.Rip as usize) {
-            break;
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            // SAFETY: `rsp` is inside this thread's stack.
+            context.Rip = unsafe { (rsp as *const u64).read() };
+            context.Rsp += 8;
+        } else {
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is our copy.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    context.Rip,
+                    entry,
+                    context,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                )
+            };
         }
-        // One step on a copy: a step that faults (in a guarded run) leaves
-        // the context as it was, and the walk ends.
-        let mut next = Aligned16(*context);
-        let mut off_stack = false;
-        let came_back = run(&mut || {
-            let next = &mut next.0;
-            let mut image = 0;
-            // SAFETY: looks up the function table entry covering `Rip`, if any.
-            let entry = unsafe { RtlLookupFunctionEntry(next.Rip, &mut image, null_mut()) };
-            if entry.is_null() {
-                // SAFETY: `rsp` is inside this thread's stack.
-                next.Rip = unsafe { (rsp as *const u64).read() };
-                next.Rsp += 8;
-            } else {
-                // The unwinder reads through the frame register: one off the stack
-                // (a thread caught in a prologue) faulted inside Wine's at address 0
-                // (PR #375). The walk stops there.
-                if !frame_register_on_stack(image, entry, next, low, high) {
-                    off_stack = true;
-                    return;
-                }
-                let (mut data, mut frame) = (null_mut(), 0);
-                // SAFETY: `entry` belongs to `image`; the context is our copy.
-                unsafe {
-                    RtlVirtualUnwind(
-                        UNW_FLAG_NHANDLER,
-                        image,
-                        next.Rip,
-                        entry,
-                        next,
-                        &mut data,
-                        &mut frame,
-                        null_mut(),
-                    )
-                };
-            }
-        });
-        if !came_back || off_stack {
-            break;
-        }
-        *context = next.0;
         if context.Rip == 0 {
             break;
         }
@@ -758,102 +753,30 @@ fn unwind_steps(
     }
 }
 
-/// The base of the image mapped at `address`, if it lies in one. Asked of the
-/// memory, not of the loader: no lock of the loader's is waited for, which a
-/// stuck thread may hold.
-fn image_at(address: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: reads the address space's bookkeeping, not `address` itself.
-    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    (n != 0 && info.State == MEM_COMMIT && info.Type == MEM_IMAGE).then_some(info.AllocationBase as usize)
-}
-
-/// Whether `address` lies in a loaded module.
-fn in_module(address: usize) -> bool {
-    image_at(address).is_some()
-}
-
-/// Whether the frame register that `entry`'s unwind info names, if any,
-/// points into the stack `low..high`.
-fn frame_register_on_stack(
-    image: u64,
-    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
-    context: &CONTEXT,
-    low: usize,
-    high: usize,
-) -> bool {
-    // SAFETY: an entry of `image`'s function table; its unwind info lies in
-    // the image, with the frame register in the low 4 bits of byte 3.
-    let register = unsafe { *((image as usize + (*entry).Anonymous.UnwindData as usize + 3) as *const u8) } & 0xf;
-    let c = context;
-    let registers = [
-        c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15,
-    ];
-    register == 0 || (low..high).contains(&(registers[usize::from(register)] as usize))
-}
-
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
-    let mut name = String::new();
-    let _ = locate_into(&mut name, address);
-    name
+    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
-/// [`locate`] into `out`: no lock, nothing allocated here.
-pub(crate) fn locate_into(out: &mut dyn std::fmt::Write, address: usize) -> std::fmt::Result {
-    let mut path = [0u16; 520];
-    let Some((base, name)) = image_at(address).and_then(|base| Some((base, image_name(base, &mut path)?))) else {
-        return write!(out, "{address:#x}");
-    };
-    for c in char::decode_utf16(name.iter().copied()) {
-        out.write_char(c.unwrap_or('?'))?;
-    }
-    write!(out, "+{:#x}", address - base)
-}
-
-/// The file name (no folders) of the image mapped at `base`, in `path`.
-fn image_name(base: usize, path: &mut [u16; 520]) -> Option<&[u16]> {
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQueryVirtualMemory(
-            process: windows_sys::Win32::Foundation::HANDLE,
-            at: usize,
-            class: i32,
-            out: *mut u16,
-            length: usize,
-            written: *mut usize,
-        ) -> i32;
-    }
-    /// `MemoryMappedFilenameInformation`: a `UNICODE_STRING` (16 bytes, its
-    /// length in bytes first) and the text.
-    const FILE_NAME: i32 = 2;
-    const HEAD: usize = 8;
-    #[repr(align(8))]
-    struct Buffer([u16; 512]);
-    let mut buffer = Buffer([0; 512]);
-    let mut written = 0;
-    // SAFETY: a query about this process, into a buffer of the length given.
-    let status = unsafe {
-        NtQueryVirtualMemory(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            base,
-            FILE_NAME,
-            buffer.0.as_mut_ptr(),
-            size_of_val(&buffer.0),
-            &mut written,
+fn module_of(address: usize) -> Option<String> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: looks up the module containing `address`; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
         )
     };
-    let length = usize::from(buffer.0[0]) / 2;
-    if status < 0 || length == 0 {
+    if found == 0 {
         return None;
     }
-    let text = buffer.0.get(HEAD..HEAD + length)?;
-    let file = text.iter().rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/')).map_or(0, |i| i + 1);
-    let file = &text[file..];
-    path[..file.len()].copy_from_slice(file);
-    Some(&path[..file.len()])
+    let mut path = [0u16; 260];
+    // SAFETY: `module` is a loaded module; the buffer length is passed.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let name = path.rsplit('\\').next().unwrap_or(&path);
+    Some(format!("{name}+{:#x}", address - module as usize))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -892,7 +815,10 @@ fn memory_at(address: usize) -> String {
             _ => format!("protection {:#x}", info.Protect),
         },
     };
-    if info.Type == MEM_IMAGE { format!("{protect}, in {}", locate(address)) } else { protect }
+    match module_of(address) {
+        Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
+        _ => protect,
+    }
 }
 
 #[cfg(test)]
@@ -924,28 +850,6 @@ mod tests {
         // SAFETY: a non-null entry belongs to `image`, which the lookup wrote,
         // and `BeginAddress` is an offset into that image.
         Some(image + u64::from(unsafe { (*entry).BeginAddress }))
-    }
-
-    /// A walk that reaches an address no module holds (a return address on
-    /// the stack that is garbage, or Wine's Unix side) stops there, without
-    /// asking the system's lookup about it.
-    #[test]
-    fn a_walk_stops_where_it_leaves_the_modules() {
-        let stack = [0x1234_5678_9abc_u64, 0x10, 0x20, 0x30];
-        let low = stack.as_ptr() as usize;
-        let high = low + size_of_val(&stack);
-        // SAFETY: a zeroed CONTEXT is valid plain data.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        // An address of no module, with the stack above pointing at garbage.
-        context.Rip = 0x1000;
-        context.Rsp = low as u64;
-        let mut frames = Vec::with_capacity(MAX_FRAMES);
-        unwind_into(context, low, high, &mut frames);
-        // The first address, then the one popped from the stack, which no
-        // module holds: the walk ends there.
-        assert_eq!(frames, [0x1000, 0x1234_5678_9abc]);
-        assert!(!in_module(0x1234_5678_9abc));
-        assert!(in_module(a_walk_stops_where_it_leaves_the_modules as *const () as usize));
     }
 
     #[test]
@@ -1266,7 +1170,18 @@ mod tests {
 
     #[test]
     fn compare_sets_flags_like_the_cpu() {
-        let values = [0, 1, 0x40, 0x7f, 0x80, 0xff, 1 << 63, (1 << 63) - 1, !0, !0 - 0x40];
+        let values = [
+            0,
+            1,
+            0x40,
+            0x7f,
+            0x80,
+            0xff,
+            1 << 63,
+            (1 << 63) - 1,
+            !0,
+            !0 - 0x40,
+        ];
         for a in values {
             for b in values {
                 assert_eq!(cmp_flags(a, b), native_compare(a, b), "cmp {a:#x}, {b:#x}");
@@ -1410,10 +1325,15 @@ mod tests {
         context.Rax = start;
         context.R10 = start + 100;
         context.EFlags = 0x202 | CMP_FLAGS;
-        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
+        let code = [
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4,
+        ];
         assert!(emulate_in(&code, 0, &mut context));
         assert_eq!((context.Rip, context.Rax), (12, start + 128));
-        assert_eq!(context.EFlags, 0x202 | native_compare(start + 128, start + 100));
+        assert_eq!(
+            context.EFlags,
+            0x202 | native_compare(start + 128, start + 100)
+        );
         assert_eq!(zeroed(&mem), [true, true, false]);
         // mov rax, rdx; add rdx, 0x40; clzero; cmp rdx, r8; jb (faults at clzero,
         // after the first pass's mov and add)
@@ -1429,7 +1349,10 @@ mod tests {
             0xf1,
         ];
         assert!(emulate_in(&code, 7, &mut context));
-        assert_eq!((context.Rip, context.Rax, context.Rdx), (15, start + 128, start + 192));
+        assert_eq!(
+            (context.Rip, context.Rax, context.Rdx),
+            (15, start + 128, start + 192)
+        );
         assert_eq!(context.EFlags, native_compare(start + 192, start + 192));
         assert_eq!(zeroed(&mem), [false, true, true]);
         // cmp rax, rax is not the loop (the limit would move with rax): one
@@ -1439,7 +1362,9 @@ mod tests {
         let mut context: CONTEXT = unsafe { std::mem::zeroed() };
         context.Rax = mem.0.as_mut_ptr() as u64;
         context.EFlags = 0x202;
-        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4];
+        let code = [
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4,
+        ];
         assert!(emulate_in(&code, 0, &mut context));
         assert_eq!((context.Rip, context.EFlags), (3, 0x202));
         assert_eq!(zeroed(&mem), [true, false, false]);
@@ -1449,7 +1374,9 @@ mod tests {
         let mut context: CONTEXT = unsafe { std::mem::zeroed() };
         context.Rax = mem.0.as_mut_ptr() as u64 + 70;
         context.R10 = !0;
-        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x20, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
+        let code = [
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x20, 0x4c, 0x39, 0xd0, 0x72, 0xf4,
+        ];
         assert!(emulate_in(&code, 0, &mut context));
         assert_eq!(context.Rip, 3);
         assert_eq!(zeroed(&mem), [false, true, false]);

@@ -10,8 +10,8 @@
 //! Drawn as the numbers' panel is (`super::panel`): the box lies in a buffer
 //! in the card's memory, made anew only when what it says or its size
 //! changes (1.2 to 1.7 ms for a full one at 1440 lines, measured), and a
-//! frame that shows it copies it onto the swap chain's buffer, and with frame
-//! generation onto the title's UI layer. Hidden, a frame costs one look at a
+//! frame that shows it copies it onto the swap chain's buffer, or with frame
+//! generation onto the interface plane its proxy composes. Hidden, a frame costs one look at a
 //! flag. It is in every build, the panel only in those
 //! with diagnostics.
 
@@ -498,15 +498,12 @@ pub(super) struct Boxes {
     /// frame.
     said: Option<(Arc<Text>, Form, Instant)>,
     back: Spot,
-    /// For the title's UI layer under frame generation, where its format is
-    /// not the swap chain's.
-    over: Spot,
 }
 
 impl Boxes {
     /// Records the copy of the box, if it is shown, onto `back`, a buffer of
-    /// the swap chain of that size and format in the state to be copied into,
-    /// and onto the title's UI layer, as the panel's (`super::panel`).
+    /// the swap chain (or the interface plane frame generation's proxy
+    /// composes) of that size and format in the state to be copied into.
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
         if GUIDE.maybe.load(Ordering::Acquire) {
             self.draw_of(&GUIDE, host, list, back, size, format, Instant::now());
@@ -557,36 +554,30 @@ impl Boxes {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let of = For { size, format, form, version: text.version };
-        let copies = self.back.onto(&text, host, list, back, of, now);
-        copies + self.draw_over(&text, host, list, of, now)
-    }
-
-    /// Onto the title's UI layer, if one waits for this present. (Where no
-    /// present takes it, it is left for a later one with the title's UI in
-    /// it and the box over that: as old as each other, and gone with the next
-    /// copy.)
-    fn draw_over(&mut self, text: &Text, host: &Host, list: &HostList, of: For, now: Instant) -> u32 {
-        let Some((layer, read)) = crate::framegen::ui_layer_ahead([of.size.0, of.size.1]) else { return 0 };
-        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let spot = if of.format == format { &mut self.back } else { &mut self.over };
-        // SAFETY: an open list; the layer is live and in `read` between
-        // the lists that use it.
-        unsafe { list.list.ResourceBarrier(&[transition(&layer, read, D3D12_RESOURCE_STATE_COPY_DEST)]) };
-        let copies = spot.onto(text, host, list, &layer, For { format, ..of }, now);
-        // SAFETY: as above.
-        unsafe { list.list.ResourceBarrier(&[transition(&layer, D3D12_RESOURCE_STATE_COPY_DEST, read)]) };
-        list.keep(&layer);
-        copies
+        self.back.onto(&text, host, list, back, of, now)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::alone::tests::card;
     use super::super::dots::{GLYPH, glyph};
     use super::*;
 
     const COLUMN_GAP: &str = "  ";
+
+    /// The card, for tests that mean nothing without it.
+    fn card() -> Option<&'static Host> {
+        let host = super::super::host();
+        let wanted = std::env::var_os("VICTORY_TEST_ANY_ADAPTER").is_some_and(|v| v == "1");
+        assert!(host.is_some() || !wanted, "no host device: the test would check nothing");
+        host
+    }
+
+    /// One card test of the guide at a time.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Set: the watched key was pressed.
     pub(super) static F1: AtomicBool = AtomicBool::new(false);
@@ -849,7 +840,7 @@ mod tests {
     fn the_guide_is_drawn_on_the_card() {
         let Some(host) = card() else { return };
         // (What waits for the UI layer is one for all tests.)
-        let _alone = crate::framegen::tests::alone();
+        let _alone = alone();
         for size in [(1280, 720), (1920, 1080), (2560, 1440)] {
             walk(host, size, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap_or_else(|e| panic!("{size:?}: {e}"));
         }
@@ -880,7 +871,7 @@ mod tests {
     fn planted_mistakes_are_found_on_the_card() {
         let Some(host) = card() else { return };
         // (What waits for the UI layer is one for all tests.)
-        let _alone = crate::framegen::tests::alone();
+        let _alone = alone();
         for plant in [Plant::Stale, Plant::Hidden, Plant::Corner, Plant::Shifted] {
             PLANTED.set(Some(plant));
             let found = walk(host, (1920, 1080), DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -895,7 +886,7 @@ mod tests {
     fn keys_are_the_brightest_on_the_card() {
         let Some(host) = card() else { return };
         // (What waits for the UI layer is one for all tests.)
-        let _alone = crate::framegen::tests::alone();
+        let _alone = alone();
         let guide = Guide::new();
         let now = Instant::now();
         guide.set("T", &[entry("I", "I", "I")], true);
@@ -1037,7 +1028,7 @@ mod tests {
     fn a_box_that_was_not_made_comes_later_on_the_card() {
         let Some(host) = card() else { return };
         // (What waits for the UI layer is one for all tests.)
-        let _alone = crate::framegen::tests::alone();
+        let _alone = alone();
         let (guide, size, now) = (Guide::new(), (1280, 720), Instant::now());
         let mut boxes = Boxes::default();
         guide.set("T", &some_rows(), false);
@@ -1057,7 +1048,7 @@ mod tests {
         use windows::core::w;
         let Some(host) = card() else { return };
         // (What waits for the UI layer is one for all tests.)
-        let _alone = crate::framegen::tests::alone();
+        let _alone = alone();
         let (size, format) = ((1280, 720), DXGI_FORMAT_R8G8B8A8_UNORM);
         // SAFETY: a plain window of a class of the system's, not shown.
         let window = unsafe {
@@ -1110,66 +1101,5 @@ mod tests {
         *host.presenter.lock().unwrap() = None;
         // SAFETY: the window made above, on this thread; its swap chain is gone.
         unsafe { DestroyWindow(window) }.expect("destroyed");
-    }
-
-    /// Under frame generation the box is on the title's UI layer too, and
-    /// both always say the same.
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn the_guide_is_on_the_ui_layer_on_the_card() {
-        use crate::framegen::tests as fg;
-        let Some(host) = card() else { return };
-        let _alone = fg::alone();
-        let size = (1280, 720);
-        let layer_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        for format in [layer_format, DXGI_FORMAT_B8G8R8A8_UNORM] {
-            fg::no_ui_layer();
-            let (guide, mut boxes, mut now) = (Guide::new(), Boxes::default(), Instant::now());
-            // The copies, and what is on the picture and the layer.
-            let mut frame = |now: Instant, with_layer: bool| {
-                let list = host.new_list().expect("a host list");
-                let (back, before) = picture(host, &list, size, format);
-                let (layer, read) = if with_layer {
-                    let (ui, _) = picture(host, &list, size, layer_format);
-                    // SAFETY: an open list and a live texture.
-                    unsafe { list.list.ResourceBarrier(&[transition(&ui, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
-                    // (The list has not run when this goes out of scope.)
-                    list.keep(&ui);
-                    fg::keep_as_ui_layer(&host.device, &list, &ui, [size.0, size.1]);
-                    crate::framegen::ui_layer_ahead([size.0, size.1]).expect("a layer waits")
-                } else {
-                    (back.clone(), D3D12_RESOURCE_STATE_COPY_DEST)
-                };
-                let copies = boxes.draw_of(&guide, host, &list, &back, size, format, now);
-                let read = [
-                    copied_back(host, &list, &back, D3D12_RESOURCE_STATE_COPY_DEST, size, format),
-                    copied_back(host, &list, &layer, read, size, layer_format),
-                ];
-                run(host, &list);
-                list.reset();
-                if with_layer {
-                    fg::no_ui_layer();
-                }
-                let say = |b: &ID3D12Resource| seen(&pixels(b, size), &before, (size.0 as usize, size.1 as usize)).map(|s| s.lines);
-                (copies, say(&read[0]), say(&read[1]))
-            };
-            assert_eq!(frame(now, true), (0, None, None));
-            let (old, new) = (some_rows(), many(9));
-            let (old_lines, new_lines) = (Some(lines("ON FOOT", &old)), Some(lines("IN A CAR", &new)));
-            guide.set("On foot", &old, false);
-            guide.press(now);
-            assert_eq!(frame(now, true), (2, old_lines.clone(), old_lines.clone()));
-            // Text changes while no layer waits for some frames, and one does
-            // again a moment later.
-            guide.set("In a car", &new, false);
-            now += AGAIN / 2;
-            assert_eq!(frame(now, false), (1, old_lines.clone(), old_lines.clone()));
-            assert_eq!(frame(now, true), (2, old_lines.clone(), old_lines));
-            now += AGAIN / 2;
-            assert_eq!(frame(now, false), (1, new_lines.clone(), new_lines.clone()));
-            assert_eq!(frame(now, true), (2, new_lines.clone(), new_lines));
-            guide.press(now);
-            assert_eq!(frame(now, true), (0, None, None));
-        }
     }
 }

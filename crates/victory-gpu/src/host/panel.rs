@@ -46,7 +46,12 @@ fn asked() -> bool {
 
 fn compact() -> bool {
     static COMPACT: OnceLock<bool> = OnceLock::new();
-    *COMPACT.get_or_init(|| std::env::var_os("VICTORY_PANEL_STYLE").is_some_and(|v| v == "compact"))
+    // (`VICTORY_PANEL=compact` too, as the launcher asks for it.)
+    *COMPACT.get_or_init(|| {
+        ["VICTORY_PANEL_STYLE", "VICTORY_PANEL"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| v == "compact"))
+    })
 }
 
 /// Whether it is shown now.
@@ -273,7 +278,7 @@ const COUNTERS: usize = 12;
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
+        use super::{CARD_CLOCK_US, PREPARING};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -281,13 +286,15 @@ impl Counters {
             get(&CARD_CLOCK_US[1]),
             get(&CARD_CLOCK_US[2]),
             get(&PREPARING[3]),
-            get(&COPY_BACK[0]),
-            get(&COPY_BACK[1]),
+            // (No copies back of title memory on this base.)
+            0,
+            0,
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
             0,
             crate::draw::drawn(),
-            crate::framegen::shown_total(),
+            // (Frames shown: [`shown_fps`].)
+            0,
         ])
     }
 
@@ -395,17 +402,27 @@ fn pc_memory() -> (u64, u64) {
     (m.ullTotalPhys.saturating_sub(m.ullAvailPhys), m.ullTotalPhys)
 }
 
+/// This process's working set and committed bytes.
+fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
 /// The rows. `c`: [`Counters`] per frame, `ms` a real frame's time; `rates`
 /// the last 30 s (high, low, mean) of the rate shown, `busy` the processors'
 /// share. Only the rate on the screen is shown (with frame generation's
 /// frames, where it runs): the log has the real one beside it, as before.
 fn text(c: &[f64; COUNTERS], ms: f64, rates: [(f64, f64, f64); 2], busy: f64, host: &Host) -> Vec<Row> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = super::process_memory();
+    let (_, private) = process_memory();
     let [budget, used, ..] = host.video_memory().unwrap_or_default();
     let (pc_used, pc_all) = pc_memory();
     let idle = (c[1] / 1e3).min(ms);
-    let shown = final_fps(c[11], ms);
+    let shown = shown_fps(ms);
     let pair = |name: &str, value: String| Row::Pair(name.to_owned(), value);
     let mut rows = vec![
         Row::Head(format!("{:.0}", 1e3 / ms.max(0.001)), format!("{shown:.0}")),
@@ -430,14 +447,6 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: [(f64, f64, f64); 2], busy: f64, ho
     {
         *last = with_keys(last, layout);
     }
-    // With switches that change in the run (`VICTORY_AB`): which are on now,
-    // on the last line, for whoever watches the picture.
-    #[cfg(feature = "diagnostics")]
-    if let Some(ab) = crate::ab::shown()
-        && let Some(last) = rows.last_mut()
-    {
-        *last = Row::Note(ab);
-    }
     rows
 }
 
@@ -448,9 +457,10 @@ const DISPLAYED: &str = "DISPLAYED";
 /// The upscaler, short: the host's FidelityFX by its version and the
 /// render scale's preset ("FSR 4.1 QUALITY"), or the title's own.
 fn upscaler() -> String {
-    let Some((provider, scale)) = crate::external::upscaler() else {
+    let Some((provider, render, output)) = crate::external::host_upscaler() else {
         return "THE TITLES OWN".into();
     };
+    let scale = f64::from(render[1]) / f64::from(output[1].max(1));
     // "4.1.1 *": major and minor.
     let version: String = provider.split(['.', ' ']).filter(|p| !p.is_empty()).take(2).collect::<Vec<_>>().join(".");
     format!("FSR {version} {}", preset(Some(scale)))
@@ -470,9 +480,10 @@ fn preset(scale: Option<f64>) -> String {
 
 /// The frame rate on the screen: `shown` frames a real frame of `ms` (with
 /// frame generation's), or the real one without them.
-fn final_fps(shown: f64, ms: f64) -> f64 {
-    let shown = if shown > 0.0 { shown } else { 1.0 };
-    shown * 1e3 / ms.max(0.001)
+/// Pictures shown a second: with frame generation generating, its rate of
+/// real and generated; else the real rate (a real frame's `ms`).
+fn shown_fps(ms: f64) -> f64 {
+    crate::framegen::shown_rate().map_or(1e3 / ms.max(0.001), f64::from)
 }
 
 /// The buffers of a box that size and format.
@@ -534,10 +545,6 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
-    /// For the title's UI layer under frame generation.
-    over: Option<Buffers>,
-    over_failed: bool,
-    over_changed: bool,
 }
 
 impl Panel {
@@ -555,25 +562,12 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
-            over: None,
-            over_failed: false,
-            over_changed: false,
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        // F4 (with `VICTORY_CAPTURE`): the next frame saved and listed, as
-        // `VICTORY_CAPTURE_FRAMES` would (its targets too, with
-        // `VICTORY_DUMP_TARGETS`): what is on the screen when it is seen.
-        #[cfg(feature = "diagnostics")]
-        {
-            static F4: AtomicBool = AtomicBool::new(false);
-            if key_pressed(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4, &F4) {
-                crate::capture::ask(crate::queue::presented() + 2);
-            }
-        }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
@@ -600,25 +594,24 @@ impl Panel {
         self.before = counters;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         self.compact_lines = [format!("FPS {:.1}", 1e3 / ms.max(0.001)), format!("MS {ms:.1}")];
-        let rates = [self.rates[0].note(1e3 / ms.max(0.001)), self.rates[1].note(final_fps(c[11], ms))];
+        let rates = [self.rates[0].note(1e3 / ms.max(0.001)), self.rates[1].note(shown_fps(ms))];
         let busy = processors_busy(&mut self.busy);
         self.lines = text(&c, ms, rates, busy, host);
         self.changed = true;
-        self.over_changed = true;
         (self.since, self.frames) = (now, 0);
     }
 
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into. With frame
-    /// generation the title's UI layer is laid over every frame shown, after
-    /// this (its black bars in a cutscene hid the top of the box): then the
-    /// box goes onto that layer too.
+    /// that size and format in the state to be copied into (with frame
+    /// generation's interface plane, the host gives that plane: the box goes
+    /// on it). `_frame`: the title's frame, beside the window with black bars.
     pub(super) fn draw(
         &mut self,
         host: &Host,
         list: &HostList,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        _frame: (u32, u32),
         format: DXGI_FORMAT,
     ) {
         if !shown().load(Ordering::Relaxed) || self.lines.is_empty() {
@@ -630,18 +623,6 @@ impl Panel {
         let changed = std::mem::take(&mut self.changed);
         if !self.failed {
             self.failed = !Self::onto(&mut self.buffers, &self.lines, &self.compact_lines, changed, host, list, back, (width, height), format);
-        }
-        if !self.over_failed
-            && let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height])
-        {
-            // SAFETY: an open list; the layer is live and in `read` between
-            // the lists that use it.
-            unsafe { list.list.ResourceBarrier(&[transition(&layer, read, D3D12_RESOURCE_STATE_COPY_DEST)]) };
-            self.over_failed =
-                !Self::onto(&mut self.over, &self.lines, &self.compact_lines, std::mem::take(&mut self.over_changed), host, list, &layer, (width, height), DXGI_FORMAT_R8G8B8A8_UNORM);
-            // SAFETY: as above.
-            unsafe { list.list.ResourceBarrier(&[transition(&layer, D3D12_RESOURCE_STATE_COPY_DEST, read)]) };
-            list.keep(&layer);
         }
     }
 
@@ -884,9 +865,8 @@ mod tests {
     }
 
     #[test]
-    fn the_final_rate_counts_the_generated_frames() {
-        assert_eq!(final_fps(2.0, 40.0), 50.0);
-        assert_eq!(final_fps(0.0, 40.0), 25.0);
+    fn without_frame_generation_the_shown_rate_is_the_real_one() {
+        assert_eq!(shown_fps(40.0), 25.0);
     }
 
     #[test]

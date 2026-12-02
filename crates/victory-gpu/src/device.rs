@@ -101,7 +101,7 @@ pub const CHECKED_VERSION: u32 = 0x0002_0004;
 const HIGHEST_FEATURE_LEVEL: u32 = 0xc200;
 
 #[repr(C)]
-pub struct Device {
+pub(crate) struct Device {
     object: Object,
     /// GPU address of a null constant buffer; none yet.
     null_constant_buffer: u64,
@@ -268,27 +268,17 @@ extern "system" fn check_feature_support(
     data: *mut c_void,
     size: u32,
 ) -> HRESULT {
-    feature_support(feature, data, size, crate::external::host_fidelityfx_enabled())
-}
-
-fn feature_support(feature: u32, data: *mut c_void, size: u32, host_fidelityfx: bool) -> HRESULT {
     const OPTIONS_QUERY: u32 = 0;
     const ARCHITECTURE: u32 = 1;
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
-    const SHADER_MODEL: u32 = 7;
-    const OPTIONS1: u32 = 8;
-    const OPTIONS4: u32 = 23;
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
-        SHADER_MODEL if host_fidelityfx => 4,
-        OPTIONS1 if host_fidelityfx => 24,
-        OPTIONS4 if host_fidelityfx => 12,
         _ => {
             tracing::warn!(feature, size, "device feature query not implemented");
             return E_NOTIMPL;
@@ -330,27 +320,6 @@ fn feature_support(feature: u32, data: *mut c_void, size: u32, host_fidelityfx: 
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
             S_OK
         }
-        SHADER_MODEL => {
-            // SAFETY: checked size and non-null.
-            let q = unsafe { &mut *data.cast::<u32>() };
-            // The highest asked for, up to 6.6 (the AMD upscaler asks).
-            *q = (*q).min(0x66);
-            S_OK
-        }
-        OPTIONS1 => {
-            let lanes = crate::console::current().compute_units() * 64;
-            // SAFETY: checked size and non-null.
-            unsafe {
-                data.cast::<[u32; 6]>()
-                    .write_unaligned([1, 32, 64, lanes, 1, 1])
-            };
-            S_OK
-        }
-        OPTIONS4 => {
-            // SAFETY: checked size and non-null. Native 16-bit shader operations.
-            unsafe { data.cast::<[u32; 3]>().write_unaligned([0, 0, 1]) };
-            S_OK
-        }
         _ => feature_levels(data),
     }
 }
@@ -377,62 +346,6 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// `VICTORY_UNKNOWN_PIPELINE_DIR=<folder>`: every call of the two pipeline
-/// methods not implemented ([`unknown_pipeline`]) writes there what it was
-/// given, so that their descriptions can be worked out: `<slot>-<call>.txt`
-/// with the description's 32 words, and `<slot>-<call>-<word>.bin` with the
-/// bytes each (address, length) pair in it points at, and the first word's
-/// object (1 KiB). Read through the kernel: nothing is assumed mapped.
-#[cfg(windows)]
-fn dump_unknown_pipeline(slot: usize, call: u32, desc: usize) {
-    use std::io::Write;
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let Some(dir) = DIR.get_or_init(|| {
-        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_UNKNOWN_PIPELINE_DIR")?);
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(dir)
-    }) else {
-        return;
-    };
-    let bytes = |at: usize, len: usize| -> Option<Vec<u8>> {
-        let mut out = vec![0u8; len];
-        (at != 0 && crate::host::read_into(at as *const u8, &mut out)).then_some(out)
-    };
-    let Some(raw) = bytes(desc, 256) else { return };
-    let words: Vec<u64> = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
-    let name = format!("{slot:x}-{call}");
-    if let Ok(mut f) = std::fs::File::create(dir.join(format!("{name}.txt"))) {
-        for (i, w) in words.iter().enumerate() {
-            let _ = writeln!(f, "{i:2} {w:#018x}");
-        }
-    }
-    let write = |tag: String, at: usize, len: usize| {
-        if let Some(b) = bytes(at, len) {
-            let _ = std::fs::write(dir.join(format!("{name}-{tag}.bin")), b);
-        }
-    };
-    write("object".into(), words[0] as usize, 1024);
-    // (address, length) pairs: an address above 64 KiB followed by a length
-    // below 64 KiB.
-    for i in 0..words.len() - 1 {
-        let (at, len) = (words[i], words[i + 1]);
-        if at > 0x1_0000 && len > 0 && len < 0x1_0000 {
-            write(format!("{i:02}"), at as usize, len as usize);
-        }
-    }
-}
-
-/// Device method 0x218: compute pipelines from the console compiler's
-/// pieces ([`pipeline::create_compute_fspx`]) with `VICTORY_FSPX_PIPELINES=1`,
-/// else refused as before.
-extern "system" fn compute_fspx(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
-    if pipeline::fspx_pipelines() {
-        pipeline::create_compute_fspx(this, desc.cast(), iid, out)
-    } else {
-        unknown_pipeline::<0x218>(this, desc, iid, out)
-    }
-}
-
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
@@ -456,8 +369,6 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    #[cfg(windows)]
-    dump_unknown_pipeline(SLOT, calls, desc as usize);
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
@@ -466,7 +377,9 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             let mut bytes = [0u8; 128];
             (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
                 bytes
-                    .as_chunks::<8>().0.iter()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
                     .collect()
             })
@@ -474,9 +387,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let first = description.as_ref().and_then(|w| words(w[0] as usize));
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -485,7 +396,383 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO_DUMP") {
+        dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
+    }
+    #[cfg(windows)]
+    if SLOT == 0x1c8
+        && native_graphics_probe()
+        && let Some(key) = native_graphics_key(desc as usize)
+        && native_graphics_listed(key)
+    {
+        return crate::pipeline::create_probe(key, _iid, out);
+    }
+    #[cfg(windows)]
+    if SLOT == 0x1c8
+        && native_graphics_on()
+        && let Some(key) = native_graphics_key(desc as usize)
+        && native_graphics_listed(key)
+    {
+        return native_graphics(desc as usize, key, _iid, out);
+    }
+    #[cfg(windows)]
+    if SLOT == 0x218 && native_compute_on() && calls <= native_compute_max() {
+        if let Some((a, b)) = std::env::var("VICTORY_NATIVE_COMPUTE_LOG")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+            })
+            && (a..=b).contains(&calls)
+        {
+            let mut w = [0u8; 0x30];
+            if crate::host::read_into(desc as *const u8, &mut w) {
+                let code = u64::from_le_bytes(w[0x28..0x30].try_into().unwrap_or([0; 8]));
+                tracing::info!(
+                    call = calls,
+                    code = format_args!("{code:016x}"),
+                    "P.4: 0x218 call"
+                );
+            }
+        }
+        if std::env::var_os("VICTORY_NATIVE_ROOT_LOG").is_some() {
+            let (root, code) = unsafe { (*(desc as *const usize), *(desc as *const u64).add(5)) };
+            if let Some(blob) = crate::root::blob(root as This) {
+                let (flags, params) = crate::root::blob_flags(blob).unwrap_or((u32::MAX, 0));
+                tracing::info!(
+                    flags = format_args!("{flags:#x}"),
+                    params,
+                    "P.4 root signature of program {code:016x}"
+                );
+            }
+        }
+        if native_compute_skipped(desc as usize) {
+            return E_NOTIMPL;
+        }
+        if let Some(container) = native_compute(desc as usize) {
+            let translates =
+                std::panic::catch_unwind(|| victory_shader::emit::translate(&container).is_ok());
+            if !matches!(translates, Ok(true)) {
+                NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
+                return E_NOTIMPL;
+            }
+            let hr = crate::pipeline::create_compute_from(&container, _iid, out);
+            if hr >= 0 && !out.is_null() && std::env::var_os("VICTORY_NATIVE_DESC_TRACE").is_some()
+            {
+                let code = unsafe { *(desc as *const u64).add(5) };
+                tracing::info!(
+                    pipeline = format_args!("{:#x}", unsafe { *out } as usize),
+                    "P.4 made program {code:016x}"
+                );
+            }
+            NATIVE_COMPUTE[usize::from(hr < 0)].fetch_add(1, Ordering::Relaxed);
+            if NATIVE_COMPUTE[0].load(Ordering::Relaxed) == 1 && hr >= 0 {
+                tracing::info!(
+                    "P.4: a 0x218 compute pipeline made from its pieces (VICTORY_NATIVE_COMPUTE)"
+                );
+            }
+            return hr;
+        }
+        NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
+    }
     E_NOTIMPL
+}
+
+pub(crate) static NATIVE_COMPUTE: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+fn native_compute_max() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_COMPUTE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u32::MAX)
+    })
+}
+
+#[cfg(windows)]
+fn native_compute_skipped(desc: usize) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_COMPUTE_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+            .collect()
+    });
+    static ONLY: std::sync::OnceLock<Option<(Vec<u64>, Vec<u32>)>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_NATIVE_COMPUTE_ONLY")?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let (mut codes, mut hashes) = (Vec::new(), Vec::new());
+        for line in text.lines().map(str::trim) {
+            if let Some(h) = line.strip_prefix("h:") {
+                hashes.extend(u32::from_str_radix(h.trim(), 16).ok());
+            } else {
+                codes.extend(u64::from_str_radix(line.trim_start_matches("0x"), 16).ok());
+            }
+        }
+        Some((codes, hashes))
+    });
+    if skip.is_empty() && only.is_none() {
+        return false;
+    }
+    let mut w = [0u8; 0x30];
+    if !crate::host::read_into(desc as *const u8, &mut w) {
+        return true;
+    }
+    let code = u64::from_le_bytes(w[0x28..0x30].try_into().unwrap_or([0; 8]));
+    if skip.contains(&code) {
+        return true;
+    }
+    let Some((codes, hashes)) = only.as_ref() else {
+        return false;
+    };
+    if codes.contains(&code) {
+        return false;
+    }
+    if !hashes.is_empty() {
+        let at = u64::from_le_bytes(w[0x18..0x20].try_into().unwrap_or([0; 8]));
+        let mut h = [0u8; 4];
+        if at != 0
+            && crate::host::read_into(at as *const u8, &mut h)
+            && hashes.contains(&u32::from_le_bytes(h))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn native_graphics_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "1"))
+}
+
+pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+#[cfg(windows)]
+fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
+    use std::sync::atomic::Ordering;
+    use victory_shader::native::GraphicsPieces;
+    let without = || {
+        NATIVE_GRAPHICS[2].fetch_add(1, Ordering::Relaxed);
+        E_NOTIMPL
+    };
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
+            .then_some(b)
+    };
+    let Some(d) = read(desc, 0x88) else {
+        return without();
+    };
+    let w =
+        |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
+    let Some(header) = read(w(1), w(2)) else {
+        return without();
+    };
+    let stage = |i: usize| Some((read(w(i), w(i + 1))?, read(w(i + 2), w(i + 3))?));
+    let (ps, vs, prim) = (stage(5), stage(9), stage(13));
+    fn view(s: &Option<(Vec<u8>, Vec<u8>)>) -> Option<GraphicsPieces<'_>> {
+        s.as_ref().map(|(code, meta)| GraphicsPieces { code, meta })
+    }
+    let flags = crate::root::blob(w(0) as This)
+        .and_then(crate::root::blob_flags)
+        .map(|(f, _)| f);
+    let Ok((vertex, pixel)) =
+        victory_shader::native::graphics_stages(&header, flags, view(&ps), view(&vs), view(&prim))
+    else {
+        return without();
+    };
+    let Ok(state) = victory_shader::native::render_state(&header, prim.is_some()) else {
+        return without();
+    };
+    let Ok(vs) = victory_shader::emit::graphics_container(&vertex) else {
+        return without();
+    };
+    let ps = match pixel.as_ref().map(victory_shader::emit::graphics_container) {
+        Some(Err(_)) => return without(),
+        Some(Ok(c)) => Some(c),
+        None => None,
+    };
+    let hr = crate::pipeline::create_native_graphics(key, &vs, ps.as_deref(), state, iid, out);
+    if hr < 0 {
+        return without();
+    }
+    hr
+}
+
+fn native_graphics_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "probe"))
+}
+
+#[cfg(windows)]
+fn native_graphics_key(desc: usize) -> Option<u64> {
+    let mut d = [0u8; 0x70];
+    if !crate::host::read_into(desc as *const u8, &mut d) {
+        return None;
+    }
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    Some(if w(5) == 0 && w(9) == 0 {
+        w(13)
+    } else {
+        w(5) ^ (w(9) << 1)
+    })
+}
+
+#[cfg(windows)]
+fn native_graphics_listed(key: u64) -> bool {
+    static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        let text =
+            std::fs::read_to_string(std::env::var_os("VICTORY_NATIVE_GRAPHICS_ONLY")?).ok()?;
+        Some(
+            text.lines()
+                .filter_map(|l| {
+                    u64::from_str_radix(
+                        l.trim().trim_start_matches("1c8_").trim_start_matches("0x"),
+                        16,
+                    )
+                    .ok()
+                })
+                .collect(),
+        )
+    });
+    only.as_ref().is_none_or(|o| o.contains(&key))
+}
+
+fn native_compute_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn native_compute(desc: usize) -> Option<Vec<u8>> {
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
+            .then_some(b)
+    };
+    let d = read(desc, 0x48)?;
+    let w =
+        |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
+    let packet = read(w(1), w(2))?;
+    let hash = read(w(3), w(4))?;
+    let code = read(w(5), w(6))?;
+    let meta = read(w(7), w(8))?;
+    if packet.len() != 0x1c || meta.get(0..4) != Some(&0x403u32.to_le_bytes()[..]) {
+        return None;
+    }
+    let flags = crate::root::blob(w(0) as This)
+        .and_then(crate::root::blob_flags)
+        .map(|(f, _)| f.to_le_bytes());
+    let mut pieces: Vec<(u32, &[u8])> = vec![(0, &packet), (1, &hash), (6, &code), (7, &meta)];
+    if let Some(f) = &flags {
+        pieces.push((victory_shader::native::FSPX_ROOT_FLAGS, f));
+    }
+    let mut fspx = vec![0u8; 0x10 + 16 * pieces.len()];
+    let mut table = Vec::new();
+    for &(kind, bytes) in &pieces {
+        while fspx.len() % 16 != 0 {
+            fspx.push(0);
+        }
+        table.push((kind, fspx.len() as u32, bytes.len() as u32));
+        fspx.extend_from_slice(bytes);
+    }
+    let size = fspx.len() as u32;
+    fspx[0..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(pieces.len() as u32).to_le_bytes());
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    for (i, (kind, offset, len)) in table.into_iter().enumerate() {
+        let at = 0x10 + 16 * i;
+        fspx[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        fspx[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+        fspx[at + 8..at + 12].copy_from_slice(&len.to_le_bytes());
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in code.iter().chain(meta.iter()).chain(packet.iter()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let total = 0x24 + 8 + fspx.len();
+    let mut c = Vec::with_capacity(total);
+    c.extend_from_slice(b"DXBC");
+    c.extend_from_slice(&h.to_le_bytes());
+    c.extend_from_slice(&(!h).to_le_bytes());
+    c.extend_from_slice(&1u16.to_le_bytes());
+    c.extend_from_slice(&0u16.to_le_bytes());
+    c.extend_from_slice(&(total as u32).to_le_bytes());
+    c.extend_from_slice(&1u32.to_le_bytes());
+    c.extend_from_slice(&0x24u32.to_le_bytes());
+    c.extend_from_slice(b"ACCC");
+    c.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    c.extend_from_slice(&fspx);
+    Some(c)
+}
+
+#[cfg(windows)]
+fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(usize, u64)>>> = Mutex::new(None);
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (at != 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b)).then_some(b)
+    };
+    let Some(d) = read(desc, 0x100) else {
+        return;
+    };
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    let key = if slot == 0x218 {
+        w(5)
+    } else if w(5) == 0 && w(9) == 0 {
+        w(13)
+    } else {
+        w(5) ^ (w(9) << 1)
+    };
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashSet::new);
+        if seen.len() >= 16384 || !seen.insert((slot, key)) {
+            return;
+        }
+    }
+    let sub = dir.join(format!("{slot:x}_{key:016x}"));
+    let _ = std::fs::create_dir_all(&sub);
+    let _ = std::fs::write(sub.join("desc.bin"), &d);
+    if let Some(r) = read(w(0) as usize, 0x80) {
+        let _ = std::fs::write(sub.join("root.bin"), r);
+        if let Some(blob) = crate::root::blob(w(0) as This) {
+            let _ = std::fs::write(sub.join("rts0.bin"), blob);
+        }
+    }
+    let pairs: &[usize] = if slot == 0x218 {
+        &[1, 3, 5, 7]
+    } else {
+        &[1, 3, 5, 7, 9, 11, 13, 15]
+    };
+    for &i in pairs {
+        let (at, size) = (w(i) as usize, w(i + 1) as usize);
+        if at == 0 || size == 0 || size > 1 << 20 {
+            continue;
+        }
+        if let Some(b) = read(at, size) {
+            let _ = std::fs::write(sub.join(format!("w{i}_{size:x}.bin")), b);
+        }
+    }
+    if slot == 0x218 {
+        for i in [9usize, 10] {
+            if let Some(b) = read(w(i) as usize, 0x100) {
+                let _ = std::fs::write(sub.join(format!("p{i}.bin")), b);
+            }
+        }
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -541,7 +828,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = compute_fspx as *const (); // 0x218
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -686,33 +973,5 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
-    }
-
-    /// The queries the AMD upscaler's capability check makes.
-    #[test]
-    fn shader_model_and_wave_options_are_the_consoles() {
-        let check = |feature, data, size| feature_support(feature, data, size, true);
-        let mut model = 0x67u32;
-        assert_eq!(check(7, (&raw mut model).cast(), 4), S_OK);
-        assert_eq!(model, 0x66);
-        model = 0x62;
-        assert_eq!(check(7, (&raw mut model).cast(), 4), S_OK);
-        assert_eq!(model, 0x62);
-        let mut waves = [0u32; 6];
-        assert_eq!(check(8, waves.as_mut_ptr().cast(), 24), S_OK);
-        assert_eq!(waves[..3], [1, 32, 64]);
-        let mut options4 = [0u32; 3];
-        assert_eq!(check(23, options4.as_mut_ptr().cast(), 12), S_OK);
-        assert_eq!(options4[2], 1, "native 16-bit operations");
-        assert_eq!(check(8, waves.as_mut_ptr().cast(), 16), E_INVALIDARG);
-    }
-
-    #[test]
-    fn fidelityfx_feature_queries_are_off_by_default() {
-        let mut data = [0u32; 6];
-        for (feature, size) in [(7, 4), (8, 24), (23, 12)] {
-            assert_eq!(feature_support(feature, data.as_mut_ptr().cast(), size, false), E_NOTIMPL);
-        }
-        assert_eq!(data, [0; 6]);
     }
 }

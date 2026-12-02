@@ -12,82 +12,77 @@
 //! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
 //! [`signature`] command signatures, [`pipeline`] pipeline states,
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees, `external` host
-//! libraries recording into title lists. Planned:
+//! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
 #[cfg(windows)]
 mod ambient;
-#[cfg(windows)]
-mod lightprobe;
-#[cfg(windows)]
-mod texlate;
-#[cfg(windows)]
-mod texstore;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
-#[cfg(windows)]
-mod cardmem;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
 #[cfg(windows)]
 mod cores;
-pub mod descriptor;
+pub(crate) mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
-pub mod dxgi;
+pub(crate) mod dxgi;
 #[cfg(windows)]
 pub mod external;
-pub mod fence;
-pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
-mod book;
-#[cfg(windows)]
-mod blocked;
+mod faultbook;
+pub(crate) mod fence;
+pub mod frame;
 #[cfg(windows)]
 mod framegen;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod gpuvm;
 #[cfg(windows)]
 mod host;
-/// Handles the fullscreen request on the thread that owns a title window.
-#[cfg(windows)]
-pub fn fullscreen_window_message(hwnd: *mut std::ffi::c_void, message: u32, token: usize) -> bool {
-    host::fullscreen_window_message(windows::Win32::Foundation::HWND(hwnd), message, token)
-}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
-mod port;
+mod jobs;
 #[cfg(windows)]
-mod port_cbv;
+mod lightprobe;
+pub(crate) mod list;
 #[cfg(windows)]
-mod port_late;
+mod material_demand;
 #[cfg(windows)]
-pub mod port_descriptors;
-#[cfg(windows)]
-mod port_journal;
-#[cfg(windows)]
-mod land;
-pub mod list;
+mod memory;
 pub mod object;
+#[cfg(windows)]
+mod pillarbox;
+#[cfg(windows)]
 pub mod pipeline;
 #[cfg(windows)]
-mod picked;
+mod card_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
+#[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
+pub mod port_descriptors;
+#[cfg(windows)]
+mod port_heap;
+#[cfg(windows)]
+mod port_journal;
+#[cfg(windows)]
+#[cfg(windows)]
 mod primitive;
-pub mod query;
-pub mod queue;
+pub(crate) mod query;
+pub(crate) mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
@@ -95,68 +90,72 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
-mod rootstring;
-#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
-mod memory;
-#[cfg(windows)]
 mod shadow;
-#[cfg(windows)]
-mod slotcopy;
-#[cfg(windows)]
-mod tiles;
-pub mod signature;
+pub(crate) mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod spread;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod stall;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use stall::watch_stalls;
-
-/// The number of `switch` among those a `VICTORY_AB` run changes, if it is
-/// one (for switches outside this crate: read once, then [`ab_on`]).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn ab_bit(switch: &str) -> Option<u32> {
-    ab::bit(switch)
-}
-
-/// Whether the `VICTORY_AB` switch of that number is on now.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn ab_on(bit: u32) -> bool {
-    ab::on(bit)
-}
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod texback;
+#[cfg(windows)]
+mod texlate;
+#[cfg(windows)]
+#[cfg(windows)]
 mod texture;
+#[cfg(windows)]
 pub mod timeline;
 #[cfg(windows)]
-pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+mod waits;
 #[cfg(windows)]
 mod watch;
+
+mod clock;
+#[cfg(feature = "diagnostics")]
+mod probe;
 #[cfg(windows)]
-mod texback;
-// (One file for the test programs of both crates.)
-#[cfg(all(test, windows))]
-#[path = "../../victory-shader/src/test_display.rs"]
-mod test_display;
+mod records;
+#[cfg(windows)]
+pub mod um;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// `victory node-probe` (see `host::node_test`).
 #[cfg(windows)]
-pub use memory::prepare_inputs;
+pub use host::node_test::standalone as node_probe;
+
+/// What the frame is at (`copystat::phase`), for the sampling profiler.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn frame_phase() -> u32 {
+    copystat::phase()
+}
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+
+pub(crate) fn two(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
 #[cfg(windows)]
-pub use host::panel_keys;
+pub use inplace::{
+    page_shown_at, title_memory_freeing, title_memory_section, title_memory_section_gone,
+    title_memory_view,
+};
+#[cfg(windows)]
+pub use watch::{
+    Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
+    title_memory_allocated, title_memory_freed, title_memory_remapped, title_memory_remapping,
+    title_memory_unmapping, writing as kernel_will_write,
+};
 
 /// Gives the key guide its text: a box in the lower right corner of what is
 /// shown, over the title's picture. F1 shows and hides it while one of our
@@ -200,28 +199,14 @@ pub fn key_guide_menu(open: bool) {
     let _ = open;
 }
 
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
+/// The key layout in use (keyboard and mouse play): logged when it changes,
+/// and on the panel's last line.
+pub fn panel_keys(layout: &'static str) {
+    static LAST: std::sync::Mutex<Option<&str>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.replace(layout) != Some(layout) {
+        tracing::debug!(layout, "keyboard and mouse play: the key layout");
+    }
+    #[cfg(windows)]
+    host::panel_keys(layout);
 }
-
-/// What the frame is at (`copystat::phase`), for the sampling profiler.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn frame_phase() -> u32 {
-    copystat::phase()
-}
-
-/// Frames the title has begun (its frame waits that ended), for logs.
-pub fn frames_begun() -> u64 {
-    frame::current()
-}
-#[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_quiesce, title_memory_section, title_memory_section_gone, title_memory_view};
-#[cfg(windows)]
-pub use watch::{
-    view_watch, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_gpu_only, title_memory_unguarded, title_placeholder_released, title_placeholder_reserved, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
-};

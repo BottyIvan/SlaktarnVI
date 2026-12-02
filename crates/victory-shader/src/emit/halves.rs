@@ -1,23 +1,8 @@
-//! Typed buffer loads that move 16-bit halves without the d16 form: a
-//! format load of whole dwords whose result the program reads only one
-//! half of, as a half float, moves 16-bit integers, like a d16 access
-//! ([`super::super::HostShader::half_views`]).
-
 use std::collections::HashSet;
 
 use super::{Fields, Inst, Lower, Operand, Reg, Role, RootType, Source, Value};
 
 impl<'a> Lower<'a> {
-    /// Whether every use of `value`, a typed buffer load's result, reads
-    /// one 16-bit half of it as a half float: a `v_fma_mix*` source with
-    /// its `op_sel_hi` bit set, or `v_cvt_f32_f16`. A program that takes a
-    /// format load apart like that reads a 16-bit integer view on the
-    /// console (the load gives the zero-extended integer, whose bits are a
-    /// half; a float view's value it would not take apart). A use is a
-    /// read as an operand ([`crate::ir::operand_reads`]): a later write of
-    /// the register reads the value only to keep it in the lanes EXEC
-    /// leaves alone, and a phi carries it on, its own uses counting. False
-    /// without a use.
     pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
         let p = self.x.p;
         let mut used = false;
@@ -67,8 +52,6 @@ impl<'a> Lower<'a> {
         used
     }
 
-    /// Whether `inst` is a format load of whole dwords (not d16) whose
-    /// every channel is read only as halves ([`Self::read_only_as_halves`]).
     pub(super) fn format_load_read_as_halves(&self, inst: &Inst) -> bool {
         let Fields::Buffer {
             data: Some(Operand::Vector { reg, .. }),
@@ -94,13 +77,6 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// The table places ([`Self::table_place`]) every access through which
-    /// moves halves: a d16 access, or a format load read only as halves
-    /// ([`Self::format_load_read_as_halves`]). A place the program reaches
-    /// otherwise too is left out (a format load of numbers beside one of
-    /// halves, a raw or scalar load, a descriptor chosen by control flow),
-    /// and so is every place of a table the program also picks from at run
-    /// time: what the program makes of such a view is not halves alone.
     pub(super) fn places_read_as_halves(&self) -> std::collections::BTreeSet<(u8, u32)> {
         let mut halves = std::collections::BTreeSet::new();
         let mut other = std::collections::BTreeSet::new();

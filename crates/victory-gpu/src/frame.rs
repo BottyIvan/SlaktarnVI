@@ -16,9 +16,10 @@
 //! would otherwise keep to its 30 with a limiter of its own.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use crate::clock::Instant;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
@@ -36,7 +37,10 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 fn asked() -> Option<Duration> {
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
+        let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").unwrap_or_else(|_| "10".into());
+        if spec.trim() == "title" {
+            return None;
+        }
         let ms = parse_ms(&spec);
         match ms {
             Some(d) => tracing::info!(interval = ?d, "frame interval of ours in place of the title's (VICTORY_FRAME_INTERVAL_MS)"),
@@ -49,8 +53,50 @@ fn asked() -> Option<Duration> {
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
 /// number → `None`.
 fn parse_ms(spec: &str) -> Option<Duration> {
-    let ms = spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))?;
+    let ms = spec
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))?;
     Some(Duration::from_nanos((ms * 1e6).round() as u64))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static WORLD: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn scripted_world() -> Option<std::time::Duration> {
+    WORLD.get().map(std::time::Instant::elapsed)
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn scripted_present() {
+    static RANGE: std::sync::LazyLock<Option<(u64, u64)>> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_KEYS_WORLD")?;
+        let raw = std::env::var("VICTORY_KEYS_WORLD_DRAWS").ok()?;
+        let (lo, hi) = raw.split_once(':')?;
+        let limits = (lo.parse().ok()?, hi.parse().ok()?);
+        (limits.0 <= limits.1).then_some(limits)
+    });
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static MATCHES: AtomicU64 = AtomicU64::new(0);
+    let Some((min, max)) = *RANGE else { return };
+    if WORLD.get().is_none() && FRAMES.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
+        let draws = crate::draw::drawn();
+        let prior = LAST.swap(draws, Ordering::Relaxed);
+        let mean = draws.saturating_sub(prior) / 16;
+        if prior != 0 && (min..=max).contains(&mean) {
+            if MATCHES.fetch_add(1, Ordering::Relaxed) == 1 {
+                WORLD.get_or_init(|| {
+                    tracing::info!(mean, "scripted world ready");
+                    std::time::Instant::now()
+                });
+            }
+        } else {
+            MATCHES.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 struct Clock {
@@ -108,27 +154,9 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// How long ago the frame clock's current tick began; `None` before the
-/// clock runs or with no interval (no ticks).
-pub fn since_tick() -> Option<Duration> {
-    let clock = clock();
-    let c = clock.as_ref()?;
-    if c.interval.is_zero() {
-        return None;
-    }
-    let elapsed = c.start.elapsed().as_nanos();
-    Some(Duration::from_nanos((elapsed % c.interval.as_nanos().max(1)) as u64))
-}
-
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
-}
-
-/// For tests of what is done once a frame.
-#[cfg(test)]
-pub(crate) fn test_advance() {
-    FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
@@ -185,12 +213,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
-    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
-        && limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
+    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -239,8 +262,9 @@ pub(crate) extern "system" fn wait(
 /// beginnings, logged every 5 s by bands, with the pairs of a short frame
 /// next to a long one (a 16/33 alternation shows as many of them).
 mod pace {
+    use crate::clock::Instant;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Upper edges of the bands, in milliseconds (the last band is open).
     const BANDS: [f64; 6] = [12.0, 20.0, 28.0, 38.0, 55.0, 70.0];
@@ -281,7 +305,10 @@ mod pace {
         });
         if let Some(last) = s.last.replace(now) {
             let ms = (now - last).as_secs_f64() * 1e3;
-            let band = BANDS.iter().position(|&edge| ms < edge).unwrap_or(BANDS.len());
+            let band = BANDS
+                .iter()
+                .position(|&edge| ms < edge)
+                .unwrap_or(BANDS.len());
             s.bands[band] += 1;
             s.sum_ms += ms;
             s.max_ms = s.max_ms.max(ms);

@@ -7,18 +7,18 @@ use super::wire::{ALL, Barrier, Cmd, NONE, Va, slot};
 
 /// The buffer the clamped arguments of all clamp passes lie in, in lists
 /// edited by [`clamps`].
-pub const RESULTS: u32 = u32::MAX - 1;
+pub(crate) const RESULTS: u32 = u32::MAX - 1;
 /// The buffer texels are read back through (`play::pixel`).
-pub const PROBE: u32 = u32::MAX - 2;
+pub(crate) const PROBE: u32 = u32::MAX - 2;
 /// A buffer of the card's that depth goes through on the way there.
-pub const SCRATCH: u32 = u32::MAX - 3;
+pub(crate) const SCRATCH: u32 = u32::MAX - 3;
 
 const INDIRECT_ARGUMENT: i32 = 0x200;
 const UNORDERED_ACCESS: i32 = 0x8;
 const COPY_SOURCE: i32 = 0x800;
 
 /// Drops what runs a pipeline of `psos`; how many commands that were.
-pub fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
+pub(crate) fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
     let mut bound = NONE;
     let mut dropped = 0;
     let out = cmds
@@ -36,7 +36,7 @@ pub fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
 }
 
 /// Drops unordered-access barriers; how many.
-pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+pub(crate) fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     let mut dropped = 0;
     let out = cmds
         .into_iter()
@@ -55,7 +55,7 @@ pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
 
 /// Barriers only: what a list left out still does to the states of
 /// resources.
-pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
+pub(crate) fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
     cmds.into_iter()
         .filter(|c| matches!(c, Cmd::Barriers { .. }))
         .collect()
@@ -63,7 +63,7 @@ pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
 
 /// Joins the barrier calls with no work between them into one; how many
 /// calls that saved.
-pub fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+pub(crate) fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     let mut open: Option<usize> = None;
     let mut saved = 0;
@@ -160,7 +160,7 @@ fn join(have: &mut Vec<Barrier>, b: Barrier) {
 
 /// A clamp pass of ours found in a list.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Clamp {
+pub(crate) struct Clamp {
     /// The command that dispatches it.
     pub at: usize,
     /// The scratch buffer it writes the arguments to, from its start.
@@ -172,7 +172,7 @@ pub struct Clamp {
 
 /// The clamp passes of a list (`psos`: the clamp's pipelines), given places
 /// in the results from `next` on.
-pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Clamp> {
+pub(crate) fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Clamp> {
     let (mut bound, mut constants, mut to) = (NONE, [0u32; 6], None);
     let mut found = Vec::new();
     for (at, c) in cmds.iter().enumerate() {
@@ -217,7 +217,7 @@ pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Cla
 }
 
 /// The list with a copy of what each clamp wrote into the results.
-pub fn keep_clamped(cmds: Vec<Cmd>, clamps: &[Clamp]) -> anyhow::Result<Vec<Cmd>> {
+pub(crate) fn keep_clamped(cmds: Vec<Cmd>, clamps: &[Clamp]) -> anyhow::Result<Vec<Cmd>> {
     let mut out = Vec::with_capacity(cmds.len() + 3 * clamps.len());
     let mut open = None;
     let mut copied = 0;
@@ -275,7 +275,7 @@ pub fn keep_clamped(cmds: Vec<Cmd>, clamps: &[Clamp]) -> anyhow::Result<Vec<Cmd>
 
 /// The list without its clamp passes and the barriers of their scratch
 /// buffers; what they bounded is read from the results instead.
-pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
+pub(crate) fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
     let scratches: HashSet<u32> = clamps.iter().map(|c| c.scratch).collect();
     let by_at: HashMap<usize, &Clamp> = clamps.iter().map(|c| (c.at, c)).collect();
     let mut last: HashMap<u32, u64> = HashMap::new();
@@ -325,14 +325,14 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
 /// (`crate::indirect::batch`), and the scratch buffer it writes in the
 /// first list of the frame (the next lists' are the ids before it), in lists
 /// edited by [`batch_clamps`].
-pub const BATCH_ROOT: u32 = u32::MAX - 2;
-pub const BATCH: u32 = u32::MAX - 3;
-pub const BATCH_JOBS: u32 = u32::MAX - 4;
-pub const BATCH_SCRATCH: u32 = u32::MAX - 16;
+pub(crate) const BATCH_ROOT: u32 = u32::MAX - 2;
+pub(crate) const BATCH: u32 = u32::MAX - 3;
+pub(crate) const BATCH_JOBS: u32 = u32::MAX - 4;
+pub(crate) const BATCH_SCRATCH: u32 = u32::MAX - 16;
 
 /// What [`batch_clamps`] did to a list.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Batched {
+pub(crate) struct Batched {
     /// Clamp passes before; after; the records the latter clamp.
     pub clamps: u32,
     pub batches: u32,
@@ -353,14 +353,13 @@ struct Batch {
     base: u64,
 }
 
-/// The list with its clamps done in batches, as `crate::draw` does with
-/// `VICTORY_INDIRECT_BATCH`: one pass at the first execution after a
+/// The list with its clamps done in batches, as `crate::draw` does: one pass at the first execution after a
 /// point where arguments may have changed (a wait for shader writes, with
 /// dispatches since the batch before it; or a draw, with dispatches since
 /// the last wait). `careful`: before indirect dispatches too, with
 /// dispatches since the last wait. `compute`: the pipelines that are compute
 /// ones. The tables go to `jobs` (the contents of [`BATCH_JOBS`]).
-pub fn batch_clamps(
+pub(crate) fn batch_clamps(
     cmds: Vec<Cmd>,
     psos: &HashSet<u32>,
     compute: &HashSet<u32>,
@@ -438,8 +437,7 @@ pub fn batch_clamps(
                     (source, offset + u64::from(constants[3]), constants[0]),
                 );
                 // What it was clamped for follows: a batch is open by then.
-                let full =
-                    |o: &Batch| !o.sources.contains(&source) && o.sources.len() == SOURCES;
+                let full = |o: &Batch| !o.sources.contains(&source) && o.sources.len() == SOURCES;
                 if dirty && (constants[0] != DISPATCH || careful) || open.as_ref().is_some_and(full)
                 {
                     open = None;
@@ -456,7 +454,10 @@ pub fn batch_clamps(
                             flags: 0,
                             res: NONE,
                         },
-                        moved(if readable { INDIRECT_ARGUMENT } else { 0 }, UNORDERED_ACCESS),
+                        moved(
+                            if readable { INDIRECT_ARGUMENT } else { 0 },
+                            UNORDERED_ACCESS,
+                        ),
                     ],
                 });
                 readable = true;
@@ -589,157 +590,6 @@ pub fn batch_clamps(
         });
     }
     (out, done)
-}
-
-/// The root signature and pipeline of the stand-in's hold of the reflections
-/// (`crate::ambient`), in lists edited by [`hold_reflections`].
-pub const HOLD_ROOT: u32 = u32::MAX - 5;
-pub const HOLD: u32 = u32::MAX - 5;
-
-/// Where the hold reads and writes: the image through a table of the
-/// title's pipeline (which root constant holds the table's start in the view
-/// heap, in bytes, as `--flow` numbers them, and how many descriptors into it),
-/// and the stand-in's cells and points, as its gather pass had them bound.
-#[derive(Clone, Debug, Default)]
-pub struct Hold {
-    pub param: u32,
-    pub index: u32,
-    pub words: Vec<u32>,
-    /// Cells and points, once the gather (a dispatch of 20x45 groups by a
-    /// pipeline of ours: not among the title's, `named`) has been seen.
-    pub buffers: Option<(Va, Va)>,
-    /// Holds put in, and resolves met before the buffers were.
-    pub done: u32,
-    pub early: u32,
-}
-
-/// The stand-in's hold of the reflections after each dispatch of a pipeline
-/// of `targets`, as the layer records it in a game; the list's compute
-/// state is set again after it.
-pub fn hold_reflections(
-    cmds: Vec<Cmd>,
-    targets: &HashSet<u32>,
-    named: &HashSet<u32>,
-    hold: &mut Hold,
-) -> Vec<Cmd> {
-    let mut out = Vec::with_capacity(cmds.len());
-    let mut bound = NONE;
-    // The compute state since its root signature was set: set again after.
-    let mut state: Vec<Cmd> = Vec::new();
-    let mut constants: Vec<u32> = Vec::new();
-    let mut heap = None;
-    let mut views: HashMap<u32, Va> = HashMap::new();
-    for c in cmds {
-        match &c {
-            Cmd::Pipeline { pso } => bound = *pso,
-            Cmd::Heaps { heaps } => heap = heaps.first().copied(),
-            Cmd::RootSignature {
-                graphics: false, ..
-            } => {
-                state.clear();
-                constants.clear();
-                views.clear();
-                state.push(c.clone());
-            }
-            Cmd::Table {
-                graphics: false, ..
-            } => state.push(c.clone()),
-            Cmd::Constants {
-                graphics: false,
-                param: 0,
-                offset,
-                values,
-            } => {
-                let end = *offset as usize + values.len();
-                if constants.len() < end {
-                    constants.resize(end, 0);
-                }
-                constants[*offset as usize..end].copy_from_slice(values);
-                state.push(c.clone());
-            }
-            Cmd::Constants {
-                graphics: false, ..
-            } => state.push(c.clone()),
-            Cmd::RootView {
-                graphics: false,
-                param,
-                va,
-                ..
-            } => {
-                views.insert(*param, va.clone());
-                state.push(c.clone());
-            }
-            _ => {}
-        }
-        let dispatch = matches!(c, Cmd::Dispatch { .. } | Cmd::Indirect { .. });
-        if let Cmd::Dispatch {
-            groups: [20, 45, 1],
-        } = c
-            && !named.contains(&bound)
-            && let (Some(cells), Some(points)) = (views.get(&3), views.get(&4))
-        {
-            hold.buffers = Some((cells.clone(), points.clone()));
-        }
-        out.push(c);
-        if !dispatch || !targets.contains(&bound) {
-            continue;
-        }
-        let (Some((cells, points)), Some(heap), Some(&start)) = (
-            hold.buffers.clone(),
-            heap,
-            constants.get(hold.param as usize),
-        ) else {
-            hold.early += 1;
-            continue;
-        };
-        let at = start / 32 + hold.index;
-        let uav = Barrier::Uav {
-            flags: 0,
-            res: NONE,
-        };
-        let table = |param| Cmd::Table {
-            graphics: false,
-            param,
-            heap,
-            slot: at,
-        };
-        let view = |param, va| Cmd::RootView {
-            graphics: false,
-            kind: slot::UAV,
-            param,
-            va,
-        };
-        out.extend([
-            Cmd::Barriers {
-                all: vec![uav.clone()],
-            },
-            Cmd::RootSignature {
-                graphics: false,
-                root: HOLD_ROOT,
-            },
-            Cmd::Pipeline { pso: HOLD },
-            Cmd::Constants {
-                graphics: false,
-                param: 0,
-                offset: 0,
-                values: hold.words.clone(),
-            },
-            table(1),
-            table(2),
-            view(3, cells.clone()),
-            view(4, points),
-            view(5, cells),
-            // Up to 3840x2160; the pass leaves out what lies outside.
-            Cmd::Dispatch {
-                groups: [480, 270, 1],
-            },
-            Cmd::Barriers { all: vec![uav] },
-            Cmd::Pipeline { pso: bound },
-        ]);
-        out.extend(state.iter().cloned());
-        hold.done += 1;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1053,9 +903,16 @@ mod tests {
         for (careful, batches) in [(false, 3), (true, 4)] {
             let mut jobs = Vec::new();
             let (out, done) = batch_clamps(list.clone(), &clamps, &compute, 99, careful, &mut jobs);
-            assert_eq!((done.clamps, done.batches, done.jobs), (5, batches, 6), "careful {careful}");
+            assert_eq!(
+                (done.clamps, done.batches, done.jobs),
+                (5, batches, 6),
+                "careful {careful}"
+            );
             assert_eq!(jobs.len(), table * batches as usize);
-            let passes = out.iter().filter(|c| matches!(c, Cmd::Pipeline { pso: BATCH })).count();
+            let passes = out
+                .iter()
+                .filter(|c| matches!(c, Cmd::Pipeline { pso: BATCH }))
+                .count();
             assert_eq!(passes, batches as usize);
             // Nothing of the clamps is left; the title's wait is.
             assert!(!out.contains(&pso(9)) && out.contains(&barriers(&[uav(0)])));
@@ -1089,7 +946,11 @@ mod tests {
             let sources: Vec<u32> = out
                 .iter()
                 .filter_map(|c| match c {
-                    Cmd::RootView { param: 1, va: Va::At { res, .. }, .. } => Some(*res),
+                    Cmd::RootView {
+                        param: 1,
+                        va: Va::At { res, .. },
+                        ..
+                    } => Some(*res),
                     _ => None,
                 })
                 .collect();
@@ -1099,7 +960,8 @@ mod tests {
         }
         // A list without clamps is left as it is.
         let plain = vec![pso(1), go(), barriers(&[uav(0)])];
-        let (out, done) = batch_clamps(plain.clone(), &clamps, &compute, 99, false, &mut Vec::new());
+        let (out, done) =
+            batch_clamps(plain.clone(), &clamps, &compute, 99, false, &mut Vec::new());
         assert_eq!((out, done), (plain, Batched::default()));
     }
 }

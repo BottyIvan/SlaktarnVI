@@ -1258,7 +1258,7 @@ pub(super) mod live {
     pub(crate) fn enabled() -> bool {
         static ON: LazyLock<bool> = LazyLock::new(|| {
             let var = |name: &str| std::env::var(name).ok();
-            asked(var("VICTORY_KBM").as_deref(), var("VICTORY_KBM_PC").as_deref())
+            asked(var("VICTORY_KBM").as_deref(), None)
         });
         *ON
     }

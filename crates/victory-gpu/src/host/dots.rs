@@ -177,6 +177,13 @@ pub(super) fn colours(format: DXGI_FORMAT) -> Option<[Vec<u8>; 4]> {
 }
 
 /// A box's dots, `width` by `height`, as pixels (`scale` to a dot each way) in
+/// [`expand`] into memory of its own.
+pub(super) fn expanded(picture: &[u8], size: (u32, u32), scale: u32, colours: &[Vec<u8>; 4], pitch: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pitch * (size.1 * scale) as usize);
+    expand(picture, size, scale, colours, pitch, |_, row| out.extend_from_slice(row));
+    out
+}
+
 /// rows of `pitch` bytes: each is given to `write` with where it begins, in order.
 pub(super) fn expand(picture: &[u8], (width, height): (u32, u32), scale: u32, colours: &[Vec<u8>; 4], pitch: usize, mut write: impl FnMut(usize, &[u8])) {
     let bytes = colours[0].len();
@@ -193,13 +200,6 @@ pub(super) fn expand(picture: &[u8], (width, height): (u32, u32), scale: u32, co
             at += pitch;
         }
     }
-}
-
-/// [`expand`] into memory of its own.
-pub(super) fn expanded(picture: &[u8], size: (u32, u32), scale: u32, colours: &[Vec<u8>; 4], pitch: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pitch * (size.1 * scale) as usize);
-    expand(picture, size, scale, colours, pitch, |_, row| out.extend_from_slice(row));
-    out
 }
 
 /// A buffer in the card's memory, to be copied into first.

@@ -25,7 +25,7 @@ const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// mode` on the console (1 row major, 0 "pick one").
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct ResourceDesc {
+pub(crate) struct ResourceDesc {
     pub dimension: u32,
     pub alignment: u64,
     pub width: u64,
@@ -69,7 +69,7 @@ fn suggested(desc: &ResourceDesc) -> Swizzle {
 
 /// `(desc, flags, out layout)`; the title passes flags 0 and puts the
 /// result in the description's layout field.
-pub extern "system" fn XGSuggestSwizzleMode(
+pub(crate) extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
     _flags: u32,
     out: *mut u32,
@@ -86,7 +86,7 @@ pub extern "system" fn XGSuggestSwizzleMode(
 }
 
 #[repr(C)]
-pub struct Computer {
+pub(crate) struct Computer {
     vtable: &'static Vtable,
     refs: AtomicU32,
     desc: ResourceDesc,
@@ -101,7 +101,7 @@ fn computer<'a>(this: This) -> &'a Computer {
     unsafe { &*this }
 }
 
-pub extern "system" fn XGCreateTextureComputer(
+pub(crate) extern "system" fn XGCreateTextureComputer(
     desc: *const ResourceDesc,
     out: *mut This,
 ) -> HRESULT {
@@ -147,16 +147,20 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
+    let texture = Texture::for_gpu(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array),
+            mips: u32::from(desc.mips),
+            format: desc.format,
+            samples: desc.samples.max(1),
+            swizzle,
+        },
+        victory_gpu::console::current().pipes(),
+        0,
+    )
     .ok()?;
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -169,7 +173,7 @@ const MIPS: usize = 15;
 /// older public shape).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-pub struct MipOut {
+pub(crate) struct MipOut {
     pub size: u64,
     pub offset: u64,
     pub slice_size: u64,
@@ -192,7 +196,7 @@ pub struct MipOut {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct PlaneOut {
+pub(crate) struct PlaneOut {
     /// 1 data, 7 depth, 8 stencil (metadata planes are not made).
     pub usage: u32,
     pub size: u64,
@@ -207,7 +211,7 @@ pub struct PlaneOut {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct LayoutOut {
+pub(crate) struct LayoutOut {
     pub size: u64,
     pub alignment: u64,
     pub mips: u32,
@@ -443,7 +447,7 @@ extern "system" fn copy_from(
 }
 
 #[repr(C)]
-pub struct PackedMips {
+pub(crate) struct PackedMips {
     pub standard: u8,
     pub packed: u8,
     pub tiles: u32,
@@ -451,7 +455,7 @@ pub struct PackedMips {
 }
 
 #[repr(C)]
-pub struct SubresourceTiling {
+pub(crate) struct SubresourceTiling {
     pub width: u32,
     pub height: u16,
     pub depth: u16,
@@ -582,19 +586,19 @@ struct Vtable([*const (); 13]);
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),   // 0x00
-    release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
+    add_ref as *const (),        // 0x00
+    release as *const (),        // 0x08
+    layout as *const (),         // 0x10
+    unused as *const (),         // 0x18 size
+    unused as *const (),         // 0x20 alignment
+    unused as *const (),         // 0x28 mip offset
     element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    unused as *const (),         // 0x38 element coordinate
+    copy_into as *const (),      // 0x40
+    copy_from as *const (),      // 0x48
+    tiling as *const (),         // 0x50
+    unused as *const (),         // 0x58 view descriptor
+    unused as *const (),         // 0x60 tiled resource?
 ]);
 
 pub(crate) fn module() -> HleModule {

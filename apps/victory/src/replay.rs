@@ -1,4 +1,4 @@
-//! `victory replay`: a captured frame run again (docs/replay.md).
+//! `victory replay`: a captured frame run again.
 
 use std::path::PathBuf;
 
@@ -53,8 +53,8 @@ pub(crate) struct Replay {
     /// Leave out the argument clamps: what they bound is kept from a first run.
     #[arg(long)]
     skip_clamps: bool,
-    /// The argument clamps in batches, as VICTORY_INDIRECT_BATCH does (2:
-    /// a wait before every indirect dispatch).
+    /// The argument clamps in batches, as a run does them (2: a wait before
+    /// every indirect dispatch).
     #[arg(long, num_args = 0..=1, default_missing_value = "1", default_value_t = 0)]
     batch_clamps: u32,
     /// Leave out the hash and compare passes over card buffers.
@@ -85,7 +85,7 @@ pub(crate) struct Replay {
     /// idle between them, as it does while the title prepares the next.
     #[arg(long, default_value_t = 0.0)]
     pace: f64,
-    /// Keep the card's clocks up meanwhile (VICTORY_CARD_AWAKE=1).
+    /// Keep the card's clocks up meanwhile.
     #[arg(long)]
     awake: bool,
     /// The system's breadcrumbs after every command (VICTORY_D3D12_DRED=light).
@@ -99,12 +99,6 @@ pub(crate) struct Replay {
     /// (may be given several times).
     #[arg(long = "skip-shader")]
     skip_shader: Vec<String>,
-    /// The stand-in's hold of the reflections (VICTORY_AMBIENT_REFLECT) after
-    /// the pipelines whose name or DXIL hash has <text> in it:
-    /// `<text>:<table>+<descriptor>:<multiple>` (the image's place as
-    /// `--flow` shows it: `[5]+16` is 5+16; may be given several times).
-    #[arg(long)]
-    reflect: Vec<String>,
     /// Find the commands that make identical runs differ: each list is run
     /// this often from the same memory.
     #[arg(long, num_args = 0..=1, default_missing_value = "3")]
@@ -155,11 +149,6 @@ pub(crate) struct Replay {
     /// Only write what the dispatches of these lists have bound (`3..7`).
     #[arg(long)]
     flow: Option<String>,
-    /// Only write what the capture holds of these buffers, read from its
-    /// files: `<resource>[:<at>:<bytes>]` (repeatable; numbers as --flow
-    /// names them, `at` and `bytes` in hex).
-    #[arg(long)]
-    bytes: Vec<String>,
     /// With --flow: draws too.
     #[arg(long)]
     flow_draws: bool,
@@ -255,21 +244,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
     }
-    if !r.bytes.is_empty() {
-        let mut what = Vec::new();
-        for text in &r.bytes {
-            let mut parts = text.split(':');
-            let hex = |p: Option<&str>| p.map(|p| u64::from_str_radix(p.trim_start_matches("0x"), 16)).transpose();
-            let res: u32 = parts.next().unwrap_or_default().parse().with_context(|| format!("--bytes {text}"))?;
-            let at = hex(parts.next()).with_context(|| format!("--bytes {text}"))?.unwrap_or(0);
-            let len = hex(parts.next()).with_context(|| format!("--bytes {text}"))?.unwrap_or(0x80);
-            what.push((res, at, len));
-        }
-        return play::look::bytes(&r.folder, &what, &mut |line| println!("{line}"));
-    }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
-        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
+        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| {
+            println!("{line}")
+        });
     }
     if let Some(into) = &r.retranslate {
         return retranslate(&r.folder, into, r.view_limit, r.raw_views);
@@ -289,23 +268,6 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         ),
         None => None,
     };
-    let mut reflect = Vec::new();
-    for text in &r.reflect {
-        let hold = (|| {
-            let (shader, rest) = text.split_once(':')?;
-            let (at, most) = rest.split_once(':')?;
-            let (param, index) = at.split_once('+')?;
-            Some((
-                shader.to_owned(),
-                param.parse().ok()?,
-                index.parse().ok()?,
-                most.parse().ok()?,
-            ))
-        })();
-        reflect.push(hold.with_context(|| {
-            format!("--reflect {text}: not <text>:<table>+<descriptor>:<multiple>")
-        })?);
-    }
     let options = Options {
         loops: r.loops.max(1),
         restore: !r.no_restore,
@@ -337,7 +299,6 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
-        reflect,
     };
     if let Some(text) = &r.slots {
         let (list, command) = text
@@ -352,7 +313,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         for text in &r.texture {
             let (id, sub) = text.split_once('.').unwrap_or((text, "0"));
             let bad = || format!("--texture {text}");
-            which.push((id.parse().with_context(bad)?, sub.parse().with_context(bad)?));
+            which.push((
+                id.parse().with_context(bad)?,
+                sub.parse().with_context(bad)?,
+            ));
         }
         let images = play::look::Images {
             which,
@@ -475,7 +439,12 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 }
 
 /// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
+fn retranslate(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    view_limit: u32,
+    raw_views: u32,
+) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
@@ -487,16 +456,30 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
     if !missing.is_empty() {
-        println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
+        println!(
+            "{} of {} containers are looked for in the title's files",
+            missing.len(),
+            wanted.len()
+        );
         for root in crate::default_paths(Vec::new())? {
-            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
+            for entry in walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+            {
                 let size = entry.metadata().map_or(0, |m| m.len());
-                if missing.is_empty() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
+                if missing.is_empty()
+                    || !entry.file_type().is_file()
+                    || size > crate::shader::MAX_FILE
+                {
                     continue;
                 }
-                let Ok(data) = std::fs::read(entry.path()) else { continue };
+                let Ok(data) = std::fs::read(entry.path()) else {
+                    continue;
+                };
                 for source in crate::shader::sources(&data) {
-                    let Some(bytes) = source.bytes() else { continue };
+                    let Some(bytes) = source.bytes() else {
+                        continue;
+                    };
                     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
                     if missing.remove(hash.as_str()) {
                         std::fs::write(kept.join(format!("{hash}.cdxil")), &bytes[..])?;
@@ -517,7 +500,9 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
+                    let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else {
+                        continue;
+                    };
                     match victory_shader::emit::translate(&bytes) {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
@@ -530,7 +515,12 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
-    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    println!(
+        "{} of {} shaders translated, {:.1} s",
+        done.into_inner(),
+        all.len(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 

@@ -176,6 +176,42 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+pub(crate) fn blob<'a>(this: This) -> Option<&'a [u8]> {
+    if this.is_null() {
+        return None;
+    }
+    let root = unsafe { &*(this as *const RootSignature) };
+    Some(&root.blob)
+}
+
+pub(crate) fn rts0(blob: &[u8]) -> Option<&[u8]> {
+    let u32_at = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    if !blob.starts_with(b"DXBC") {
+        return Some(blob);
+    }
+    let parts = u32_at(blob, 28)? as usize;
+    for k in 0..parts.min(64) {
+        let off = u32_at(blob, 32 + 4 * k)? as usize;
+        if blob.get(off..off + 4) == Some(b"RTS0") {
+            let size = u32_at(blob, off + 4)? as usize;
+            return blob.get(off + 8..off + 8 + size);
+        }
+    }
+    None
+}
+
+pub(crate) fn blob_flags(blob: &[u8]) -> Option<(u32, u32)> {
+    let r = rts0(blob)?;
+    let u32_at = |at: usize| {
+        r.get(at..at + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    Some((u32_at(20)?, u32_at(4)?))
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,

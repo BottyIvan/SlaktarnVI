@@ -57,7 +57,7 @@ pub enum At {
 impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, or `f<frame>`),
     /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
-    pub fn from_env() -> Option<Settings> {
+    pub(crate) fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
         let at = parse_at(&std::env::var("VICTORY_RECORD_AT").unwrap_or_default());
         let frames = std::env::var("VICTORY_RECORD_FRAMES")
@@ -371,12 +371,6 @@ pub(super) fn recorder() -> Option<&'static Recorder> {
 /// Whether the recorder is on.
 pub fn on() -> bool {
     RECORDER.get().is_some()
-}
-
-/// Whether lists are being recorded or a frame captured now (its submissions
-/// and presents take seconds).
-pub(crate) fn recording() -> bool {
-    RECORDER.get().is_some_and(|r| r.armed.load(Ordering::SeqCst))
 }
 
 thread_local! {
@@ -1187,17 +1181,6 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
     let _ = list_rest(t);
-    // After `list_rest`: the bundle goes to the host's method with its own
-    // table (`hook::bare`); still counted as not recorded.
-    set!(t, ID3D12GraphicsCommandList_Vtbl.ExecuteBundle = list_execute_bundle);
-}
-
-/// A bundle run in a list: not recorded (counted as [`list_rest`]'s are);
-/// the bundle has its own table while the host's method runs.
-unsafe extern "system" fn list_execute_bundle(this: Ptr, bundle: Ptr) {
-    hook::note_call(hook::LIST, method!(ID3D12GraphicsCommandList_Vtbl.ExecuteBundle));
-    // SAFETY: a list with a shim and a closed bundle, as D3D12 asks.
-    unsafe { hook::bare(&[bundle], || own!(this, ID3D12GraphicsCommandList_Vtbl.ExecuteBundle)(this, bundle)) }
 }
 
 fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
@@ -1930,10 +1913,18 @@ unsafe extern "system" fn copy_descriptors(
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
-        // The lists with their own tables while the host's runs (`hook::bare`).
+        // The system knows a list by its method table: one that points at a
+        // shim is none to it, and the submission reads from address zero.
         let go = || {
-            let all: &[Ptr] = if lists.is_null() { &[] } else { std::slice::from_raw_parts(lists, n as usize) };
-            hook::bare(all, || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists))
+            let shimmed: Vec<(Ptr, usize)> = std::slice::from_raw_parts(lists, n as usize)
+                .iter()
+                .filter(|p| !p.is_null())
+                .filter_map(|&p| hook::bare(p).map(|table| (p, table)))
+                .collect();
+            own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists);
+            for (p, table) in shimmed {
+                p.cast::<usize>().write(table);
+            }
         };
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();

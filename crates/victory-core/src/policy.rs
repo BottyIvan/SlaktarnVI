@@ -9,7 +9,10 @@
 use std::path::{Component, Path, PathBuf};
 
 /// Marker file at the root of the source tree.
-pub const ROOT_MARKER: &str = ".victory-root";
+pub(crate) const ROOT_MARKER: &str = ".victory-root";
+
+/// The one git-ignored folder of a source tree that may hold game-derived data.
+pub(crate) const LOCAL_DIR: &str = "local";
 
 /// The source tree this binary was compiled from.
 fn compiled_workspace_root() -> PathBuf {
@@ -21,8 +24,8 @@ fn compiled_workspace_root() -> PathBuf {
 pub enum PolicyError {
     #[error(
         "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
-         ({root}). Keep game files, caches and outputs outside the repository \
-         (see docs/asset-policy.md)"
+         ({root}). Keep game files, caches and outputs outside the repository or under \
+         its git-ignored local folder"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
     #[error("cannot resolve {path}: {source}")]
@@ -32,7 +35,8 @@ pub enum PolicyError {
     },
 }
 
-/// Returns `Ok` only if `path` is outside every VIctory source tree.
+/// Returns `Ok` only if `path` is outside every VIctory source tree, or under
+/// a tree's [`LOCAL_DIR`].
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
@@ -44,6 +48,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
+        && !resolved.starts_with(root.join(LOCAL_DIR))
     {
         return Err(PolicyError::InsideRepo {
             path: path.to_path_buf(),
@@ -52,7 +57,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     }
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        if ancestor.join(ROOT_MARKER).is_file() && !resolved.starts_with(ancestor.join(LOCAL_DIR)) {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),

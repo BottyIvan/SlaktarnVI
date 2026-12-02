@@ -2,8 +2,7 @@
 
 The title knows game pads only. With `VICTORY_KBM=1` (in the launcher: Controls, on by
 default) the keyboard and the mouse are that pad. A connected controller works as before.
-The old name `VICTORY_KBM_PC=1` turns the same thing on when `VICTORY_KBM` is not set.
-With `VICTORY_KBM=0` the plain stand-in keys of `README-fxceless.md` are in use.
+With `VICTORY_KBM=0` the base's own stand-in keys are in use.
 
 ## The mouse
 
@@ -38,7 +37,8 @@ view. That click does nothing else. `F2` does the same. `Esc`, whatever key, but
 | Num 8, Num 5 | | left stick up and down |
 | M | map (View), and away (B) at the next press: the mouse moves it (left stick), the wheel zooms (RT, LT), left click is A, right click leaves | the same |
 | Esc | pause (Menu) | the same |
-| F1 | the settings menu; the title does not see it | the same |
+| F1 | the key guide; the title does not see it | the same |
+| F2 | holds or frees the mouse | the same |
 | Enter, Backspace, arrows | A, B, D-pad (menus) | the same |
 
 What a pad button does is the title's choice. The lines above follow common third-person
@@ -54,18 +54,14 @@ unless the mouse was never held since the start. At each change the layout's nam
 for 4 s in the lower right corner (not with `VICTORY_KEY_GUIDE=0`). `Caps Lock` does nothing else then. The log says `key layout`
 at each change; in diagnostics builds the on-screen panel (F3) shows it on its last line.
 
-## The settings menu
+## The key guide
 
-`F1` opens a menu in the lower right corner: the mouse's sensitivity, up and down, while aiming
-and invert (left and right), and every button's keys. Up and down or the wheel choose, `Enter` or
-a click changes: press the new key, `Esc` for no change. `Caps Lock` shows the other layout. `F1`
-or `Esc` closes it. The title sees no keys and no mouse meanwhile (a controller plays on). Keys go
-into the key file (the one before stays as `keys.txt.old`), the mouse into `mouse.txt`. The
-movement keys (W A S D) are changed in the key file alone.
-
-The name of the layout is shown for 4 s at each change (not with `VICTORY_KEY_GUIDE=0`); `always`
-shows the keys in use until the menu is closed. Without `VICTORY_KBM=1` there is no menu and `F1`
-is the title's.
+`F1` shows and hides a box in the lower right corner that names, for the layout in use, which key
+stands for which button of the pad and what it does. The title does not see `F1`. With
+`VICTORY_KEY_GUIDE=1` (the launcher's "Key guide") it is also shown for the first 15 s, and the
+layout's name for 4 s at each change; `always` shows it until `F1` hides it; `0` shows nothing by
+itself. Keys are changed in the key file (below), the sensitivity in the launcher and with
+`Page Up` and `Page Down`.
 
 ## The sensitivity while playing
 

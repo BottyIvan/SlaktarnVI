@@ -19,17 +19,15 @@ impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
     /// Native code another compiler made, in place of `DXIL` (VIctory upstream 0b35b7f).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
-    pub const STAT: FourCC = FourCC(*b"STAT");
-    pub const RTS0: FourCC = FourCC(*b"RTS0");
-    pub const PSV0: FourCC = FourCC(*b"PSV0");
-    pub const ISG1: FourCC = FourCC(*b"ISG1");
-    pub const OSG1: FourCC = FourCC(*b"OSG1");
+    pub(crate) const PSV0: FourCC = FourCC(*b"PSV0");
+    pub(crate) const ISG1: FourCC = FourCC(*b"ISG1");
+    pub(crate) const OSG1: FourCC = FourCC(*b"OSG1");
     /// Per-primitive outputs of a mesh shader.
-    pub const PSG1: FourCC = FourCC(*b"PSG1");
-    pub const SFI0: FourCC = FourCC(*b"SFI0");
-    pub const HASH: FourCC = FourCC(*b"HASH");
-    pub const ILDB: FourCC = FourCC(*b"ILDB");
-    pub const ILDN: FourCC = FourCC(*b"ILDN");
+    pub(crate) const PSG1: FourCC = FourCC(*b"PSG1");
+    #[cfg(test)]
+    pub(crate) const SFI0: FourCC = FourCC(*b"SFI0");
+    #[cfg(test)]
+    pub(crate) const HASH: FourCC = FourCC(*b"HASH");
 }
 
 impl std::fmt::Debug for FourCC {
@@ -58,7 +56,7 @@ pub struct Part<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Container<'a> {
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
@@ -78,6 +76,7 @@ impl<'a> Container<'a> {
         if total > data.len() || total < HEADER_SIZE {
             return Err(ShaderError::Malformed("container size disagrees with data"));
         }
+        let bytes = data;
         let data = &data[..total];
         let count = u32_at(data, 0x1C)? as usize;
         if count > MAX_PARTS {
@@ -103,22 +102,11 @@ impl<'a> Container<'a> {
             });
         }
         Ok(Container {
-            bytes: data,
+            bytes,
             digest,
             version,
             parts,
         })
-    }
-
-    /// A container with no parts and no bytes, for tests that need one.
-    #[cfg(test)]
-    pub(crate) fn empty_for_tests() -> Container<'static> {
-        Container { bytes: &[], digest: [0; 16], version: (1, 0), parts: Vec::new() }
-    }
-
-    /// The declared container bytes, excluding anything after it.
-    pub fn as_bytes(&self) -> &'a [u8] {
-        self.bytes
     }
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
@@ -144,7 +132,8 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
-/// Builds a container from parts (no digest: the layer checks none).
+/// Builds a container from parts, its digest zero (tests, and the 0x1c8 stages'
+/// containers, [`crate::emit::graphics_container`], which write their own digest).
 pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
     let table = HEADER_SIZE + 4 * parts.len();
     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();

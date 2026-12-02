@@ -77,6 +77,21 @@ struct Bc7Ix {
     ix: [[i16; 16]; 2],
 }
 
+/// Whether every BC7 dictionary entry's indices are read as BCPack.dll reads
+/// them: the 32 words after the two width bytes are the 32 indices, pixel 0
+/// first. In entries 1-254 that first word holds the widths again; read as
+/// a repeat and skipped, with 31 indices after it, every index of those
+/// entries landed one pixel early, and so did every block predicted from
+/// them. Checked against BCPack.dll, 2,101,646 of the title's 2,866,176 BC7
+/// blocks came out different before and none after
+/// (trustno1-coder/VIctory-NVIDIA f9de61c5, ubiquitarianism/leonida
+/// b589e0fe). On by default; `VICTORY_BC7_DICTIONARY=0` reads entries
+/// 1-254 as before (entry 0 always reads 32).
+fn bc7_dictionary() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BC7_DICTIONARY").is_none_or(|v| v != "0"))
+}
+
 /// The format's constant tables.
 pub struct Tables {
     freq: [[u32; BUCKETS]; MODELS],
@@ -132,6 +147,13 @@ impl Tables {
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, bc7_dictionary())
+    }
+
+    /// [`Tables::parse`], reading 32 indices for every BC7 dictionary entry
+    /// if `all` ([`bc7_dictionary`]), else 31 after the repeated widths for
+    /// all but entry 0.
+    fn parse_with(bytes: &[u8], all: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -210,7 +232,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|k| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,11 +244,17 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Microsoft's decoder takes the word after the widths (the
-                // widths again in all entries but the first) as pixel 0's
-                // index, so the stored indices land one pixel late and the
-                // last spills into set 1, which no entry uses (0 bits).
-                for v in ix.ix.as_flattened_mut() {
+                // 32 indices follow the widths, as BCPack.dll reads them;
+                // in all entries but the first, pixel 0's is the widths
+                // again ([`bc7_dictionary`]). Read the old way, the others
+                // skip that word and hold 31.
+                let n = if k == 0 || all {
+                    32
+                } else {
+                    r.u16();
+                    31
+                };
+                for v in &mut ix.ix.as_flattened_mut()[..n] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1059,16 +1087,6 @@ const BC6_LAYOUT: [&[Run]; 15] = [
     ],
 ];
 
-/// `VICTORY_BC6_REVERSED=1`: modes 13 and 14 write endpoint 0's high bits
-/// highest first, as the public BC6H layout (D3D's `rw[10:11]`,
-/// `rw[10:15]`) and its decoders (DirectXTex, bcdec) read them, instead of
-/// ascending; to compare on screen which one the title's textures are
-/// (the user: water and eyes look wrong, 2026-11-26).
-fn bc6_high_bits_reversed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BC6_REVERSED").is_some_and(|v| v == "1"))
-}
-
 fn bc6_index_bits(mode: u8) -> u8 {
     match mode {
         1..=10 => 3,
@@ -1160,16 +1178,9 @@ fn bc6<'a>(
         let (code, n) = BC6_CODE[usize::from(mode)];
         w.put(code, n);
         let part = s[31] & 31;
-        let reversed = mode >= 13 && bc6_high_bits_reversed();
         for run in BC6_LAYOUT[usize::from(mode)] {
             if run.ch == 3 {
                 w.put(part.into(), 5);
-            } else if reversed && run.ep == 0 && run.first >= 10 {
-                // The public layout: the high bits of endpoint 0, highest first.
-                let value = field(0, run.ch.into());
-                for bit in (run.first..run.first + run.len).rev() {
-                    w.put(value >> bit & 1, 1);
-                }
             } else {
                 w.put(
                     field(run.ep.into(), run.ch.into()) >> run.first,
@@ -1717,15 +1728,51 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// Dictionary entries as Microsoft's decoder reads them (checked against
-    /// BCPack.dll): pixel 0 holds the widths word in all entries but the
-    /// first, and set 1 never has index bits.
+    /// With [`bc7_dictionary`] every entry reads 32 words after its widths,
+    /// as BCPack.dll does: entry 0 as before (its first index 2), the others
+    /// with the widths word as pixel 0's index, the indices read before one
+    /// pixel later and the last of them in set 1. Endpoints and control
+    /// words do not move.
+    #[test]
+    fn bc7_dictionary_entries_read_as_bcpack_dll_reads_them() {
+        let bytes = include_bytes!("bcpack-tables.bin");
+        let all = Tables::parse_with(bytes, true).unwrap();
+        let before = Tables::parse_with(bytes, false).unwrap();
+        assert_eq!(all.bc7[0].1.ix, before.bc7[0].1.ix, "entry 0");
+        assert_eq!(all.bc7[0].1.ix[0][..3], [2, 1, 0]);
+        for k in 1..all.bc7.len() {
+            let (ix, old) = (&all.bc7[k].1, &before.bc7[k].1);
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert_eq!(ix.bits, old.bits, "entry {k}");
+            assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            assert_eq!(ix.ix[0][1..], old.ix[0][..15], "entry {k}: one pixel later");
+            assert_eq!(ix.ix[1][0], old.ix[0][15], "entry {k}: the last into set 1");
+            assert_eq!(ix.ix[1][1..], old.ix[1][..15], "entry {k}");
+            assert_eq!(all.bc7[k].0.ctrl, before.bc7[k].0.ctrl);
+            assert_eq!(all.bc7[k].0.rows, before.bc7[k].0.rows);
+        }
+        assert_eq!(all.ctrl7, before.ctrl7);
+    }
+
+    /// A dictionary entry stands in for a block the decoder made: pixel 0 is
+    /// the anchor (top bit clear), and a set with 0 index bits holds nothing
+    /// a prediction takes. Read as BCPack.dll reads them, entries 1-254 put
+    /// their 32nd word in set 1's slot 0 although no entry gives set 1 any
+    /// bits; [`add_index`] drops a reference index of 0 bits, so it never
+    /// reaches a block. The rest of set 1 stays empty.
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
+        // Entry 0 keeps its leading index (no repeated widths before it).
+        let (ep0, ix0) = &t.bc7[0];
+        assert_eq!(ep0.ctrl, 0);
+        assert_eq!(ix0.bits, [4, 0]);
+        assert_eq!(ix0.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ix0.ix[1], [0; 16]);
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
-            let ok = ix.bits[1] == 0 && (k == 0 || ix.ix[0][0] == widths);
+            let anchor = 0..1 << (ix.bits[0] - 1);
+            let unused = ix.ix[1][1..] == [0; 15] && add_index(0, 4, ix.ix[1][0], ix.bits[1]) == 0;
+            let ok = (ix.bits[1] != 0 || unused) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
     }
