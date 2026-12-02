@@ -296,7 +296,6 @@ class Settings:
     stats_overlay_style: str = "full"
     skip_intro: bool = True
     hw_log: bool = True
-    low_memory_ok: bool = False  # start with under 12 GB free (a warning; the PC keeps 4 GB)
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
     mouse_sens: float = 1.0
     mouse_sens_y: float = 1.0  # up and down, on top of mouse_sens
@@ -449,8 +448,6 @@ def launch_env(s: Settings) -> dict[str, str]:
         "GAME_DIR": str(s.game_path()),
         "VALHALLA_HOME": str(STORE),
         "VICTORY_ONE_PAD": "1",
-        # (run-xmem.sh starts with under 12 GB free only so, with a warning.)
-        **({"ALLOW_LOW_MEMORY": "1"} if s.low_memory_ok else {}),
         # The light and texture fixes Slaktarn chose as the default (2026-12-02, run 1202-150412):
         # the indirect light's stand-in remembers the light by direction (by the title's camera),
         # and four fixes for black and grey flashes (from foxhound, jaxe and Leila).
@@ -572,37 +569,6 @@ def proton_note(proton: Path) -> str:
 def proton_patched(proton: Path) -> bool:
     """Whether a Proton has this project's wineserver (setup-proton.sh, or made by hand)."""
     return (proton / "valhalla-patched").exists() or (proton / "files" / "bin" / "wineserver.orig").exists()
-
-
-def free_memory_mb() -> int:
-    """Memory free for a new program now (MemAvailable), in MB; 0 when it cannot be read."""
-    try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemAvailable"):
-                return int(line.split()[1]) // 1024
-    except (OSError, ValueError):
-        pass
-    return 0
-
-
-# What run-xmem.sh wants free to start: 8 GB for the game and 4 GB for the PC; with "Start with less
-# memory" 2 GB and 4 GB.
-NEED_FREE_MB = 8000 + 4096
-LEAST_FREE_MB = 2048 + 4096
-
-
-def memory_verdict(free_mb: int, allowed: bool) -> tuple[str, str]:
-    """("ok" | "warn" | "no", what to say) for starting with `free_mb` free."""
-    if free_mb <= 0 or free_mb >= NEED_FREE_MB:
-        return "ok", ""
-    have = f"{free_mb / 1024:.1f} GB of memory are free; the game wants 12 GB."
-    if not allowed:
-        return "no", (have + "\n\nClose other programs and press PLAY again. Or, to try anyway, turn on PERFORMANCE, "
-                      "Start with less memory: the game may then stutter, load slowly or be stopped when it runs out.")
-    if free_mb < LEAST_FREE_MB:
-        return "no", have + "\n\nEven with Start with less memory it needs 6 GB free. Close other programs first."
-    return "warn", (have + "\n\nStart with less memory is on: the game may stutter, load slowly or be stopped when the "
-                    "memory runs out. Your PC keeps 4 GB for itself.")
 
 
 def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
@@ -1119,10 +1085,6 @@ def run_window() -> int:
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
             self.hw_log = Toggle()
             rows.add("Hardware log", "GPU and CPU once a second, beside the game's log.", self.hw_log)
-            self.low_memory_ok = Toggle()
-            rows.add("Start with less memory", "Warning: the game wants 12 GB of free memory. With this on it also starts "
-                     "with less (down to 6 GB free), but it may stutter, load slowly or be stopped when the memory runs out. "
-                     "Close other programs first. Your PC always keeps 4 GB for itself.", self.low_memory_ok)
             v.addStretch(1)
             self.stack.addWidget(area)
 
@@ -1242,7 +1204,7 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing,
-                    self.stats_overlay, self.skip_intro, self.hw_log, self.low_memory_ok,
+                    self.stats_overlay, self.skip_intro, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
@@ -1271,7 +1233,6 @@ def run_window() -> int:
             self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
             self.skip_intro.setChecked(s.skip_intro)
             self.hw_log.setChecked(s.hw_log)
-            self.low_memory_ok.setChecked(s.low_memory_ok)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
             self.mouse_sens.setValue(int(round(s.mouse_sens * 100)))
             self.mouse_sens_y.setValue(int(round(s.mouse_sens_y * 100)))
@@ -1300,7 +1261,6 @@ def run_window() -> int:
             s.stats_overlay_style = self.stats_overlay_style.currentData()
             s.skip_intro = self.skip_intro.isChecked()
             s.hw_log = self.hw_log.isChecked()
-            s.low_memory_ok = self.low_memory_ok.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
             s.mouse_sens = self.mouse_sens.value() / 100
             s.mouse_sens_y = self.mouse_sens_y.value() / 100
@@ -1364,22 +1324,6 @@ def run_window() -> int:
                 return
             self.read_settings()
             self.s.save()
-            # Not enough free memory: said before the start, and with the toggle asked once.
-            verdict, text = memory_verdict(free_memory_mb(), self.s.low_memory_ok)
-            if verdict == "no":
-                log("Play: not started, memory: " + text.split("\n")[0])
-                QMessageBox.warning(self, "Valhalla", text)
-                return
-            if verdict == "warn":
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Warning)
-                box.setWindowTitle("Valhalla")
-                box.setText(text)
-                start = box.addButton("Start anyway", QMessageBox.AcceptRole)
-                box.addButton("Cancel", QMessageBox.RejectRole)
-                box.exec()
-                if box.clickedButton() is not start:
-                    return
             # Without the patched Proton: half the speed and random crashes. Said once a start of this.
             proton = proton_dir()
             if proton is not None and not proton_patched(proton) and not getattr(self, "asked_setup", False):
@@ -1651,11 +1595,6 @@ def selftest() -> int:
     s700 = launch_env(apply_preset(Settings(), "S700"))
     assert s700["VICTORY_OUTPUT"] == "3840x2160" and "RT" not in s700, s700
     assert apply_preset(Settings(), "S700").preset == "S700" and list(PRESETS) == ["Low", "Medium", "High", "Ultra", "S70", "S700"]
-    # Less memory: only when asked for, and what is said.
-    assert "ALLOW_LOW_MEMORY" not in env and launch_env(Settings(low_memory_ok=True))["ALLOW_LOW_MEMORY"] == "1"
-    assert memory_verdict(20000, False)[0] == "ok" and memory_verdict(0, False)[0] == "ok"
-    assert memory_verdict(9000, False)[0] == "no" and "Start with less memory" in memory_verdict(9000, False)[1]
-    assert memory_verdict(9000, True)[0] == "warn" and memory_verdict(5000, True)[0] == "no"
     # The four of the first release: each a preset of its own, all with every setting a preset sets.
     assert all(set(PRESETS[n]) == set(PRESETS["S70"]) for n in PRESETS), "a preset leaves a setting as the one before had it"
     low, med, high, ultra = (launch_env(apply_preset(Settings(), n)) for n in ("Low", "Medium", "High", "Ultra"))

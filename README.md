@@ -371,11 +371,6 @@ On cards under 9 GB every preset is 1080p; the 4K ones on cards under 15 GB, or 
 1440p. Change any setting and it is **Custom**. FSR 4 Quality runs at about the speed of the title's own upscaler
 (44.8 against 46.8 fps standing, equal while driving).
 
-**Memory.** The game wants **12 GB of free memory** to start. With less, the launcher says so and does not start
-it, unless **PERFORMANCE, Start with less memory** is on: then it warns and asks, and starts with down to 6 GB
-free. It may then stutter, load slowly or be stopped when the memory runs out. Your PC always keeps 4 GB for
-itself, so the game is stopped, not the PC.
-
 ## FSR
 
 | Your card | FSR 4 | FSR 3.1 | What the launcher picks with "AMD FSR" |
@@ -463,7 +458,6 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_PANEL=1` (or `compact`) | The numbers' panel at the start (F3 shows and hides it) |
 | `VICTORY_KBM=1` | Keyboard and mouse play |
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
-| `ALLOW_LOW_MEMORY=1` | Start with under 12 GB of free memory, with a warning (launcher: PERFORMANCE, Start with less memory) |
 | `RT=1` | The title's ray tracing |
 
 ## Troubleshooting
@@ -471,7 +465,6 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | What you see | Try |
 |---|---|
 | `cargo install cargo-xwin` fails, or the build says `can't find crate for core` or that the target `x86_64-pc-windows-msvc` is not installed | Your distribution's Rust is in use: install rustup and use `./linux/setup-build.sh` (step 1). A `linker cc not found`: install a C compiler |
-| "Not enough free memory" | Close other programs; or turn on PERFORMANCE, "Start with less memory" (it may stutter or be stopped) |
 | It does not start | The launcher says why; also Tools, "The launcher's log" |
 | "The driver is not built yet" or "of another patch" | Run `./linux/setup-driver.sh` (again after an update) |
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
