@@ -1105,6 +1105,7 @@ def run_window() -> int:
             self.game: subprocess.Popen | None = None
             self.stopping = False
             self.tool: QProcess | None = None
+            self.closing = False
             self.setWindowTitle("Valhalla")
             self.resize(1120, 740)
             self.setMinimumSize(980, 640)
@@ -1862,7 +1863,8 @@ def run_window() -> int:
 
             def done(code: int, *_: object) -> None:
                 log(f"ended, code {code}: {' '.join(steps[0][1:])}")
-                self.run_steps(steps[1:], env)
+                if not self.closing:  # (a window being closed has no buttons left to set)
+                    self.run_steps(steps[1:], env)
             proc.finished.connect(done)
             log("$ " + " ".join(steps[0][1:]))
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
@@ -1933,6 +1935,22 @@ def run_window() -> int:
             log("caches cleared: " + ", ".join(str(p) for p in there))
             self.refresh()
             QMessageBox.information(self, "Valhalla", "The caches are cleared.")
+
+        def closeEvent(self, event: object) -> None:
+            """Closing stops a Tools job that is still running: said first, and the job's end is not acted on."""
+            if self.tool is not None and self.tool.state() != QProcess.NotRunning:
+                if QMessageBox.question(self, "Valhalla", "A job in Tools is still running. Closing the launcher "
+                                        "stops it, and it starts over the next time.\n\nClose anyway?") != QMessageBox.Yes:
+                    event.ignore()
+                    return
+                log("closed while a job ran: it was stopped")
+            self.closing = True
+            if self.tool is not None:
+                self.tool.kill()
+                self.tool.waitForFinished(3000)
+            if self.player is not None:
+                self.player.stop()
+            event.accept()
 
         # Launcher music.
         def update_music(self) -> None:
