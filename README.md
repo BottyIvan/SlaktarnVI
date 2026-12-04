@@ -221,6 +221,22 @@ you say yes to installing packages or rustup. In a clone, `./install.sh` does th
 `--no-fsr`, `--no-proton`, `--no-prepare`, `--no-menu`, `--no-launch`; `--help` lists them. The first run takes 20 to
 40 minutes and roughly 1 to 2 GB of downloads: the driver and Proton are built from source.
 
+### Desktop entry for a manual build
+
+The generic [`linux/slaktarnvi.desktop`](linux/slaktarnvi.desktop) starts `valhalla.sh` from the
+desktop session's `PATH`. After setting up the launcher and its dependencies, install it for your
+user from the repository root:
+
+```bash
+mkdir -p "$HOME/.local/bin" "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ln -s "$PWD/linux/valhalla.sh" "$HOME/.local/bin/valhalla.sh"
+cp linux/slaktarnvi.desktop "${XDG_DATA_HOME:-$HOME/.local/share}/applications/"
+```
+
+Ensure `~/.local/bin` is in the desktop session's `PATH` (a terminal-only `PATH` change is not
+enough), and keep the source folder in place. If you move it, update the symlink. Alternatively,
+`./install.sh` creates a menu entry with an absolute path.
+
 The steps it runs, to do them by hand:
 
 **You need:** your own copy of the title; an AMD Radeon card (RDNA 3 or 4 recommended) with **resizable
