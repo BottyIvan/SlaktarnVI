@@ -483,7 +483,6 @@ class Settings:
     ray_tracing: bool = False  # experimental, about a third slower
     stats_overlay: bool = True
     stats_overlay_style: str = "full"
-    skip_intro: bool = True
     hw_log: bool = True
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
     mouse_sens: float = 1.0
@@ -532,19 +531,19 @@ PRESETS: dict[str, dict] = {
     "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=True,
                 frame_generation=False, frame_cap="30 fps",
                 ray_tracing=False, reflections_hold=True, ambient=0.8,
-                stats_overlay=True, skip_intro=True, fullscreen=True),
+                stats_overlay=True, fullscreen=True),
     "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                    frame_generation=False, frame_cap="60 fps",
                    ray_tracing=False, reflections_hold=True, ambient=0.8,
-                   stats_overlay=True, skip_intro=True, fullscreen=True),
+                   stats_overlay=True, fullscreen=True),
     "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                  frame_generation=False, frame_cap="60 fps",
                  ray_tracing=False, reflections_hold=True, ambient=0.8,
-                 stats_overlay=True, skip_intro=True, fullscreen=True),
+                 stats_overlay=True, fullscreen=True),
     "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                   frame_generation=False, frame_cap="60 fps",
                   ray_tracing=False, reflections_hold=True, ambient=0.8,
-                  stats_overlay=True, skip_intro=True, fullscreen=True),
+                  stats_overlay=True, fullscreen=True),
     # S70 and S700: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). S70: 1440p. S700: 4K
     # output rendered at 1440p; it uses up to 15.7 GB of the card's memory. Both with the title's own
     # upscaler and without frame generation, as Slaktarn chose on this base (2026-12-01): FSR 4 renders
@@ -554,11 +553,11 @@ PRESETS: dict[str, dict] = {
     "S70": dict(resolution="2560x1440", upscaler="game", fsr_quality="Quality", fsr4=True,
                 frame_generation=False, frame_cap="60 fps",
                 ray_tracing=False, reflections_hold=True, ambient=0.8,
-                stats_overlay=True, skip_intro=True, fullscreen=True),
+                stats_overlay=True, fullscreen=True),
     "S700": dict(resolution="3840x2160", upscaler="game", fsr_quality="Quality", fsr4=True,
                  frame_generation=False, frame_cap="60 fps",
                  ray_tracing=False, reflections_hold=True, ambient=0.8,
-                 stats_overlay=True, skip_intro=True, fullscreen=True),
+                 stats_overlay=True, fullscreen=True),
 }
 
 
@@ -639,7 +638,8 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
         "VICTORY_PANEL": ("compact" if s.stats_overlay_style == "compact" else "1") if s.stats_overlay else "0",
-        "SKIP_INTRO": "1" if s.skip_intro else "0",
+        # No skipping of the intro: it cut the game's video (green TVs) and pressed Enter by itself.
+        "SKIP_INTRO": "0",
         "GAME_DIR": str(s.game_path()),
         "VALHALLA_HOME": str(STORE),
         "VICTORY_ONE_PAD": "1",
@@ -1305,8 +1305,6 @@ def run_window() -> int:
             rows.add("Overlay style", "Compact is one small line; Full has the frame, the CPU, the GPU and memory. "
                      "Shift+F3 changes it while playing.",
                      self.stats_overlay_style)
-            self.skip_intro = Toggle()
-            rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
             self.hw_log = Toggle()
             rows.add("Hardware log", "GPU and CPU once a second, beside the game's log.", self.hw_log)
             v.addStretch(1)
@@ -1479,7 +1477,7 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing,
-                    self.stats_overlay, self.skip_intro, self.hw_log,
+                    self.stats_overlay, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
 
         def connect_changes(self) -> None:
@@ -1506,7 +1504,6 @@ def run_window() -> int:
             self.frame_generation.setChecked(s.frame_generation)
             self.stats_overlay.setChecked(s.stats_overlay)
             self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
-            self.skip_intro.setChecked(s.skip_intro)
             self.hw_log.setChecked(s.hw_log)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
             self.mouse_sens.setValue(int(round(s.mouse_sens * 100)))
@@ -1537,7 +1534,6 @@ def run_window() -> int:
             s.frame_generation = self.frame_generation.isChecked()
             s.stats_overlay = self.stats_overlay.isChecked()
             s.stats_overlay_style = self.stats_overlay_style.currentData()
-            s.skip_intro = self.skip_intro.isChecked()
             s.hw_log = self.hw_log.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
             s.mouse_sens = self.mouse_sens.value() / 100
@@ -2333,7 +2329,7 @@ def selftest() -> int:
     # Every variable any setting sets is read: by the runtime's sources, the
     # launch scripts, or Proton (the FSR 4 upgrade).
     every = Settings(upscaler="fsr", fsr4=True, frame_generation=True, ray_tracing=True,
-                     stats_overlay=False, skip_intro=False)
+                     stats_overlay=False)
     names = set(launch_env(every)) | {"NO_HW_LOG"}
     # (VALHALLA_SOURCE: another checkout, for a branch that is not merged yet.)
     tree = Path(os.environ.get("VALHALLA_SOURCE") or BASE.parent)

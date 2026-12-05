@@ -152,6 +152,8 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 - **FSR Ultra Performance is gone from the launcher**: the program takes render scales from 0.5 to 1.0, so it
   was refused and the game rendered at full size. The other modes were checked: Performance renders
   1280x720 for a 2560x1440 picture.
+- **"Skip the intro" is gone from the launcher:** it cut the game's video (green TVs) and pressed Enter by
+  itself through the menus. The game now always starts as on the console.
 - Two switches to try, off by default: `VICTORY_KEEP_SHOWN=3` (a waiting texture slot keeps its picture even
   when the card is short of memory; from VIctory-xmem #503) and `VICTORY_HDR_CLAMP=1` (bright pixels held to
   the console's range, against glitter; from ReVIctory). The second makes the first start translate the
@@ -547,7 +549,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_PANEL=1` (or `compact`) | The numbers' panel at the start (F3 shows and hides it) |
 | `VICTORY_KBM=1` | Keyboard and mouse play |
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
-| `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (launcher: Skip the intro) |
+| `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (not used by the launcher) |
 | `RT=1` | The title's ray tracing |
 
 ## Troubleshooting
@@ -566,7 +568,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
 | World black under the interface | `./linux/setup-dlls.sh` (step 4): the 10.0.x `d3dcompiler_47.dll` |
 | Very slow while driving | The [Proton patches](docs/proton-patches.md); ray tracing off |
-| TVs show a green, glitching picture | Update (TOOLS, Update): "Skip the intro" now skips only the first 90 seconds' movies |
+| TVs show a green, glitching picture, or the menus click through by themselves | Update (TOOLS, Update): the launcher no longer has "Skip the intro" (2026-12-05), which cut the game's video and pressed Enter for you |
 | A crash after 10 to 90 minutes, `unhandled exception ... +0x2215c35` | Update to 2026-12-05.2 or later (TOOLS, Update); if it still happens, Copy a report into [#49](https://github.com/Slaktarn700/SlaktarnVI/issues/49) |
 | It ends without a word | Started from VS Code or another Electron program, it can inherit a realtime limit of 0 and the kernel ends it (found by Fedalv): start it from a terminal of its own or the desktop's menu |
 | Mouse stuck, or the wrong keys | Alt+Tab or F2; Caps Lock for the other layout; check `keys.txt` |
