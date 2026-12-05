@@ -38,6 +38,9 @@ float4 alone(V v) : SV_Target {
 }
 "#;
 
+/// What the area around a box is cleared to.
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -138,7 +141,7 @@ impl Composer {
         size: (u32, u32),
     ) -> windows::core::Result<()> {
         let pso = self.pso.clone();
-        self.draw(host, slot, list, planes, back, size, None, &pso)
+        self.draw(host, slot, list, planes, back, size, None, &pso, BLACK)
     }
 
     /// As [`Composer::record`], into the box `inside` (left, top, width,
@@ -157,12 +160,13 @@ impl Composer {
         inside: (u32, u32, u32, u32),
     ) -> windows::core::Result<()> {
         let pso = self.pso.clone();
-        self.draw(host, slot, list, planes, back, size, Some(inside), &pso)
+        self.draw(host, slot, list, planes, back, size, Some(inside), &pso, BLACK)
     }
 
     /// `over` alone, scaled onto `to` of `size`, which is a render target in
     /// the composer's format; `over` is readable by the pixel stage. In one
     /// slot either this or [`Composer::record`].
+    #[allow(dead_code)] // (the interface plane with frame generation now goes through `resample`)
     pub(crate) fn scale(
         &mut self,
         host: &Host,
@@ -173,7 +177,26 @@ impl Composer {
         size: (u32, u32),
     ) -> windows::core::Result<()> {
         let pso = self.alone.clone();
-        self.draw(host, slot, list, [over, over], to, size, None, &pso)
+        self.draw(host, slot, list, [over, over], to, size, None, &pso, BLACK)
+    }
+
+    /// `plane` (pixel-shader readable) scaled into `rect` of `target` (a render target of
+    /// `size`), alpha and all, transparent around it: for frame generation, which composes the
+    /// interface over every frame itself. From lobomfz/VIctory-xmem ed52726 (ARustyOven), on
+    /// this composer's own drawing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resample(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        plane: (&ID3D12Resource, DXGI_FORMAT),
+        target: &ID3D12Resource,
+        size: (u32, u32),
+        rect: (u32, u32, u32, u32),
+    ) -> windows::core::Result<()> {
+        let pso = self.alone.clone();
+        self.draw(host, slot, list, [plane, plane], target, size, Some(rect), &pso, [0.0; 4])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -187,6 +210,7 @@ impl Composer {
         (width, height): (u32, u32),
         inside: Option<(u32, u32, u32, u32)>,
         pso: &ID3D12PipelineState,
+        clear: [f32; 4],
     ) -> windows::core::Result<()> {
         let (left, top, w, h) = inside.unwrap_or((0, 0, width, height));
         while self.views.len() <= slot {
@@ -229,7 +253,7 @@ impl Composer {
             }
             let rtv = host.rtv(Some(back), None);
             if inside.is_some() {
-                list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+                list.ClearRenderTargetView(rtv, &clear, None);
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);

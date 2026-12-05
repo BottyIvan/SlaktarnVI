@@ -686,6 +686,10 @@ def launch_env(s: Settings) -> dict[str, str]:
             env["PROTON_FSR4_UPGRADE"] = "1"
         if s.frame_generation:
             env["VICTORY_FIDELITYFX_FRAMEGEN"] = "1"
+            # Without the proxy swap chain: on RADV its own queue made vkd3d-proton stagger ours,
+            # about 6 ms idle a real frame (upstream f35459c); measured here 2026-12-05: FSR 4
+            # Quality with frame generation at 40.7 real fps against 44.0 with neither.
+            env["VICTORY_FIDELITYFX_FRAMEGEN_DIRECT"] = "1"
     if s.ray_tracing:
         env["RT"] = "1"
     return env
@@ -2099,6 +2103,7 @@ def selftest() -> int:
         assert not {"VICTORY_UPSCALER", "VICTORY_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_FRAMEGEN", "FSR4_UPGRADE"} & set(own), own
     fsr = launch_env(Settings(upscaler="fsr", frame_generation=True))
     assert fsr["VICTORY_UPSCALER"] == "7" and fsr["VICTORY_FFX_SCALE"] == "0.6667" and fsr["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", fsr
+    assert fsr["VICTORY_FIDELITYFX_FRAMEGEN_DIRECT"] == "1", fsr
     assert fsr["FSR4_UPGRADE"] == "1" and fsr["VICTORY_FSR_VERSION"] == "4", fsr
     assert "RT" not in env and env["VALHALLA_HOME"] == str(STORE), env
     # A card of 8 GB: the same at 1080p, and that is the preset there.

@@ -152,6 +152,11 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 - **FSR Ultra Performance is gone from the launcher**: the program takes render scales from 0.5 to 1.0, so it
   was refused and the game rendered at full size. The other modes were checked: Performance renders
   1280x720 for a 2560x1440 picture.
+- **Frame generation costs far less (2026-12-05.4):** it now runs without the extra "proxy" swap chain, which on
+  RADV left the graphics card idle about 6 ms of every real frame (from VIctory-xmem, by coil111; the launcher
+  turns it on with frame generation). Measured here at the same place: FSR 4 Quality with frame generation
+  40.7 real fps (about twice that shown), against 44.0 with neither; before, frame generation cost 10 to 15% of
+  the real rate.
 - **Later the same day (2026-12-05.3):** surfaces whose texture is not made yet show neutral grey instead of
   green or black patches (from VIctory-xmem #557 by deebsy); rivers and pools no longer drag the player or a
   boat one way (the water's flow map reaches the game's physics; from ReVIctory); a texture's early upload no
@@ -488,9 +493,11 @@ On cards under 9 GB every preset is 1080p; the 4K ones on cards under 15 GB, or 
 
 ### Frame generation
 
-One generated frame for each real one (2x), with FSR. On this base the real rate falls a lot with it (20 to 23
-real fps while driving, 37 without), so it is off in the presets and not recommended yet. Motion looks smoother
-with it; the title still reacts at its real rate.
+One generated frame for each real one (2x), with FSR. Since 2026-12-05.4 it runs without the extra "proxy" swap
+chain and costs about 4 to 5% of the real rate (40.7 real fps with FSR 4 Quality and frame generation against
+44.0 with neither, same place); before it cost 10 to 15%. It is still off in the presets: turn it on in the
+launcher when the real rate is already near 40. Motion looks smoother with it; the game still reacts at its real
+rate.
 
 ## Keyboard and mouse
 
