@@ -152,6 +152,11 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 - **FSR Ultra Performance is gone from the launcher**: the program takes render scales from 0.5 to 1.0, so it
   was refused and the game rendered at full size. The other modes were checked: Performance renders
   1280x720 for a 2560x1440 picture.
+- **Later the same day (2026-12-05.3):** surfaces whose texture is not made yet show neutral grey instead of
+  green or black patches (from VIctory-xmem #557 by deebsy); rivers and pools no longer drag the player or a
+  boat one way (the water's flow map reaches the game's physics; from ReVIctory); a texture's early upload no
+  longer throws away a newer refresh (from Darner); and the log says plainly when the game executable is not
+  version 1.0.2.1.
 - **"Skip the intro" is gone from the launcher:** it cut the game's video (green TVs) and pressed Enter by
   itself through the menus. The game now always starts as on the console.
 - Two switches to try, off by default: `VICTORY_KEEP_SHOWN=3` (a waiting texture slot keeps its picture even
