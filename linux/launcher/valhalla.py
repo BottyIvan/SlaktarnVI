@@ -1814,19 +1814,37 @@ def run_window() -> int:
             self.nav.button(4).setChecked(True)
             self.run_steps([["bash", str(BASE / "setup-driver.sh")]], dict(os.environ))
 
+        def tools_idle(self) -> None:
+            """The Tools buttons back, once no step runs."""
+            self.tool = None
+            self.prepare_button.setEnabled(True)
+            self.prepare_button.setText("Prepare")
+            self.setup_button.setEnabled(True)
+            self.setup_button.setText("Set up Proton")
+            self.driver_button.setEnabled(True)
+            self.driver_button.setText("Set up the driver")
+            self.dlls_button.setEnabled(True)
+            self.dlls_button.setText("Get the DLLs")
+            self.update_button.setText("Update")
+            self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+
+        def steps_failed(self, reason: str) -> None:
+            """A step failed: the steps after it are not run, nothing is called done and Play does not follow
+            (PR #45 by BottyIvan)."""
+            log(f"failed: {reason}")
+            self.tools_idle()
+            self.preparing = False
+            self.play_after_prepare = False
+            updating, self.updating = getattr(self, "updating", None), None
+            self.refresh()
+            self.tick()
+            self.console_out.appendPlainText(f"\nFailed: {reason}")
+            if updating is not None:
+                QMessageBox.warning(self, "Valhalla", f"The update failed: {reason}.\n\nIts output is in TOOLS.")
+
         def run_steps(self, steps: list[list[str]], env: dict[str, str]) -> None:
             if not steps:
-                self.tool = None
-                self.prepare_button.setEnabled(True)
-                self.prepare_button.setText("Prepare")
-                self.setup_button.setEnabled(True)
-                self.setup_button.setText("Set up Proton")
-                self.driver_button.setEnabled(True)
-                self.driver_button.setText("Set up the driver")
-                self.dlls_button.setEnabled(True)
-                self.dlls_button.setText("Get the DLLs")
-                self.update_button.setText("Update")
-                self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+                self.tools_idle()
                 if getattr(self, "preparing", False):
                     self.preparing = False
                     if shaders_prepared():
@@ -1861,11 +1879,23 @@ def run_window() -> int:
                 log(text)
             proc.readyReadStandardOutput.connect(said)
 
-            def done(code: int, *_: object) -> None:
+            def done(code: int, status: QProcess.ExitStatus) -> None:
                 log(f"ended, code {code}: {' '.join(steps[0][1:])}")
-                if not self.closing:  # (a window being closed has no buttons left to set)
+                if self.tool is not proc or self.closing:  # (a window being closed has no buttons left to set)
+                    return
+                name = next((Path(a).name for a in steps[0] if a.endswith(".sh")), Path(steps[0][0]).name)
+                if status != QProcess.ExitStatus.NormalExit:
+                    self.steps_failed(f"{name} crashed (code {code})")
+                elif code != 0:
+                    self.steps_failed(f"{name} ended with code {code}")
+                else:
                     self.run_steps(steps[1:], env)
             proc.finished.connect(done)
+
+            def not_started(error: QProcess.ProcessError) -> None:
+                if error == QProcess.ProcessError.FailedToStart and self.tool is proc and not self.closing:
+                    self.steps_failed(f"could not start {steps[0][0]}: {proc.errorString()}")
+            proc.errorOccurred.connect(not_started)
             log("$ " + " ".join(steps[0][1:]))
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
             self.tool = proc

@@ -114,7 +114,7 @@ main() {
         *" fedora "*|*" rhel "*)
             install_cmd="sudo dnf install git curl unzip python3 gcc gcc-c++ make ninja-build glslang flex bison autoconf pkgconf libdrm-devel zlib-devel libzstd-devel elfutils-libelf-devel expat-devel systemd-devel wayland-devel libX11-devel libxcb-devel xcb-util-keysyms-devel libxshmfence-devel libXrandr-devel spirv-tools-devel" ;;
         *" debian "*|*" ubuntu "*)
-            install_cmd="sudo apt install git curl unzip build-essential ninja-build glslang-tools flex bison autoconf pkg-config python3-venv libdrm-dev zlib1g-dev libzstd-dev libelf-dev libexpat1-dev libudev-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-keysyms1-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev spirv-tools" ;;
+            install_cmd="sudo apt install git curl unzip build-essential ninja-build glslang-tools flex bison autoconf pkg-config python3-venv libdrm-dev zlib1g-dev libzstd-dev libelf-dev libexpat1-dev libudev-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-keysyms1-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev spirv-tools-dev" ;;
     esac
     find_missing
     if (( ${#missing[@]} )); then
