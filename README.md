@@ -23,10 +23,27 @@
 
 ---
 
-> [!WARNING]
-> **Linux only, AMD Radeon only.** This build runs under Proton on Linux with a copy of Mesa's AMD
-> driver that it builds for itself. **Windows, NVIDIA and Intel are not supported**, and on this base
-> they cannot be: the program relies on that driver. Please use a project made for your system.
+> [!CAUTION]
+> ## Linux and AMD Radeon only
+>
+> | Your PC | Does SlaktarnVI run? |
+> |---|---|
+> | **Linux** with an **AMD Radeon** card (8 GB or more, resizable BAR on; tested on RDNA 4, RDNA 3 recommended too, RDNA 2 reported to run) | **Yes** |
+> | Windows, with any card | **No** |
+> | Linux with an NVIDIA or Intel card | **No** |
+> | Steam Deck or other AMD handhelds | Not tested |
+>
+> The program runs under Proton with a copy of Mesa's AMD driver (RADV) that it builds for itself, and it
+> relies on that driver: the game's memory is mapped straight into the card. Windows' drivers and NVIDIA's
+> cannot do that, so on this base those systems **cannot** be supported, not "not yet".
+>
+> **Installing through a launcher does not change this.** Launchers that list many projects (VILauncher,
+> i95, ViceLauncher and others) may offer SlaktarnVI on Windows too: there it stops at the start with
+> "unified memory is not there", and since 2026-12-05 the log says plainly that Windows is not supported.
+> On Windows or with an NVIDIA card, please choose a project made for your system.
+>
+> When you report a problem or rate this project, please say your system: reports from Windows or NVIDIA
+> describe a PC it was never made for.
 
 > [!IMPORTANT]
 > **No game files, code or assets are in this repository, and no binaries built from them.**
@@ -44,6 +61,7 @@ forks with their authors' names ([Credits](#credits-and-license)).
 
 **1. Before you begin**
 
+- **Linux**: Arch or CachyOS, Fedora, Debian or Ubuntu (Bazzite inside a Fedora distrobox). Not Windows.
 - An **AMD Radeon** card (RDNA 3 or 4 recommended) with **resizable BAR** on: in the BIOS, "Above 4G Decoding"
   and "Re-Size BAR" (or "Smart Access Memory").
 - **Steam** with **Proton Experimental** installed: in Steam, Library, search "Proton Experimental", Install.
@@ -57,6 +75,13 @@ curl -fsSL https://raw.githubusercontent.com/Slaktarn700/SlaktarnVI/main/install
 
 Answer its questions. It asks before it installs anything (sudo then asks for your password) and where your
 game is. The first time takes 20 to 40 minutes.
+
+You do **not** download anything else by hand: the command gets everything itself, each file from its maker's
+own release and kept only if its checksum matches. That includes the Windows DLLs the game needs (Microsoft's
+`d3dcompiler_47.dll` and `dxil.dll`, AMD's FidelityFX `amd_fidelityfx_upscaler_dx12.dll` and
+`amd_fidelityfx_framegeneration_dx12.dll`), the driver copy and Proton, all built or fetched for you. Only Steam's
+Proton Experimental (step 1) and your game files are yours to provide. If a DLL is ever reported missing, the
+launcher's **TOOLS, Get the DLLs** fetches it again.
 
 **3. Play**
 
