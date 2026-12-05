@@ -438,7 +438,8 @@ FSR_QUALITY = [
     ("Quality", 0.6667),
     ("Balanced", 0.5882),
     ("Performance", 0.5),
-    ("Ultra Performance", 0.3333),
+    # (No Ultra Performance: the program takes 0.5 to 1.0, and 0.3333 was refused, so the game
+    # rendered at its own full size: issue #48 of the public repository.)
 ]
 # Name, frame interval the title is paced at (ms): whole vblanks of 60 Hz, as
 # on the console. (16 ms ticks put 30 fps video on a 2-2-2-3 tick cadence:
@@ -1264,7 +1265,7 @@ def run_window() -> int:
             self.fsr_quality = QComboBox()
             for name, scale in FSR_QUALITY:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
-            rows.add("FSR quality", "The share of the output the game renders before upscaling. Ultra Performance gives a third at 3840x2160, 38% at 2560x1440 and 50% below that.", self.fsr_quality)
+            rows.add("FSR quality", "The share of the output the game renders before upscaling: Quality 67%, Balanced 59%, Performance 50%, Native AA 100%.", self.fsr_quality)
             self.fsr4 = Toggle()
             rows.add("FSR 4", "Machine-learning upscaling on Radeon RX 9000 cards; on others FSR 3.1 is used by itself.", self.fsr4)
             self.frame_generation = Toggle()

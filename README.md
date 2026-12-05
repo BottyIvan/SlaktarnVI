@@ -103,6 +103,31 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 ### What is new
 
 <details open>
+<summary><b>2026-12-05: the long-session crash, less memory, no indoor specks</b></summary>
+
+- **The crash after 10 to 90 minutes** (`unhandled exception ... +0x2215c35`, also `+0xad533c` and
+  `+0x2626911`): two of the title's worker threads could change the same entry of its own memory allocator at
+  once, which broke its lists; the title then hung until its watchdog ended it. The entry is now changed under
+  the title's own lock. From VIctory-xmem (#466 by vMohammad24); reported gone after hours of play there. Here:
+  both patches apply to the 1.0.2.1 executable; please report if it still happens.
+- **1.5 GB less video memory**: the title's textures are placed with tight alignment where the driver allows
+  it, and upload buffers are used again instead of made anew (both from VIctory-xmem, by Jenslee Dsouza).
+  Measured here at the same spot: 11.9 GB in use instead of 13.4 GB, textures let go for lack of room 192 MB
+  instead of 2,178 MB, the same frame rate.
+- **No glowing dust and haze indoors**: without ray tracing, the title lit indoor dust and smoke with the
+  open sky's light (white specks, a pale veil). That light is now held to the light around
+  (`VICTORY_AMBIENT_ALPHA`, on; `0` for the old look). From VIctory-xmem (by Spel0).
+- **FSR Ultra Performance is gone from the launcher**: the program takes render scales from 0.5 to 1.0, so it
+  was refused and the game rendered at full size. The other modes were checked: Performance renders
+  1280x720 for a 2560x1440 picture.
+- Two switches to try, off by default: `VICTORY_KEEP_SHOWN=3` (a waiting texture slot keeps its picture even
+  when the card is short of memory; from VIctory-xmem #503) and `VICTORY_HDR_CLAMP=1` (bright pixels held to
+  the console's range, against glitter; from ReVIctory). The second makes the first start translate the
+  shaders again.
+
+</details>
+
+<details>
 <summary><b>2026-12-02: a new base, steadier light, fewer flashes</b></summary>
 
 - **A new base: VIctory-xmem.** The title's memory is mapped straight into the card by a patched RADV
@@ -185,7 +210,6 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 - Without ray tracing the light still follows the title's own exposure (its eye adaptation) and, out of
   doors, its own sky light, which change with the view. Ceilings can look dark when you look up while facing
   a bright window.
-- Bright dust specks float in some sunlit rooms.
 - Textures can still arrive late or flash for a moment in places; please report where.
 - Ray tracing is slow and has picture problems.
 - Keyboard and mouse: some button meanings are guesses (change them in `keys.txt`); in vehicles the mouse
@@ -412,7 +436,6 @@ On cards under 9 GB every preset is 1080p; the 4K ones on cards under 15 GB, or 
 | **Quality** | 67% | 1706x960 | 2560x1440 |
 | Balanced | 59% | 1505x847 | 2258x1270 |
 | Performance | 50% | 1280x720 | 1920x1080 |
-| Ultra Performance | 33% at 4K, 37.5% at 1440p, else 50% | 960x540 | 1280x720 |
 
 > [!TIP]
 > A lower mode helps only where the **graphics card** is the limit. By hand: `VICTORY_FSR_VERSION=4` or `3`.
