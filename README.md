@@ -64,8 +64,9 @@ forks with their authors' names ([Credits](#credits-and-license)).
 - **Linux**: Arch or CachyOS, Fedora, Debian or Ubuntu (Bazzite inside a Fedora distrobox). Not Windows.
 - An **AMD Radeon** card (RDNA 3 or 4 recommended) with **resizable BAR** on: in the BIOS, "Above 4G Decoding"
   and "Re-Size BAR" (or "Smart Access Memory").
+- **16 GB of RAM** at least (32 GB recommended): the game needs about 12 GB of it free when it starts.
 - **Steam** with **Proton Experimental** installed: in Steam, Library, search "Proton Experimental", Install.
-- Your own copy of the game.
+- Your own copy of the game, **version 1.0.2.1**: the fixes are made for that build, and another one stops at the start.
 
 **2. Open a terminal and paste this**
 
@@ -103,7 +104,7 @@ To update later, paste the same command again.
 | **Screens** | Windowed or borderless full screen; on an ultrawide screen the picture keeps its shape, with black bars beside it |
 | **Launcher** | Presets, resolution, upscaler, controls, the driver and Proton set-up, shader and pipeline preparation, logs, launcher music (a file of your own, from a chosen second, looped, with volume and mute) |
 | **Numbers on screen** | F3: rendered and displayed rate, upscaler, frame time, 30 s high, low and average, draws, CPU, GPU, RAM, VRAM |
-| **Ray tracing** | Works, slower by about a third, with picture problems: off in the presets |
+| **Ray tracing** | Works, about 40% slower (22.6 against 38 fps in two short drives from the same save, 2026-12-05) and with picture problems: off in the presets |
 
 ## Status
 
@@ -124,6 +125,12 @@ no frame generation:
 The two releases differ in base and in upscaler (the previous one used FSR 4 Quality, the presets now use
 the title's own), so the comparison is of what you get, not of equal work. Scene cuts still drop for a
 moment. The goal is a steady 30 real frames a second without ray tracing, then with it.
+
+> [!NOTE]
+> **Ratings on community trackers are mostly of the previous release.** The reports there (8 to 11 fps) were
+> made before 2026-12-02, with ray tracing on (the S70 preset had it on until 2026-12-01), and close to half of
+> them from Windows or NVIDIA, which this project does not support. If you test the current release, a new
+> report with your system named helps everyone.
 
 ### What is new
 
@@ -231,6 +238,12 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 
 ### Known problems
 
+- **The crash after 10 to 90 minutes** (`+0x2215c35`) has a fix in 2026-12-05.2 that is reported to work after
+  hours of play elsewhere; tested here only in short runs. Please report if it still happens ([#49](https://github.com/Slaktarn700/SlaktarnVI/issues/49)).
+- AMD FSR can look soft in every mode ([#48](https://github.com/Slaktarn700/SlaktarnVI/issues/48)): the render size changes with the mode as
+  it should; whether the title moves its camera by the sub-pixel steps FSR needs is being looked into.
+- Water was seen to disappear for good during a jet ski mission on the High preset ([#55](https://github.com/Slaktarn700/SlaktarnVI/issues/55)), and an indoor wall
+  to turn dark ([#50](https://github.com/Slaktarn700/SlaktarnVI/issues/50)): not reproduced yet.
 - Scene cuts drop the frame rate for a moment; the first start prepares every pipeline (several minutes).
 - Without ray tracing the light still follows the title's own exposure (its eye adaptation) and, out of
   doors, its own sky light, which change with the view. Ceilings can look dark when you look up while facing
@@ -239,8 +252,8 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 - Ray tracing is slow and has picture problems.
 - Keyboard and mouse: some button meanings are guesses (change them in `keys.txt`); in vehicles the mouse
   buttons do nothing yet.
-- Not supported: Windows, NVIDIA, Intel. Not tested here: AMD cards other than RDNA 4. Several fixes came from
-  people who reported them.
+- Not supported: Windows, NVIDIA, Intel ([above](#linux-and-amd-radeon-only)). Not tested here: AMD cards other
+  than RDNA 4. Several fixes came from people who reported them.
 
 ## Quick start
 
@@ -541,13 +554,20 @@ What the launcher sets, for runs without it. Any of these in the environment win
 
 | What you see | Try |
 |---|---|
+| **On Windows:** "unified memory is not there", or "Windows is not supported" | This project runs on Linux with an AMD card only ([above](#linux-and-amd-radeon-only)), also when a launcher offers it on Windows |
+| Ubuntu or Debian: "still missing: SPIRV-Tools" although `spirv-tools` is installed | Update: the check needs `spirv-tools-dev` (fixed 2026-12-05); or `sudo apt install spirv-tools-dev` |
+| "no bin/x64/dxil.dll in the DirectX Shader Compiler's zip" | Update: Microsoft's zip names its files with backslashes (fixed 2026-12-05) |
+| The log says "outside the image" for every patch and the game stops at the start | Your game executable is not build 1.0.2.1; use that version |
+| Shaders not prepared: "files read 0, walk errors 1" | The game folder's name ends with a dot or a space, which Wine drops: rename the folder and choose it again |
 | `cargo install cargo-xwin` fails, or the build says `can't find crate for core` or that the target `x86_64-pc-windows-msvc` is not installed | Your distribution's Rust is in use: install rustup and use `./linux/setup-build.sh` (step 1). A `linker cc not found`: install a C compiler |
 | It does not start | The launcher says why; also Tools, "The launcher's log" |
 | "The driver is not built yet" or "of another patch" | Run `./linux/setup-driver.sh` (again after an update) |
+| "not enough free memory: ... (12 GB or more are needed)" | Close other programs; the game needs about 12 GB of RAM free |
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
 | World black under the interface | `./linux/setup-dlls.sh` (step 4): the 10.0.x `d3dcompiler_47.dll` |
 | Very slow while driving | The [Proton patches](docs/proton-patches.md); ray tracing off |
 | TVs show a green, glitching picture | Update (TOOLS, Update): "Skip the intro" now skips only the first 90 seconds' movies |
+| A crash after 10 to 90 minutes, `unhandled exception ... +0x2215c35` | Update to 2026-12-05.2 or later (TOOLS, Update); if it still happens, Copy a report into [#49](https://github.com/Slaktarn700/SlaktarnVI/issues/49) |
 | It ends without a word | Started from VS Code or another Electron program, it can inherit a realtime limit of 0 and the kernel ends it (found by Fedalv): start it from a terminal of its own or the desktop's menu |
 | Mouse stuck, or the wrong keys | Alt+Tab or F2; Caps Lock for the other layout; check `keys.txt` |
 | W fires on foot | The vehicle keys are in use: Caps Lock |
@@ -591,11 +611,15 @@ GPL-3.0-or-later, as VIctory and VIctory-xmem (see [LICENSE](LICENSE)).
   [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, through the forks of avatarmanz,
   fxceless, DexNom, Belobug, FQY55kai, myokex, triippywhale, trustno1-coder, PastiiJay, Geckomacabre and
   cxy0072019-sketch.
-- **Taken into this fork, under their authors' names:** ARustyOven, Bushyon, TreXito, psychonaut0, Not4Eric,
-  MathiewMay, LOCKhart07, k-qno1, Unverifiedd; earlier Timmybread22, BottyIvan and Molier.
+- **Taken into this fork, under their authors' names:** vMohammad24 (the range allocator fix, the long-session
+  crash), Jenslee Dsouza (tight texture placement, upload buffers used again), Spel0 (indoor dust light),
+  YaBulochka (textures kept while waiting), ARustyOven, Bushyon, TreXito, psychonaut0, Not4Eric, MathiewMay,
+  LOCKhart07, k-qno1, Unverifiedd; BottyIvan (the desktop entry, Tools steps that stop on a failure, full
+  screen, the compact overlay); earlier Timmybread22 and Molier.
 - **Ideas and code ported by hand, credited in the code:** ReVIctory by ReTerryDavis and zeex64 (the
-  title's camera, light rules), foxhound by readmet3xt-lab (partly mapped textures), jaxe by eikkapine (keeping
+  title's camera, light rules, the HDR clamp from MiniVI), foxhound by readmet3xt-lab (partly mapped textures), jaxe by eikkapine (keeping
   textures shown, the grey stand-in's alpha), Leila by tshado (grey for waiting slots), VIctory-Belobug-AMD by
   beloooo (the stand-in light), and the forks of ivall, HexNomad23, fcompanies, MJ26gaming and borntofrag34.
 
-Thank you to everyone who reports, measures and sends patches.
+Thank you to everyone who reports, measures and sends patches, among them fasjgkgjalksjkgau, who found why
+`dxil.dll` was not found, and the testers whose logs led to the fixes above.
