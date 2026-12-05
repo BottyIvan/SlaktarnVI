@@ -259,9 +259,9 @@ PY
     if (( MENU )); then
         apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
         mkdir -p "$apps"
-        printf '%s\n' "[Desktop Entry]" "Type=Application" "Name=SlaktarnVI" "GenericName=Valhalla launcher" \
-            "Comment=Xbox Series compatibility layer for Linux and AMD Radeon" "Exec=\"$DIR/linux/valhalla.sh\"" \
-            "Icon=applications-games" "Terminal=false" "Categories=Game;" > "$apps/slaktarnvi.desktop"
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" == Exec=* ]]; then printf 'Exec="%s"\n' "$DIR/linux/valhalla.sh"; else printf '%s\n' "$line"; fi
+        done < "$L/slaktarnvi.desktop" > "$apps/slaktarnvi.desktop"
         note "in your applications menu: SlaktarnVI"
     fi
 
