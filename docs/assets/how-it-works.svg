@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="236" viewBox="0 0 1280 236" role="img" aria-labelledby="t d">
+  <title id="t">How SlaktarnVI runs the game</title>
+  <desc id="d">The Valhalla launcher sets things up and starts larp. larp runs your copy of the title and translates its shaders. Proton Experimental runs it on Linux, with vkd3d-proton for Direct3D 12. AMD's Linux driver, RADV, draws it on your Radeon.</desc>
+  <rect width="1280" height="236" fill="#0e1116"/>
+  <g font-family="Inter, Segoe UI, Helvetica Neue, Arial, sans-serif">
+    <!-- Four steps, 272 wide, 24 apart, from x 40. -->
+    <g fill="#161b22" stroke="#262d36" stroke-width="1">
+      <rect x="40.5" y="40.5" width="271" height="139"/>
+      <rect x="352.5" y="40.5" width="271" height="139"/>
+      <rect x="664.5" y="40.5" width="271" height="139"/>
+      <rect x="976.5" y="40.5" width="263" height="139"/>
+    </g>
+    <rect x="40" y="40" width="272" height="3" fill="#e5484d"/>
+    <g font-size="12" font-weight="600" fill="#e5484d" letter-spacing="2">
+      <text x="64" y="76">SLAKTARNVI</text>
+    </g>
+    <g font-size="12" font-weight="600" fill="#6b7585" letter-spacing="2">
+      <text x="376" y="76">LARP</text>
+      <text x="688" y="76">PROTON</text>
+      <text x="1000" y="76">DRIVER</text>
+    </g>
+    <g font-size="22" font-weight="700" fill="#f4f5f7">
+      <text x="64" y="110">Valhalla launcher</text>
+      <text x="376" y="110">Runs the title</text>
+      <text x="688" y="110">Proton Experimental</text>
+      <text x="1000" y="110">RADV</text>
+    </g>
+    <g font-size="14" fill="#9aa1ad">
+      <text x="64" y="138">Presets, setup, updates,</text>
+      <text x="64" y="158">logs and the stats box</text>
+      <text x="376" y="138">Translates its shaders and</text>
+      <text x="376" y="158">lights it with ray tracing</text>
+      <text x="688" y="138">Wine and vkd3d-proton,</text>
+      <text x="688" y="158">Direct3D 12 on Vulkan</text>
+      <text x="1000" y="138">AMD's Linux driver,</text>
+      <text x="1000" y="158">Mesa, on your Radeon</text>
+    </g>
+    <!-- Arrows between the steps. -->
+    <g stroke="#4b5563" stroke-width="2" fill="none">
+      <path d="M318 110 H344"/><path d="M338 104 L344 110 L338 116"/>
+      <path d="M630 110 H656"/><path d="M650 104 L656 110 L650 116"/>
+      <path d="M942 110 H968"/><path d="M962 104 L968 110 L962 116"/>
+    </g>
+    <text x="40" y="214" font-size="13" fill="#6b7585">Your game folder is only read. Caches, settings and logs stay in ~/.local/share/larp-linux.</text>
+  </g>
+</svg>
