@@ -473,7 +473,7 @@ class Settings:
     fullscreen: bool = False
     upscaler: str = "fsr"  # "game": the title's own; "fsr": AMD FSR on the host
     fsr_quality: str = "Quality"
-    fsr4: bool = True  # FSR 4 (machine learning, RX 9000) in place of FSR 3.1 (LARP_FSR_VERSION=3 when off)
+    fsr4: bool = True  # FSR 4 where the card's runtime takes it (else FSR 3.1 by itself); LARP_FSR_VERSION=3 when off
     frame_generation: bool = True
     fg_kind: str = FG_KINDS[0][0]
     frame_cap: str = "60 fps"
@@ -846,16 +846,19 @@ def launch_env(s: Settings) -> dict[str, str]:
         "LARP_PANEL_STYLE": stats_style(s)[1],
         "LARP_PANEL_DETAIL": stats_style(s)[3],
     }
-    # AMD FSR (4 on RX 9000 cards, else 3.1 by itself) and its frame generation; without AMD's
-    # DLLs the title's own upscaler.
+    # AMD FSR (4 where the card's runtime takes it, else 3.1 by itself) and its frame generation;
+    # without AMD's DLLs the title's own upscaler.
     # (Asked whatever the upscaler now: the game's menu can turn FSR on for the next start.)
     if fsr_there():
-        if s.fsr4 and can_fsr4():
-            # Proton's amdxc64.dll offers AMD's FSR 4 (its amdxcffx64.dll in the prefix) only
-            # when asked; the runtime then takes the newest it is offered.
+        # Proton's amdxc64.dll offers AMD's FSR 4 (its amdxcffx64.dll in the prefix) only when
+        # asked; the runtime then takes the newest the card runs: 4.1.x where it does, 3.1.6
+        # where it does not (a card the driver's DLL refuses is answered with 3.1, as before).
+        # Asked on every card: AMD's SDK 2.4 has FSR 4 for RX 7000, RX 6000 and Ryzen AI too,
+        # and an RX 6700 XT ran FSR 4.1.1 for an hour (SlaktarnVI issue 12, 2026-12-07).
+        if s.fsr4:
             env["FSR4_UPGRADE"] = "1"
         else:
-            # FSR 3.1: by choice, or on a card before the RX 9000.
+            # FSR 3.1, by the player's choice: no upgrade asked of Proton.
             env["LARP_FSR_VERSION"] = "3"
     else:
         # No AMD FSR here: the game's own upscaler, whatever the files say.
@@ -1451,8 +1454,7 @@ def run_window() -> int:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
             rows.add("FSR quality", "The share of the output the game renders before upscaling: Quality 67%, Balanced 59%, Performance 50%, Native AA 100%.", self.fsr_quality)
             self.fsr4 = Toggle()
-            rows.add("FSR 4", "AMD's machine-learning upscaling, on Radeon RX 9000 cards. Off, or on other cards: FSR 3.1."
-                     + ("" if can_fsr4() else " This card has no FSR 4."), self.fsr4)
+            rows.add("FSR 4", "AMD's machine-learning upscaling, where the card's driver runs it (RX 9000, RX 7000, RX 6000 and Ryzen AI); FSR 3.1 elsewhere. Off: FSR 3.1.", self.fsr4)
             self.frame_generation = Toggle()
             rows.add("Frame generation", "Generated frames between the real ones (needs AMD FSR as the upscaler). "
                      "Fast-moving things can leave a ghost behind them; turn it off if that bothers you.",
@@ -1706,7 +1708,8 @@ def run_window() -> int:
             fsr = self.upscaler.currentData() == "fsr" and fsr_there()
             for w in (self.fsr_quality, self.fsr4, self.frame_generation, self.fg_kind):
                 w.setEnabled(fsr)
-            self.fsr4.setEnabled(fsr and can_fsr4())
+            # (FSR 4 is asked on every card: the runtime takes 3.1 itself where the card's driver
+            # does not run 4.)
             self.stats_style.setEnabled(self.stats_overlay.isChecked())
             self.mouse_sens_label.setText(f"{self.mouse_sens.value() / 100:.2f}")
             for w in (self.mouse_sens, self.mouse_invert_y):
@@ -2280,7 +2283,8 @@ def selftest() -> int:
     tail = "2026-12-06T00:33:16Z  INFO larp_gpu::host: 55.6 fps, 18.0 ms/frame (4.7 ms preparing: copies 0.0 ms), 6745 draws/frame"
     assert last_fps_of(tail) == "55.6 fps real · 18.0 ms a frame · 6745 draws", last_fps_of(tail)
     assert why_it_ended("a\nlarp-linux: no dll\nexit 1") == "no dll"
-    # FSR 4 only on an RX 9000 card, asked of Proton with FSR4_UPGRADE; FSR 3.1 elsewhere or by choice.
+    # FSR 4 asked of Proton with FSR4_UPGRADE on every card (the runtime takes 3.1 itself where the
+    # card's driver does not run 4); FSR 3.1 forced only by choice.
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         def card(name: str, vendor: str, device: str, revision: str = "0xc0") -> None:
@@ -2316,9 +2320,11 @@ def selftest() -> int:
         assert fsr["FSR4_UPGRADE"] == "1" and "LARP_FSR_VERSION" not in fsr, fsr
         assert "FSR4_UPGRADE" not in launch_env(Settings(upscaler="fsr", fsr4=False))
     can_fsr4 = lambda: False
+    # A card before the RX 9000: FSR 4 is asked for all the same, and the runtime answers with
+    # 3.1 where the card's driver does not run it (an RX 6700 XT ran FSR 4.1.1, issue 12).
     older = launch_env(Settings(upscaler="fsr", fsr4=True))
     if fsr_there():
-        assert older["LARP_FSR_VERSION"] == "3" and "FSR4_UPGRADE" not in older, older
+        assert older["FSR4_UPGRADE"] == "1" and "LARP_FSR_VERSION" not in older, older
     assert "FSR4_UPGRADE" not in launch_env(Settings(upscaler="game", fsr4=False))
     can_fsr4 = real_can
     # The card's sold name from libdrm's list, by device and revision.
