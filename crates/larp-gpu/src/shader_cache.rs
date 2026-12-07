@@ -80,9 +80,12 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // And whether functions return from one block (under Wine).
+        hash.update(&[u8::from(larp_shader::emit::single_return())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

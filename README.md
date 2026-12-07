@@ -173,6 +173,16 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**2026-12-07.5**
+
+- larp's newest Linux release (v1.2.4-linux): a fix for flickering bands on glass with AMD's Linux driver,
+  ray-traced lighting that no longer goes black without Microsoft's shader compiler, a fix for a shader crash on
+  RX 9000 cards, shaders that older Protons can read, a faster first build, and fixes in loading, audio, input
+  and the shader cache.
+- The log's first line names SlaktarnVI and its version, so a log in an issue says which build it came from.
+- Tested here for 15 minutes in the world on an RX 7900 XTX at 3440x1440: no crash, the game's own frames 47 per
+  second median (frame generation on).
+
 **2026-12-07.4**
 
 - Ultrawide: 3440x1440 (21:9) and 5120x1440 (32:9) in the launcher and the settings menu, offered only on a

@@ -185,7 +185,7 @@
         "look.text.medium": "Średni",
         "look.text.small": "Mały",
         "look.text.xlarge": "Bardzo duży",
-        "look.title": "USTAWIENIA LARP",
+        "look.title": "USTAWIENIA LARPCITY",
         "menu.choice.1_level_down": "1 poziom niżej",
         "menu.choice.2_levels_down": "2 poziomy niżej",
         "menu.choice.auto": "auto",
@@ -251,6 +251,8 @@
         "pool.upload": "przesył do GPU",
         "setting.alpha_transmission.about": "Jakość światła przechodzącego przez cienkie powierzchnie (liście, tkaniny).",
         "setting.alpha_transmission.label": "Przenikanie światła",
+        "setting.antilag2.about": "Opóźnia logikę klatki dla mniejszego opóźnienia wejścia. Wyłączone podczas generowania klatek (AMD).",
+        "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Pozwala grze wykonywać pracę w kolejce obliczeń asynchronicznych.",
         "setting.async_compute_enabled.label": "Obliczenia asynchroniczne",
         "setting.bvh_quality.about": "Jakość struktur ray tracingu.",
@@ -465,6 +467,8 @@
         "share.import_failed": "Nie zaimportowano: {0}",
         "share.imported": "Zaimportowano: zastosowano {0}, pominięto {1}, zignorowano {2}.",
         "share.restart": "Niektóre wymagają ponownego uruchomienia gry.",
+        "status.antilag2_frame_generation": "Wyłączone podczas generowania klatek.",
+        "status.antilag2_next_tick": "Zostanie przekazane sterownikowi przy następnym ticku gry.",
         "status.ditto_answers": "DittoSR aktywny.",
         "status.ditto_version_answers": "{0} aktywny.",
         "status.dlss_answers": "DLSS aktywny.",
@@ -492,10 +496,6 @@
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
-        "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
-        "setting.antilag2.about": "Opóźnia logikę klatki dla mniejszego opóźnienia wejścia. Wyłączone podczas generowania klatek (AMD).",
-        "setting.antilag2.label": "AMD Anti-Lag 2",
-        "status.antilag2_frame_generation": "Wyłączone podczas generowania klatek.",
-        "status.antilag2_next_tick": "Zostanie przekazane sterownikowi przy następnym ticku gry."
+        "status.waits_frame_reset": "Oczekuje na reset klatki gry."
     }
 }

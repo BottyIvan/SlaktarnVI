@@ -67,10 +67,10 @@ const PATIENCE_GAP: u32 = 6;
 const BOX_OPACITY: u8 = 140;
 
 /// This build's name and version, on the box's last line
-/// (`SLAKTARN_VERSION` at build time, else the release's date).
-const VERSION_NAME: &str = match option_env!("SLAKTARN_VERSION") {
+/// (`SLAKTARN_VERSION` at build time, else the release's date); also the log's first line.
+pub(crate) const VERSION_NAME: &str = match option_env!("SLAKTARN_VERSION") {
     Some(v) => v,
-    None => "SLAKTARNVI 2026-12-07.4",
+    None => "SLAKTARNVI 2026-12-07.5",
 };
 
 /// The names by the two large rates.

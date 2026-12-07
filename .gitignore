@@ -3,3 +3,22 @@
 
 /linux/keep/
 __pycache__/
+
+# Prevent accidental commits of game, Windows, driver, or local runtime files
+*.exe
+*.dll
+*.rpf
+*.xvd
+*.dxil
+*.log
+*.cab
+*.msi
+.xwin-cache/
+linux.env
+*.local.env
+
+# Local devenv / direnv state
+.devenv*
+.direnv/
+devenv.local.nix
+devenv.local.yaml
