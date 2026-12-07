@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="SlaktarnVI: Valhalla, by Slaktarn. An Xbox Series compatibility layer for Linux and AMD Radeon." width="100%">
+  <img src="docs/assets/banner-2.svg" alt="SlaktarnVI: Valhalla, by Slaktarn. An Xbox Series compatibility layer for Linux and AMD Radeon." width="100%">
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/glance-2.svg" alt="At a glance: runs on Linux with an AMD Radeon card; about 46 real frames a second, 93 shown, on an RX 9070 XT at 1440p; one command installs and updates it; no game files included, made for version 1.0.2.1." width="100%">
+  <img src="docs/assets/glance-3.svg" alt="At a glance: runs on Linux with an AMD Radeon card; about 46 real frames a second, 93 shown, on an RX 9070 XT at 1440p; one command installs and updates it; no game files included, made for version 1.0.2.1." width="100%">
 </p>
 
 **SlaktarnVI** plays your own copy of an Xbox Series title on Linux with an AMD Radeon card. It runs the title
@@ -95,7 +95,7 @@ it is. This happens once, and again after an update; later starts are quick.
 ## How it works
 
 <p align="center">
-  <img src="docs/assets/how-it-works-3.svg" alt="The Valhalla launcher sets up and starts the runtime. The runtime runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
+  <img src="docs/assets/how-it-works-4.svg" alt="The Valhalla launcher sets up and starts the runtime. The runtime runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
 </p>
 
 The program is built on your PC from source (Rust with `cargo-xwin`) and started under Proton Experimental by
@@ -106,7 +106,7 @@ write.
 ## Performance
 
 <p align="center">
-  <img src="docs/assets/fps-2026-12-07b.svg" alt="Frames per second on the tested PC: Smooth preset 46.2 real and 93.4 shown; uncapped about 67 real; the previous release 43.1 real with ray tracing off." width="100%">
+  <img src="docs/assets/fps-2026-12-07c.svg" alt="Frames per second on the tested PC: Smooth preset 46.2 real and 93.4 shown; uncapped about 67 real; the previous release 43.1 real with ray tracing off." width="100%">
 </p>
 
 | Settings, 2560x1440, open world | Real frames a second | Shown |
