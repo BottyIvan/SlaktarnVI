@@ -26,12 +26,14 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
-/// The row picked back to its default (X on a pad, Space).
+/// The row picked back to its default (X on a pad, Delete).
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
-/// F1 (SlaktarnVI's key): opens the menu at its Controls tab, or closes it.
+/// F1 (SlaktarnVI's key): opens the menu, or leaves it as F10 does.
 pub const TOGGLE_CONTROLS: u32 = 0x1000;
+/// The changes made in the menu kept (Space, Start on a pad).
+pub const APPLY: u32 = 0x2000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -138,7 +140,7 @@ pub(super) struct Menu {
 }
 
 /// The menu's own file as it stands: read once, then as changed.
-fn values(s: &State) -> std::collections::BTreeMap<String, String> {
+pub(super) fn values(s: &State) -> std::collections::BTreeMap<String, String> {
     s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
 }
 
@@ -164,9 +166,23 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: never in SlaktarnVI, which has only the new look (in the
+/// launcher's style), with F1 and F10 alike, whatever an older menu file says.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    classic_said(value(s, "style").as_deref())
+}
+
+/// Whether the menu file's `style` gives the classic panel: no longer.
+fn classic_said(_style: Option<&str>) -> bool {
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_new_look_opens() {
+    assert!(!classic_said(None), "no menu file: the new look");
+    assert!(!classic_said(Some("new")));
+    assert!(!classic_said(Some("classic")), "an older file's classic: the new look too");
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -402,6 +418,20 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
+    // The mouse over the new look: hovering, clicks and the wheel, as the keys would.
+    let mice = super::take_mouse();
+    if s.menu.open && !classic(s) && !mice.is_empty() {
+        let mut again = false;
+        for m in mice {
+            again |= super::look::mouse(s, m);
+            if !s.menu.open {
+                break;
+            }
+        }
+        if again && s.menu.open {
+            show(s);
+        }
+    }
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -414,13 +444,21 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         }
     }
     if pressed & (TOGGLE | TOGGLE_CONTROLS) != 0 {
-        if s.menu.open {
+        if s.menu.open && classic(s) {
             close(s);
-        } else {
-            if pressed & TOGGLE_CONTROLS != 0 {
-                s.menu.page = TAB_CONTROLS;
-                super::look::to_controls(s);
+        } else if s.menu.open {
+            // As Esc: asked first when something changed, the question's Cancel kept.
+            if s.menu.look.ask_leave.is_some() {
+                s.menu.look.ask_leave = None;
+            } else {
+                super::look::leave(s);
             }
+            if s.menu.open {
+                show(s);
+            }
+        } else {
+            s.menu.look.kept = Some(super::look::kept_now(s));
+            s.menu.look.ask_leave = None;
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = false;
@@ -461,6 +499,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.ask_leave = None;
+    s.menu.look.ask_reset = false;
+    s.menu.look.kept = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;

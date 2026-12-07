@@ -93,34 +93,50 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
-        // SAFETY: as above.
-        show_hide_key(unsafe { GetAsyncKeyState(0x72) } as u16 & 0x8000 != 0);
+        // F3, F4 and F5: SlaktarnVI's boxes. SAFETY: as above.
+        for (which, vk) in [(0, 0x72), (1, 0x73), (2, 0x74)] {
+            box_key(which, unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0);
+        }
     }
 }
 
-/// Whether F3 is held, as last seen.
-static HELD_F3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether F3, F4 and F5 are held, as last seen.
+static HELD_BOX: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
 
-/// F3, SlaktarnVI's key (as before larp): a press shows the numbers if they
-/// are hidden and hides them if they show (F9 steps through larp's sizes).
-pub fn show_hide_key(held: bool) {
-    if HELD_F3.swap(held, Ordering::AcqRel) != held && held {
-        set_size(shown_or_hidden(size()));
+/// SlaktarnVI's box keys: `which` 0 is F3 (the full box), 1 F4 (the detailed one), 2 F5 (the
+/// compact one). A press shows its box, hides it if it shows, or puts it in another's place
+/// ([`super::slaktarn::pressed`]); the compact box is the small size, the others the medium one.
+pub fn box_key(which: usize, held: bool) {
+    use super::slaktarn::Look;
+    let Some(flag) = HELD_BOX.get(which) else { return };
+    if flag.swap(held, Ordering::AcqRel) == held || !held {
+        return;
     }
+    let key = [Look::Full, Look::Detailed, Look::Compact][which];
+    let size_now = size();
+    let now = super::slaktarn::look(size_now == Size::Small);
+    let (show, look) = super::slaktarn::pressed(size_now != Size::Off, now, key);
+    super::slaktarn::choose(look);
+    set_size(size_for(show, look));
 }
 
-/// The size F3 turns `now` into: hidden from any size, shown at the
-/// medium size from hidden.
-fn shown_or_hidden(now: Size) -> Size {
-    if now == Size::Off { Size::Medium } else { Size::Off }
+/// The size a box's key leaves: off, the small size for the compact box, else the medium one.
+fn size_for(show: bool, look: super::slaktarn::Look) -> Size {
+    match (show, look) {
+        (false, _) => Size::Off,
+        (true, super::slaktarn::Look::Compact) => Size::Small,
+        (true, _) => Size::Medium,
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn f3_shows_the_numbers_when_hidden_and_hides_them_at_any_size() {
-    assert_eq!(shown_or_hidden(Size::Off), Size::Medium);
-    assert_eq!(shown_or_hidden(Size::Small), Size::Off);
-    assert_eq!(shown_or_hidden(Size::Medium), Size::Off);
+fn each_box_has_its_size() {
+    use super::slaktarn::Look;
+    assert_eq!(size_for(true, Look::Compact), Size::Small);
+    assert_eq!(size_for(true, Look::Full), Size::Medium);
+    assert_eq!(size_for(true, Look::Detailed), Size::Medium);
+    assert_eq!(size_for(false, Look::Detailed), Size::Off);
 }
 
 /// The time between two readings of F9 by [`poll_key`].
@@ -276,22 +292,53 @@ mod sampler {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What draws the panel at `size`: nothing when off; the painted small
+    /// panel; or this sampler, which makes the full panel and SlaktarnVI's
+    /// box at every size (its compact look at the small one).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Drawer {
+        Nothing,
+        Painted,
+        Sampler,
+    }
+
+    pub(super) fn drawn_by(size: Size, slaktarn: bool) -> Drawer {
+        match size {
+            Size::Off => Drawer::Nothing,
+            Size::Small if !slaktarn => Drawer::Painted,
+            _ => Drawer::Sampler,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn slaktarnvis_box_draws_every_size_itself() {
+        assert_eq!(drawn_by(Size::Small, true), Drawer::Sampler);
+        assert_eq!(drawn_by(Size::Medium, true), Drawer::Sampler);
+        assert_eq!(drawn_by(Size::Off, true), Drawer::Nothing);
+        // The other style as before: the small panel painted.
+        assert_eq!(drawn_by(Size::Small, false), Drawer::Painted);
+        assert_eq!(drawn_by(Size::Medium, false), Drawer::Sampler);
+    }
+
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
         super::poll_key();
         let size = Size::of(toggles());
-        if size == Size::Off {
-            return;
-        }
-        if size == Size::Small {
-            // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
-            return;
+        let slaktarn = super::super::slaktarn::wanted();
+        match drawn_by(size, slaktarn) {
+            Drawer::Nothing => return,
+            Drawer::Painted => {
+                // (The small panel is painted: its record is `painted`'s.)
+                super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+                return;
+            }
+            Drawer::Sampler => {}
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
+        if drawn_by(Size::of(t), slaktarn) != Drawer::Sampler {
             return;
         }
         let now = Instant::now();
@@ -506,8 +553,27 @@ mod sampler {
                 cpu_ms: figure(&PREPARING).max(0.0),
                 busy: figure(&BUSY),
                 processors: super::super::slaktarn::processors_busy(&mut self.processors),
+                graph: self.times.iter().copied().collect(),
+                lows: self.lows(),
             };
-            super::super::slaktarn::show(&figures);
+            // F9's small size is the compact box; the full size the full or the detailed one.
+            let look = super::super::slaktarn::look(super::size() == super::Size::Small);
+            super::super::slaktarn::show(&figures, look);
+        }
+
+        /// The last minute's frames, from [`LOWS_LEAST`] of them: the mean time of the slowest
+        /// hundredth, of the slowest thousandth (each at least one frame), and the longest.
+        fn lows(&self) -> Option<[f32; 3]> {
+            if self.minute.len() < LOWS_LEAST {
+                return None;
+            }
+            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
+            slowest.sort_by(|a, b| b.total_cmp(a));
+            let low = |share: f32| {
+                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+                slowest[..k].iter().sum::<f32>() / k as f32
+            };
+            Some([low(0.01), low(0.001), slowest[0]])
         }
 
         fn panel(&self) -> Panel {

@@ -235,6 +235,24 @@ fn maps_keys() -> bool {
 
 #[cfg(test)]
 #[test]
+fn f1_reaches_the_menu_and_none_of_the_layer_keys_reach_the_title() {
+    let key = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+    let keys = vec![key(0x70), key(0x71), key(0x72), key(0x73), key(0x74), key(0x78), key(b'W')];
+    // What the menu sees: F1 (the settings menu) and the title's own keys.
+    let for_menu = perf_key(keys);
+    let vks: Vec<u8> = for_menu.iter().map(|k| k.virtual_key).collect();
+    assert_eq!(vks, vec![0x70, b'W']);
+    // What the title gets: none of F1 to F5 and F9.
+    let for_title: Vec<u8> = without_menu_key(for_menu).iter().map(|k| k.virtual_key).collect();
+    assert_eq!(for_title, vec![b'W']);
+    larp_gpu::overlay::perf::key(false);
+    for which in 0..3 {
+        larp_gpu::overlay::perf::box_key(which, false);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
     use mouse::ControlsMode::{Auto, Mnk, Pad};
     let activity = PadActivity::new();
@@ -378,20 +396,30 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's keys (`larp_gpu::overlay::perf`): F9, each
-/// press shows the next size or hides the panel; F3 (SlaktarnVI's), shows
-/// or hides it. The title is given neither, nor F1 (the menu at its
-/// Controls tab, `menu_input`) and F2 (holds or frees the mouse, `mouse`):
-/// SlaktarnVI's keys as before.
+/// The stats box's keys (`larp_gpu::overlay::perf`): F3 the full box, F4
+/// the detailed one, F5 the compact one, each showing, hiding or switching
+/// to its box; F9 steps through the sizes. The title is given none of
+/// them, nor F2 (holds or frees the mouse, `mouse`). F1 is left for
+/// [`menu_input`], which opens the settings menu with it;
+/// [`without_menu_key`] takes it away after.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F1: u8 = 0x70;
     const F2: u8 = 0x71;
-    const F3: u8 = 0x72;
+    const BOXES: [u8; 3] = [0x72, 0x73, 0x74]; // F3, F4, F5
     const F9: u8 = 0x78;
     // (The panel also reads the keys itself now and then, for when the title does not poll.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    larp_gpu::overlay::perf::show_hide_key(keys.iter().any(|k| k.virtual_key == F3));
-    keys.retain(|k| ![F1, F2, F3, F9].contains(&k.virtual_key));
+    for (which, vk) in BOXES.into_iter().enumerate() {
+        larp_gpu::overlay::perf::box_key(which, keys.iter().any(|k| k.virtual_key == vk));
+    }
+    keys.retain(|k| k.virtual_key != F2 && k.virtual_key != F9 && !BOXES.contains(&k.virtual_key));
+    keys
+}
+
+/// SlaktarnVI's F1 (the settings menu) after [`menu_input`] has
+/// seen it: the title is not given it.
+fn without_menu_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F1: u8 = 0x70;
+    keys.retain(|k| k.virtual_key != F1);
     keys
 }
 
@@ -427,10 +455,10 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    // F1 (SlaktarnVI's key): the menu at its Controls tab.
-    const KEYS: [(u8, u32); 16] = [
+    // Q and E (the tabs of the new look), Delete and F (back to the default:
+    // the row, the tab), Space (apply the changes).
+    // F1 (SlaktarnVI's key): the menu, as F10.
+    const KEYS: [(u8, u32); 17] = [
         (0x79, menu::TOGGLE),
         (0x70, menu::TOGGLE_CONTROLS),
         (0x76, menu::FIRST_PERSON),
@@ -445,10 +473,11 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (0x22, menu::NEXT_PAGE),
         (0x51, menu::PREV_PAGE),
         (0x45, menu::NEXT_PAGE),
-        (0x20, menu::RESET),
+        (0x2E, menu::RESET),
         (0x46, menu::RESET_ALL),
+        (0x20, menu::APPLY),
     ];
-    const BUTTONS: [(u32, u32); 10] = [
+    const BUTTONS: [(u32, u32); 11] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
@@ -459,6 +488,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
         (X, menu::RESET),
         (Y, menu::RESET_ALL),
+        (MENU, menu::APPLY),
     ];
     let mut held = KEYS
         .iter()
@@ -820,6 +850,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let keys = without_menu_key(keys);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

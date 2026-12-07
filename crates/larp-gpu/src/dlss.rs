@@ -278,6 +278,7 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    crate::resetlog::reset();
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);

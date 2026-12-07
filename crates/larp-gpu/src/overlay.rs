@@ -18,6 +18,7 @@ mod font;
 pub mod perf;
 mod painted;
 pub mod panels;
+mod sensors;
 pub(crate) mod slaktarn;
 
 use std::sync::Mutex;
@@ -196,6 +197,12 @@ fn put_content(place: Place, panel: Content) {
 }
 
 fn take_away(place: Place) {
+    // A picture painted for what showed is not shown again when the place shows something new.
+    {
+        let mut p = PAINTINGS[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        p.done = None;
+        p.finished = None;
+    }
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
@@ -268,6 +275,134 @@ fn the_shader_box_is_in_the_middle_unless_the_menu_is() {
     assert_eq!(top_picture_at((400, 300), (500, 400), false), (0, 0));
 }
 
+/// While true, the corner's panel (the stats box) is not drawn: the settings menu is open and
+/// would sit over it. It goes on being made, and shows again as it was when this is false.
+static CORNER_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Holds the stats box hidden while the settings menu is open (`true`), or lets it show again.
+pub fn hold_corner(held: bool) {
+    CORNER_HELD.store(held, Ordering::Release);
+}
+
+/// Where the picture shows in the window, as shares of the window's width and height
+/// (x0, y0, x1, y1), for an output `width` x `height`: all of it, or the part between the bars
+/// on a monitor of another shape (`planes::aspect_viewport`), as the menu is drawn there.
+pub fn shown_share(width: u32, height: u32) -> [f32; 4] {
+    match crate::planes::aspect_viewport([width, height]) {
+        Some(vp) if width > 0 && height > 0 => {
+            let (w, h) = (width as f32, height as f32);
+            [vp.TopLeftX / w, vp.TopLeftY / h, (vp.TopLeftX + vp.Width) / w, (vp.TopLeftY + vp.Height) / h]
+        }
+        _ => [0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// A painted picture is made away from the present: painting and narrowing a large one (the
+/// settings menu at 2560x1440) takes tens of milliseconds, which the game's frame would wait for.
+/// Per place: the newest picture done and not drawn yet, with its number and what it was made for
+/// (the output and the narrowing in 4096ths); the newest painting finished (done or failed); and
+/// whether one is being made.
+struct Painting {
+    done: Option<(u64, PaintedFor, Picture)>,
+    finished: Option<(u64, PaintedFor)>,
+    busy: bool,
+}
+
+type PaintedFor = ((u32, u32), (u32, u32));
+
+static PAINTINGS: [Mutex<Painting>; 3] = [const { Mutex::new(Painting { done: None, finished: None, busy: false }) }; 3];
+
+/// The painted picture to draw at `place` for panel `number` (painted by `paint`): the newest
+/// one done, if it is newer than the one drawn (`drawn`). A painting of `number` is started on a
+/// thread of its own when none is being made and it was not painted yet; until it is done, the
+/// picture drawn before stays (several changes while one is made give one painting, the last).
+fn painted_picture(place: Place, number: u64, drawn: u64, made_for: PaintedFor, paint: &Painter) -> Option<(u64, Picture, u32)> {
+    let mut p = PAINTINGS[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if p.done.as_ref().is_some_and(|(_, f, _)| *f != made_for) {
+        p.done = None;
+    }
+    if !p.busy && p.finished != Some((number, made_for)) {
+        p.busy = true;
+        let job = paint.clone();
+        let started = std::thread::Builder::new().name("overlay paint".into()).spawn(move || {
+            let picture = paint_and_narrow(&job, made_for);
+            let mut p = PAINTINGS[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+            p.busy = false;
+            p.finished = Some((number, made_for));
+            // Kept only while the place still shows (not a picture of a menu already closed).
+            let showing = SLOTS[place as usize].shown.load(Ordering::Acquire);
+            if let Some(picture) = picture.filter(|_| showing)
+                && p.done.as_ref().is_none_or(|(n, _, _)| *n < number)
+            {
+                p.done = Some((number, made_for, picture));
+            }
+        });
+        if started.is_err() {
+            // No thread: painted here, as before.
+            p.busy = false;
+            p.finished = Some((number, made_for));
+            drop(p);
+            return paint_and_narrow(paint, made_for).map(|picture| (number, picture, 0));
+        }
+    }
+    match p.done.take() {
+        Some((n, _, picture)) if n > drawn => Some((n, picture, 0)),
+        _ => None,
+    }
+}
+
+/// `paint`'s picture for the output, narrowed as the window wants it (`squeeze`).
+fn paint_and_narrow(paint: &Painter, ((width, height), (sx, sy)): PaintedFor) -> Option<Picture> {
+    let (w, h, pixels) = paint(width, height)?;
+    if w == 0 || h == 0 || pixels.len() != (w * h) as usize {
+        return None;
+    }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width: w, height: h, pixels: rgb, rgba: Some(pixels) };
+    Some(squeeze(picture, sx as f32 / 4096.0, sy as f32 / 4096.0))
+}
+
+#[cfg(test)]
+#[test]
+fn a_painted_picture_is_made_away_from_the_present() {
+    use std::sync::atomic::AtomicU32;
+    use std::time::{Duration, Instant};
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let place = Place::Top;
+    SLOTS[place as usize].shown.store(true, Ordering::Release);
+    let slow: Painter = std::sync::Arc::new(|w, h| {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        Some((w, h, vec![[1, 2, 3, 255]; (w * h) as usize]))
+    });
+    let made_for = ((8, 4), (4096, 4096));
+    let idle = || {
+        let until = Instant::now() + Duration::from_secs(3);
+        while PAINTINGS[place as usize].lock().unwrap().busy && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // The present does not wait for the painting.
+    let t0 = Instant::now();
+    assert!(painted_picture(place, 1000, 0, made_for, &slow).is_none());
+    assert!(t0.elapsed() < Duration::from_millis(40), "{:?}", t0.elapsed());
+    // Two more changes while it is made: no painting of their own.
+    assert!(painted_picture(place, 1001, 0, made_for, &slow).is_none());
+    assert!(painted_picture(place, 1002, 0, made_for, &slow).is_none());
+    idle();
+    // The first is drawn when done, and the last change is painted next: two paintings for three.
+    let (n, picture, _) = painted_picture(place, 1002, 0, made_for, &slow).expect("the first done");
+    assert_eq!((n, picture.width, picture.height), (1000, 8, 4));
+    idle();
+    let (n, _, _) = painted_picture(place, 1002, 1000, made_for, &slow).expect("the last done");
+    assert_eq!(n, 1002);
+    // Nothing new: nothing painted again.
+    assert!(painted_picture(place, 1002, 1002, made_for, &slow).is_none());
+    idle();
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    take_away(place);
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
@@ -314,22 +449,24 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+// SlaktarnVI's palette, the settings menu's: its panels' gray, quiet rules, white values, and its
+// pink for what is picked (the picked band is the pink at 13 % over the panel, as the menu's row).
+const BACKGROUND: [u8; 3] = [0x15, 0x16, 0x1C];
+const BORDER: [u8; 3] = [0x30, 0x32, 0x3A];
+const TITLE_BAND: [u8; 3] = [0x1C, 0x1D, 0x24];
+const SELECTED_BAND: [u8; 3] = [0x33, 0x1F, 0x2A];
+const RULE: [u8; 3] = [0x2A, 0x2C, 0x33];
+const MARK: [u8; 3] = [0xFF, 0x5C, 0x8A];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [255, 255, 255],
+        Tone::Text => [0xEE, 0xF0, 0xF3],
+        Tone::Dim => [0x9E, 0xA0, 0xA6],
+        Tone::Value => [255, 255, 255],
+        Tone::Fixed => [214, 178, 112],
+        Tone::Now => [140, 196, 150],
+        Tone::Later => [214, 178, 112],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -652,13 +789,8 @@ fn picture(
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let narrowing = ((squeeze_by.0 * 4096.0).round() as u32, (squeeze_by.1 * 4096.0).round() as u32);
+            painted_picture(place, number, drawn, (output, narrowing), &paint)
         }
     }
 }
@@ -998,6 +1130,7 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| place != Place::Corner || !super::CORNER_HELD.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)

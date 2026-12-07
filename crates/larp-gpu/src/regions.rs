@@ -502,6 +502,7 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
         return false;
     }
     owned.insert(start, (end, Owner::Taken));
+    crate::resetlog::taken(start, len);
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);

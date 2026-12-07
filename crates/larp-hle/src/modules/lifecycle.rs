@@ -304,7 +304,8 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        // A cursor set by the layer (the menu's arrow) is kept: TRUE stops the system's own.
+        return LRESULT::from(message == wm::WM_SETCURSOR);
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {

@@ -3997,6 +3997,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // under the lock).
     if let Some(entry) = map.remove(&(start, resource)) {
         crate::descriptor::stage::changed(start, entry.end);
+        crate::resetlog::unregistered(start, entry.end);
     }
 }
 
@@ -4846,6 +4847,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
         note(&shadow);
+        crate::resetlog::window(address, end, start, len, std::panic::Location::caller());
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
@@ -4898,6 +4900,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
     note(&shadow);
+    crate::resetlog::window(address, end, start, len, std::panic::Location::caller());
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);
     Some(shadow)

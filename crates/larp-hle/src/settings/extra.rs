@@ -46,7 +46,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "sensitivity",
         store: Store::Controls,
-        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        values: &[("0.25", "0.25x"), ("0.5", "0.5x"), ("0.75", "0.75x"), ("1", "1x (normal)"), ("1.25", "1.25x"), ("1.5", "1.5x"), ("2", "2x"), ("3", "3x")],
         first: Some("LARP_MOUSE_SENS"),
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
@@ -242,10 +242,55 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+/// A start option's value as kept, when it is none of its values (the launcher's mouse slider
+/// keeps any sensitivity, such as 1.35): shown as it is, with sensitivity's "x".
+pub(super) fn kept_text(s: &State, i: usize) -> Option<String> {
+    let o = &STARTS[i];
+    if o.key == "panel_shown" || o.key == "graphics_preset" {
+        return None;
+    }
+    let kept = match o.store {
+        Store::Menu => menu::value(s, o.key),
+        Store::Controls => controls_value(o.key),
+    }?;
+    if o.values.iter().any(|(v, _)| *v == kept) {
+        return None;
+    }
+    Some(if o.key == "sensitivity" { format!("{kept}x") } else { kept })
+}
+
+/// The value an option has when the file has none: the first, but for the panels' size and the
+/// mouse's sensitivity, whose defaults (100 %, 1x) are in the middle so that smaller ones come
+/// before them.
+pub(super) fn default_of(o: &Start) -> usize {
+    let middle = match o.key {
+        "panel_scale" => "100",
+        "sensitivity" => "1",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == middle).unwrap_or(0)
+}
+
+/// The value of a start option the launcher (or the command line) set, by its name, when it is
+/// set there: the menu shows it and does not change it.
+pub(super) fn fixed_text(i: usize) -> Option<String> {
+    if !fixed(i) {
+        return None;
+    }
+    let o = &STARTS[i];
+    let given = o.first.filter(|f| !f.starts_with("--")).and_then(|var| std::env::var(var).ok()).unwrap_or_default();
+    let given = given.trim();
+    // The launcher's names for the stats box's sizes.
+    let as_kept = match (o.key, given) {
+        ("perf_overlay" | "panel_shown", "small") => "mini",
+        _ => given,
+    };
+    Some(match o.values.iter().find(|(v, _)| *v == as_kept) {
+        Some((_, n)) => name(n).to_owned(),
+        None if o.key == "sensitivity" && !given.is_empty() => format!("{given}x"),
+        None if given.is_empty() => larp_core::i18n::text("look.launcher").to_owned(),
+        None => given.to_owned(),
+    })
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.

@@ -98,6 +98,7 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod regions;
+mod resetlog;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

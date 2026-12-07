@@ -32,7 +32,7 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, TOGGLE_CONTROLS, UP, from_pad, input,
+    APPLY, BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, TOGGLE_CONTROLS, UP, from_pad, input,
     input_with_keys, is_open,
 };
 
@@ -87,6 +87,17 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
+            // The title's own fields its frame reset takes, and the quality fields whose effect is
+            // not known: written at once, taken at the next start. Changed while playing (the
+            // graphics preset, 2026-12-07) they left the picture's lighting and textures wrong
+            // until the game restarted, going back to the old values too, and the log's title
+            // memory read inside buffers the GPU owns from the first reset on (none in runs
+            // without one).
+            // (The upscaler and its render scale too: their change is a frame reset of the title.)
+            When::Reset if !live_quality() => When::Start(LIVE_RESET_BREAKS),
+            When::Now if self.def.page == larp_game::settings::Page::Untested && !live_quality() => {
+                When::Start(LIVE_RESET_BREAKS)
+            }
             w => w,
         }
     }
@@ -105,7 +116,11 @@ impl Opt {
     /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
     fn display_text(&self, pick: Pick) -> String {
         match pick {
-            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            Some(i) => {
+                let text = self.def.choices[i].text;
+                let named = format!("setting.{}.value.{}", self.def.key, value_key(text));
+                larp_core::i18n::lookup(&named).map_or_else(|| display_choice(self.def.target, text), str::to_owned)
+            }
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
@@ -166,6 +181,8 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    // The stats box is not drawn under the open menu, and shows again (if it was on) as it closes.
+    larp_gpu::overlay::hold_corner(open);
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -351,6 +368,69 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// `LARP_LIVE_QUALITY=1`: graphics quality changes apply at once again, as before 14aab89 (for a
+/// diagnostic run of the frame reset with `LARP_RESET_LOG=1`; the picture may be wrong after).
+fn live_quality() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LIVE_QUALITY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Why a title field's change waits for the next start ([`Opt::when`]).
+const LIVE_RESET_BREAKS: &str = "changed while playing, it leaves the picture wrong until the game restarts";
+
+#[cfg(test)]
+#[test]
+fn quality_and_reset_fields_wait_for_the_next_start_and_the_rest_apply_at_once() {
+    let opt = |key: &str| Opt {
+        def: SETTINGS.iter().find(|d| d.key == key).expect(key),
+        wanted: None,
+        running: None,
+        queued: None,
+        title: None,
+        env: None,
+    };
+    // The graphics preset's options and the title's fields its frame reset takes.
+    for key in ["directional_shadow_quality", "lighting_quality", "texture_quality", "water_quality", "taa", "motion_blur", "scaling_mode", "upscaler", "upscaler_mode"] {
+        assert!(matches!(opt(key).when(true), When::Start(_)), "{key}: {:?}", opt(key).when(true));
+    }
+    // At once still: the title's own fields read live, and the layer's own options.
+    for key in ["gamma", "motion_blur_limit", "exposure", "first_person", "texture_detail", "language", "frame_rate", "frame_generation"] {
+        assert!(matches!(opt(key).when(true), When::Now), "{key}: {:?}", opt(key).when(true));
+    }
+}
+
+/// A value's text as a part of a message key (`setting.<key>.value.<this>`): lower case letters,
+/// digits and `_`; `+` and `-` as `p` and `m`, anything else as `_` ("+0.25" is `p0_25`).
+fn value_key(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            'a'..='z' | '0'..='9' | '_' => ch,
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            '+' => 'p',
+            '-' => 'm',
+            _ => '_',
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn value_texts_become_message_keys() {
+    assert_eq!(value_key("+0.25"), "p0_25");
+    assert_eq!(value_key("-2.0"), "m2_0");
+    assert_eq!(value_key("1/2"), "1_2");
+    assert_eq!(value_key("ultra performance"), "ultra_performance");
+    // Every value name in the English texts is of an option's value.
+    for def in larp_game::settings::SETTINGS {
+        for c in def.choices {
+            let key = format!("setting.{}.value.{}", def.key, value_key(c.text));
+            let _ = larp_core::i18n::lookup(&key);
+        }
+    }
+    assert_eq!(larp_core::i18n::lookup("setting.exposure.value.p0_25"), Some("+0.25 EV"));
+    assert_eq!(larp_core::i18n::lookup("setting.scaling_mode.value.2_3"), Some("67%"));
+}
+
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
@@ -399,6 +479,83 @@ fn ours_status(target: Target) -> String {
 pub use extra::{set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
+/// The mouse over the window while the menu is open, for the menu's next poll
+/// (`menu::input_with_keys`): moves (only the newest counts), clicks and the wheel.
+static MOUSE: Mutex<Vec<look::Mouse>> = Mutex::new(Vec::new());
+/// The wheel's turn not yet a whole notch (120 a notch, up positive).
+static WHEEL: Mutex<i32> = Mutex::new(0);
+
+/// What a window message of the mouse is for the menu, at (`x`, `y`) in a window inside `w` x `h`
+/// pixels (the menu's picture fills it): a move, a click, or a turn of the wheel by `wheel`.
+pub(crate) fn mouse_event(message: u32, (x, y): (i32, i32), (w, h): (i32, i32), wheel: i32) -> Option<look::Mouse> {
+    const MOVE: u32 = 0x0200; // WM_MOUSEMOVE
+    const DOWN: u32 = 0x0201; // WM_LBUTTONDOWN
+    const TURN: u32 = 0x020A; // WM_MOUSEWHEEL
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let at = (x as f32 / w as f32, y as f32 / h as f32);
+    match message {
+        MOVE => Some(look::Mouse::Move(at.0, at.1)),
+        DOWN => Some(look::Mouse::Click(at.0, at.1)),
+        TURN => {
+            let mut left = WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            *left += wheel;
+            let notches = *left / 120;
+            *left -= notches * 120;
+            (notches != 0).then_some(look::Mouse::Wheel(notches))
+        }
+        _ => None,
+    }
+}
+
+/// The window's mouse message while the menu is open: the menu's (the title gets none). Whether it
+/// is used up.
+#[cfg(windows)]
+pub fn mouse_message(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: the window the message is for, and a rectangle of ours.
+    unsafe {
+        wm::GetClientRect(hwnd, &mut r);
+    }
+    let at = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+    let wheel = i32::from((wparam >> 16) as u16 as i16);
+    if let Some(m) = mouse_event(message, at, (r.right, r.bottom), wheel).map(look::into_picture) {
+        if let look::Mouse::Click(x, y) = m {
+            tracing::info!(x, y, hit = ?look::hit_at(x, y), "settings: menu clicked");
+        }
+        let mut q = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(m, look::Mouse::Move(..)) && matches!(q.last(), Some(look::Mouse::Move(..))) {
+            q.pop();
+        }
+        if q.len() < 64 {
+            q.push(m);
+        }
+    }
+    true
+}
+
+/// The mouse's messages since the menu's last poll.
+fn take_mouse() -> Vec<look::Mouse> {
+    std::mem::take(&mut *MOUSE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+#[test]
+fn the_windows_mouse_messages_are_the_menus_moves_clicks_and_notches() {
+    assert_eq!(mouse_event(0x0200, (960, 540), (1920, 1080), 0), Some(look::Mouse::Move(0.5, 0.5)));
+    assert_eq!(mouse_event(0x0201, (480, 270), (1920, 1080), 0), Some(look::Mouse::Click(0.25, 0.25)));
+    assert_eq!(mouse_event(0x020A, (0, 0), (1920, 1080), 120), Some(look::Mouse::Wheel(1)));
+    assert_eq!(mouse_event(0x020A, (0, 0), (1920, 1080), -240), Some(look::Mouse::Wheel(-2)));
+    // A touchpad's small turns add up to a notch.
+    assert_eq!(mouse_event(0x020A, (0, 0), (1920, 1080), 60), None);
+    assert_eq!(mouse_event(0x020A, (0, 0), (1920, 1080), 60), Some(look::Mouse::Wheel(1)));
+    assert_eq!(mouse_event(0x0202, (1, 1), (1920, 1080), 0), None, "a button's release");
+    assert_eq!(mouse_event(0x0200, (1, 1), (0, 0), 0), None, "a window of no size");
+}
+
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
 }

@@ -84,12 +84,13 @@ it is. This happens once, and again after an update; later starts are quick.
 | Feature | |
 |---|---|
 | **Ray tracing** | The title's own |
-| **Upscaling** | AMD FSR 3.1, or the title's own upscaler |
+| **Upscaling** | AMD FSR 4 on RX 9000 cards, FSR 3.1 on others, or the title's own upscaler |
 | **Frame generation** | AMD FSR: about twice the frames on screen |
 | **Keyboard and mouse** | Built in, with your own key file |
 | **Controller** | Xbox and PlayStation pads |
 | **Launcher** | Presets, setup, updates, logs and a bug report in one window |
-| **Stats** | Real and shown frame rate, frame time, 30 seconds' high, low and average, CPU, GPU, RAM, VRAM |
+| **Settings menu** | In the game on F1, with the mouse or the keys; it saves to the same files as the launcher |
+| **Stats** | Three boxes: compact (frame rate and frame time), full, and detailed with the 1% and 0.1% lows, clocks, temperatures, power and fan |
 
 ## How it works
 
@@ -97,8 +98,10 @@ it is. This happens once, and again after an update; later starts are quick.
   <img src="docs/assets/how-it-works-3.svg" alt="The Valhalla launcher sets up and starts the runtime. The runtime runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
 </p>
 
-The program is built on your PC from source (Rust with `cargo-xwin`) and started under Proton Experimental with
-the launcher's settings, given as `LARP_*` variables by `linux/run.sh`.
+The program is built on your PC from source (Rust with `cargo-xwin`) and started under Proton Experimental by
+`linux/run.sh`. The common settings (resolution, window mode, frame cap, upscaler, frame generation, input,
+button icons, mouse) live in the game's own settings files, which the launcher and the in-game menu both read and
+write.
 
 ## Performance
 
@@ -125,23 +128,36 @@ Measured on one PC (see Tested system under [Help](#help)), with ray tracing on 
 | **High** | 2560x1440 | AMD FSR Quality | off | 60 fps | strong cards |
 | **Ultra** | 3840x2160 | AMD FSR Quality | FSR 2x | 60 fps | cards with 16 GB |
 
-A change on the GRAPHICS page makes it **Custom**; **Back to** returns to the preset. FSR here is FSR 3.1:
-Proton Experimental does not offer FSR 4 yet.
+A change on the GRAPHICS page, or in the game's settings menu, makes it **Custom**; **Back to** returns to the
+preset. FSR is FSR 4 on RX 9000 cards (the GRAPHICS page can choose FSR 3.1) and FSR 3.1 on older cards.
 
 ## Keys
 
 | Key | Does |
 |---|---|
-| **F1** | The settings menu at its Controls tab; F1 again closes it |
+| **F1** | The settings menu; F1 or Esc leaves it |
 | **F2** | Holds or frees the mouse |
-| **F3** | Shows or hides the stats box |
+| **F3** | The stats box; F3 again hides it |
+| **F4** | The detailed stats box; F4 again hides it |
+| **F5** | The compact stats box; F5 again hides it |
 | **Page Up**, **Page Down** | Mouse sensitivity, more or less |
-| **Alt+Enter** | Full screen |
+| **Alt+Enter** | Windowed or borderless full screen |
 
-F10 opens the full settings menu, F6 holds or frees the mouse, F9 changes the stats box's size, and **[** and
-**]** change the sensitivity too. The game's controls are in
+F10 opens the settings menu too, F6 holds or frees the mouse, F9 steps through the stats box's sizes, and **[**
+and **]** change the sensitivity. The game's controls are in
 [docs/controls-and-input.md](docs/controls-and-input.md). The launcher's CONTROLS page picks the buttons the
 game shows (Xbox, PlayStation or keys) and opens your own key file.
+
+## The settings menu
+
+F1 opens it in the game. It works with the mouse (the cursor shows only while the menu is open), the keys or a
+pad, and has five tabs: **Graphics** (a preset of Default, Low or Medium, and the quality options), **Display**
+(window mode, resolution, frame cap, picture, upscaling, frame generation), **Controls**, **Interface** and
+**System**. Each option says what it does and when it applies. **Space** (Start on a pad) applies the changes;
+leaving with changes asks to apply or discard them. What is applied is saved for the next game.
+
+Graphics quality changes apply the next time the game starts (Restart game is on the System tab): changed while
+playing, they left the lighting and textures wrong. High and Ultra are not offered for the same reason.
 
 ## The launcher
 
@@ -156,6 +172,16 @@ game shows (Xbox, PlayStation or keys) and opens your own key file.
 
 ## What is new
 
+**2026-12-07.2**
+
+- The settings menu on F1, redone: mouse, tabs, presets, plain explanations, Apply and Discard.
+- Resolution, window mode, frame cap, upscaler, frame generation, input, button icons and the mouse can be
+  changed in the launcher or in the game, and are saved for the next game.
+- Three stats boxes on F3, F4 and F5, in the menu's colours: full, detailed (with the lows and the PC's
+  sensors) and compact.
+- AMD FSR 4 on RX 9000 cards.
+- Launcher improvements: the card's name, update notes, and its own music.
+
 **2026-12-07**
 
 - A new runtime, with the title's own ray tracing.
@@ -169,6 +195,10 @@ game shows (Xbox, PlayStation or keys) and opens your own key file.
 
 - Frame generation leaves a ghost behind fast-moving things, such as the car while driving. A fix is being
   looked at; frame generation can be turned off on the GRAPHICS page.
+- Graphics quality changes wait for the next start, and High and Ultra are not offered (see
+  [The settings menu](#the-settings-menu)).
+- In testing, the game froze once about half a minute after the frame generator was switched while playing.
+  If it happens to you, please report it with the log.
 - The previous release's `VICTORY_*` switches no longer apply; the settings are now `LARP_*`
   ([docs/environment-variables.md](docs/environment-variables.md)).
 

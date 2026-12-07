@@ -2023,6 +2023,24 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Whether `WM_SETCURSOR`'s `lparam` (its hit test in the low word) is the window's client area,
+/// where the game's picture is and the system's cursor is hidden while the menu is closed. Its
+/// frame, title bar and edges keep their cursors.
+fn cursor_hidden_at(lparam: isize) -> bool {
+    const HTCLIENT: u16 = 1;
+    lparam as u16 == HTCLIENT
+}
+
+#[cfg(test)]
+#[test]
+fn the_cursor_hides_over_the_picture_only() {
+    // The low word is the hit test; the high word the mouse message.
+    assert!(cursor_hidden_at(0x0200_0001));
+    assert!(!cursor_hidden_at(0x0200_0002), "the title bar");
+    assert!(!cursor_hidden_at(0x0200_000A), "a left edge");
+    assert!(!cursor_hidden_at(0x0200_0000), "nowhere");
+}
+
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
@@ -2058,6 +2076,56 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // The settings menu, as games have it: while it is open the mouse is free, the arrow shows,
+    // and its moves, clicks and wheel are the menu's; when it closes the camera takes the mouse
+    // back (keyboard and mouse play). On this, the window's thread, where the cursor is shown.
+    let open = crate::settings::is_open();
+    if open != MENU_WAS_OPEN.swap(open, Ordering::Relaxed) {
+        if open {
+            set_capture(hwnd, false);
+            // SAFETY: the cursor of this thread's window, shown until its count is not negative.
+            unsafe {
+                wm::ClipCursor(std::ptr::null());
+                while wm::ShowCursor(1) < 0 {}
+                wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+            }
+        } else {
+            if mnk_enabled() && super::maps_keys() {
+                set_capture(hwnd, true);
+            }
+            // The game has no cursor of the system's: gone as the menu closes, whatever holds
+            // the mouse.
+            // SAFETY: this thread's cursor, hidden until its count is negative.
+            unsafe {
+                while wm::ShowCursor(0) >= 0 {}
+                wm::SetCursor(std::ptr::null_mut());
+            }
+        }
+    }
+    // Over the game's picture the system's cursor shows only in the menu (the map draws its own):
+    // freed (F2, the map) it is still hidden there, and shows again outside the window.
+    if !open && message == wm::WM_SETCURSOR && cursor_hidden_at(lparam) {
+        // SAFETY: no cursor, for the window under it.
+        unsafe {
+            wm::SetCursor(std::ptr::null_mut());
+        }
+        return true;
+    }
+    if open {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
+        if message == wm::WM_SETCURSOR {
+            // SAFETY: the system's arrow, set for the window under the cursor.
+            unsafe {
+                wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+            }
+            return true;
+        }
+        if matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_MOUSEWHEEL) {
+            return crate::settings::mouse_message(hwnd, message, wparam, lparam);
+        }
+    }
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -2213,7 +2281,7 @@ pub fn handle_window_message(
             // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live. SlaktarnVI's keys as before:
-            // F1 (the menu at its Controls tab) frees the mouse as F10 does, F2 holds or
+            // F1 (the settings menu) frees the mouse as F10 does, F2 holds or
             // frees it as F6 does, Page Down and Page Up as '[' and ']'.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ || wparam == 0x70 /* VK_F1 */ {
@@ -2222,11 +2290,8 @@ pub fn handle_window_message(
                 && !crate::settings::is_open()
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
-                    let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
-                    return true;
-                } else if wparam == 0x75 /* VK_F6 */ || wparam == 0x71 /* VK_F2 */ {
+                // (F5 is SlaktarnVI's compact stats box: no force-on-foot key.)
+                if wparam == 0x75 /* VK_F6 */ || wparam == 0x71 /* VK_F2 */ {
                     let next = !CAPTURED.load(Ordering::Relaxed);
                     set_capture(hwnd, next);
                     return true;
@@ -2372,6 +2437,8 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+/// Whether the settings menu was open at the window's last message (`handle_window_message`).
+static MENU_WAS_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);

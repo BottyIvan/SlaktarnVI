@@ -43,13 +43,13 @@ win() { printf 'Z:%s' "${1//\//\\}"; }
 export LARP_CACHE_DIR="$(win "$STORE/cache")" LARP_DATA_DIR="$(win "$STORE/data")"
 export LARP_SHADER_REPLACE="$(win "$replace")"
 [ -d "$fsr" ] && export LARP_FSR_PATH="$(win "$fsr")"
-# Proton's D3D12 is vkd3d-proton: no Agility SDK. Windowed, keyboard and mouse, the numbers shown.
-export LARP_AGILITY="${LARP_AGILITY:-0}" LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-windowed}"
-export LARP_CONTROLS="${LARP_CONTROLS:-mnk}" LARP_PERF_OVERLAY="${LARP_PERF_OVERLAY:-1}" LARP_NO_ADVISOR="${LARP_NO_ADVISOR:-1}"
+# Proton's D3D12 is vkd3d-proton: no Agility SDK. The numbers shown.
+# The window mode, the input and the button icons are the game's own files' (its settings menu and
+# the launcher write them there), so they are not set here: a variable would fix them.
+export LARP_AGILITY="${LARP_AGILITY:-0}"
+export LARP_PERF_OVERLAY="${LARP_PERF_OVERLAY:-1}" LARP_NO_ADVISOR="${LARP_NO_ADVISOR:-1}"
 # SlaktarnVI's numbers box in the top left (LARP_PANEL_STYLE=larp: larp's own panel).
 export LARP_PANEL_STYLE="${LARP_PANEL_STYLE:-slaktarn}"
-# The game's hints with Xbox's buttons (keys: the keyboard's; playstation; auto).
-export LARP_PROMPTS="${LARP_PROMPTS:-xbox}"
 # A freeze the title's watchdog ends (no frame for 30 s) prints every thread's stack in the log:
 # what it was stuck in. Costs nothing until then.
 export LARP_STACKS_AT_KILL="${LARP_STACKS_AT_KILL:-1}"

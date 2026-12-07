@@ -329,12 +329,24 @@ def last_session(log_path: Path) -> str | None:
 MUSIC_TYPES = (".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac")
 
 
+# The built-in track, composed for SlaktarnVI by music/compose.py (sine and noise, nobody else's music).
+BUILTIN_MUSIC = HERE / "music" / "valhalla-nights.ogg"
+
+
 def music_source(s: "Settings") -> Path | None:
-    """The file to play: on, chosen, there and a kind Qt plays; else None."""
-    if not s.music or not s.music_file:
+    """The file to play: on, and the chosen file (there and of a kind Qt plays) or, with none
+    chosen, the built-in track; else None."""
+    if not s.music:
         return None
+    if not s.music_file:
+        return BUILTIN_MUSIC if BUILTIN_MUSIC.is_file() else None
     p = Path(s.music_file).expanduser()
     return p if p.suffix.lower() in MUSIC_TYPES and p.is_file() else None
+
+
+def music_start_s(s: "Settings") -> int:
+    """Where the music starts: the chosen second in a file of your own, the beginning of the built-in."""
+    return s.music_start if s.music_file else 0
 
 
 def music_start_ms(start_s: int, duration_ms: int) -> int:
@@ -384,6 +396,12 @@ FRAME_CAPS = [("30 fps", "30"), ("40 fps", "40"), ("60 fps", "60"), ("120 fps", 
 FG_KINDS = [("FSR 2x", "fsr", "2x"), ("MVFG 3x", "mvfg", "3x"), ("MVFG 4x", "mvfg", "4x")]
 
 
+# Name, LARP_PANEL_STYLE, LARP_PERF_OVERLAY, LARP_PANEL_DETAIL: the stats box's size, all in
+# SlaktarnVI's look: full, compact (F9's small size) or full with the frame-time graph.
+STATS_STYLES = [("SlaktarnVI", "slaktarn", "1", "0"), ("Compact", "slaktarn", "small", "0"),
+                ("Detailed", "slaktarn", "1", "1")]
+
+
 # Name, LARP_PROMPTS: the buttons the game shows in its hints, whatever you play with.
 BUTTON_ICONS = [("Xbox", "xbox"), ("Keyboard keys", "keys"), ("PlayStation", "playstation"),
                 ("Automatic (by what is connected)", "auto")]
@@ -391,9 +409,10 @@ BUTTON_ICONS = [("Xbox", "xbox"), ("Keyboard keys", "keys"), ("PlayStation", "pl
 # The keys in short (larp's docs/controls-and-input.md has all of them; controls.ini changes them).
 KEY_LIST = [
     ("Mouse", "Click into the game's window to hold the mouse. F2 holds or frees it; F1, F10 and Alt+Tab free it."),
-    ("Keys", "F1 the settings menu at Controls (F1 again closes it) · F2 holds or frees the mouse · "
-             "F3 the numbers in the top left · Page Up and Down mouse sensitivity · Alt+Enter full screen"),
-    ("larp's own", "F10 the settings menu · F6 the mouse · F9 the numbers' sizes · [ and ] mouse sensitivity"),
+    ("Keys", "F1 the settings menu (mouse or keys; Space applies, F1 or Esc leaves) · F2 holds or frees the mouse · "
+             "F3 the stats box, F4 the detailed one, F5 the compact one (each key again hides it) · "
+             "Page Up and Down mouse sensitivity · Alt+Enter full screen"),
+    ("Also", "F10 the settings menu · F6 the mouse · F9 steps through the box's sizes · [ and ] mouse sensitivity"),
 ]
 
 
@@ -410,16 +429,17 @@ class Settings:
     fg_kind: str = FG_KINDS[0][0]
     frame_cap: str = "60 fps"
     stats_overlay: bool = True
+    stats_style: str = STATS_STYLES[0][0]  # the box's look (STATS_STYLES)
     hw_log: bool = True
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
     button_icons: str = BUTTON_ICONS[0][0]  # the buttons in the game's hints (BUTTON_ICONS)
     mouse_sens: float = 1.0
     mouse_invert_y: bool = False
     game_dir: str = ""  # the game's folder (its own files); empty: game/ beside Valhalla
-    music: bool = False  # launcher music (music_source)
+    music: bool = True  # launcher music (music_source): the built-in track until a file is chosen
     music_file: str = ""  # the user's own file
     music_start: int = 20  # seconds into it
-    music_volume: int = 40  # 0 to 100 (music_gain)
+    music_volume: int = 45  # 0 to 100 (music_gain)
     music_muted: bool = False  # the top bar's Mute
 
     def game_path(self) -> Path:
@@ -442,11 +462,16 @@ class Settings:
                 setattr(s, name, getattr(Settings(), name))
         if s.resolution not in RESOLUTIONS:
             s.resolution = Settings().resolution
-        return apply_preset(s, s.preset)
+        s = apply_preset(s, s.preset)
+        # What the game's own menu changed since: the game's files go first.
+        from_game(s)
+        return s
 
     def save(self) -> None:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(asdict(self), indent=2))
+        # And into the game's files, which its menu reads and changes (`to_game`).
+        to_game(self)
 
 
 PRESETS: dict[str, dict] = {
@@ -514,9 +539,228 @@ def apply_preset(s: Settings, name: str) -> Settings:
     return s
 
 
+def can_fsr4(cards: str = "/sys/class/drm") -> bool:
+    """Whether a card here runs FSR 4: an AMD one of the RX 9000 series (as AMD's runtime knows
+    them, 0x7550 to 0x75ff). With no card to be read, the setting stands. (FSR 4 on an older card
+    left the world black under the interface.)"""
+    found = False
+    for card in sorted(Path(cards).glob("card[0-9]*")):
+        if "-" in card.name:
+            continue  # a connector
+        try:
+            vendor, device = (int((card / "device" / n).read_text(), 16) for n in ("vendor", "device"))
+        except (OSError, ValueError):
+            continue
+        found = True
+        if vendor == 0x1002 and 0x7550 <= device <= 0x75FF:
+            return True
+    return not found
+
+
+# Linux's own list of AMD cards' names by device and revision (libdrm).
+AMDGPU_IDS = Path("/usr/share/libdrm/amdgpu.ids")
+
+
+def amd_card_ids(cards: str = "/sys/class/drm") -> tuple[int, int] | None:
+    """The device id and revision of the AMD card with the most video memory (not a processor's
+    built-in graphics beside it), or None."""
+    best: tuple[int, int, int] | None = None
+    for card in sorted(Path(cards).glob("card[0-9]*")):
+        if "-" in card.name:
+            continue
+        try:
+            d = card / "device"
+            if int((d / "vendor").read_text(), 16) != 0x1002:
+                continue
+            ids = int((d / "device").read_text(), 16), int((d / "revision").read_text(), 16)
+        except (OSError, ValueError):
+            continue
+        try:
+            vram = int((d / "mem_info_vram_total").read_text())
+        except (OSError, ValueError):
+            vram = 0
+        if best is None or vram > best[0]:
+            best = (vram, *ids)
+    return None if best is None else (best[1], best[2])
+
+
+def marketing_name(ids_text: str, device: int, revision: int) -> str | None:
+    """The card's name in libdrm's amdgpu.ids (lines `device, revision, name`), or None."""
+    for line in ids_text.splitlines():
+        parts = [p.strip() for p in line.split(",", 2)]
+        if len(parts) == 3 and not line.startswith("#"):
+            try:
+                if int(parts[0], 16) == device and int(parts[1], 16) == revision:
+                    return parts[2]
+            except ValueError:
+                continue
+    return None
+
+
+def card_display_name() -> str | None:
+    """The AMD card's name as its maker sells it (AMD Radeon RX 9070 XT), or None."""
+    ids = amd_card_ids()
+    if ids is None:
+        return None
+    try:
+        return marketing_name(AMDGPU_IDS.read_text(errors="replace"), *ids)
+    except OSError:
+        return None
+
+
+def update_note(count_text: str) -> str:
+    """What the PLAY page says when `git rev-list --count HEAD..@{u}` gave `count_text`."""
+    try:
+        n = int(count_text.strip())
+    except ValueError:
+        return ""
+    if n <= 0:
+        return ""
+    return f"A new version is out ({n} change{'s' if n != 1 else ''}). Update from here or from TOOLS."
+
+
 def mouse_range(v: float) -> float:
     """A mouse sensitivity within the sliders' range."""
     return min(5.0, max(0.2, v))
+
+
+def stats_style(s: Settings) -> tuple[str, str, str, str]:
+    """The chosen look of STATS_STYLES, the first if the name is no more."""
+    return next((t for t in STATS_STYLES if t[0] == s.stats_style), STATS_STYLES[0])
+
+
+# The settings the game's own menu (F1) changes too, kept in the game's files: the launcher writes
+# them there when one changes here, and reads them back when it opens and when the game ends, so a
+# change made in either place is the one the next game starts with.
+GAME_DATA = STORE / "data" / "7952987A"
+GAME_SETTINGS = GAME_DATA / "settings.ini"
+MENU_FILE = GAME_DATA / "menu_style.ini"
+# The menu file's mark that the launcher wrote it: a setting at the menu's default (which the menu
+# writes by taking its line out) then reads as that default, not as never set.
+SYNCED = "launcher_synced"
+# The launcher's FSR quality names as the game's file has them.
+FSR_MODES = {"Native AA": "native", "Quality": "quality", "Balanced": "balanced", "Performance": "performance"}
+
+
+def ini_text(path: Path) -> str:
+    """A settings file's text ("" when not there); controls.ini may be UTF-16, as the game reads it."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def ini_values(path: Path) -> dict[str, str]:
+    """`key = value` lines of a settings file (comments and sections left out), the last line of a key."""
+    out: dict[str, str] = {}
+    for line in ini_text(path).splitlines():
+        line = line.split(";")[0].split("#")[0].strip()
+        if "=" in line and not line.startswith("["):
+            k, v = line.split("=", 1)
+            if k.strip() and v.strip():
+                out[k.strip().lower()] = v.strip()
+    return out
+
+
+def set_ini_values(path: Path, values: dict[str, str], section: str | None = None) -> bool:
+    """Each `key = value` written into a settings file, its other lines kept: in place of the key's
+    line, else after `[section]` (or at the end). False, and nothing written, if the file is there
+    but cannot be read or written."""
+    text = ini_text(path)
+    if path.exists() and not text and path.stat().st_size:
+        return False
+    lines = text.splitlines()
+    left = dict(values)
+    for i, line in enumerate(lines):
+        key = line.split(";")[0].split("#")[0].split("=", 1)[0].strip().lower()
+        if "=" in line.split(";")[0].split("#")[0] and key in left:
+            lines[i] = f"{key} = {left.pop(key)}"
+    if left:
+        new = [f"{k} = {v}" for k, v in left.items()]
+        at = next((i + 1 for i, line in enumerate(lines) if section and line.strip().lower() == f"[{section}]"), None)
+        if at is None:
+            lines += ([f"[{section}]"] if section else []) + new
+        else:
+            lines[at:at] = new
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def game_values(s: Settings) -> list[tuple[Path, dict[str, str], str | None]]:
+    """The launcher's shared settings as the game's files keep them: (file, values, section)."""
+    kind = next((k for k in FG_KINDS if k[0] == s.fg_kind), FG_KINDS[0])
+    settings = {
+        "resolution": s.resolution,
+        "frame_rate": dict(FRAME_CAPS).get(s.frame_cap, "60"),
+        "upscaler": "fsr" if s.upscaler == "fsr" else "off",
+        "upscaler_mode": FSR_MODES.get(s.fsr_quality, "quality"),
+        "frame_generation": kind[2] if s.frame_generation else "off",
+        "frame_generator": kind[1],
+    }
+    menu = {
+        "display_mode": "borderless" if s.fullscreen else "windowed",
+        "controls": "mnk" if s.keyboard_mouse else "pad",
+        "prompts": dict(BUTTON_ICONS).get(s.button_icons, "xbox"),
+        SYNCED: "1",
+    }
+    controls = {"sensitivity": f"{mouse_range(s.mouse_sens):g}", "invert_y": "1" if s.mouse_invert_y else "0"}
+    return [(GAME_SETTINGS, settings, "picture"), (MENU_FILE, menu, None), (CONTROLS_INI, controls, None)]
+
+
+def to_game(s: Settings) -> None:
+    """The shared settings written into the game's files (`game_values`)."""
+    for path, values, section in game_values(s):
+        set_ini_values(path, values, section)
+
+
+def from_game(s: Settings) -> bool:
+    """The shared settings read back from the game's files, where the game's menu may have changed
+    them; values the launcher does not offer are left as they are. Whether any changed: then a
+    preset they no longer match is Custom."""
+    was = asdict(s)
+    g = ini_values(GAME_SETTINGS)
+    if g.get("resolution") in RESOLUTIONS:
+        s.resolution = g["resolution"]
+    cap = {v: k for k, v in FRAME_CAPS}.get(g.get("frame_rate", ""))
+    if cap:
+        s.frame_cap = cap
+    if g.get("upscaler") in ("fsr", "off"):
+        s.upscaler = "fsr" if g["upscaler"] == "fsr" else "game"
+    mode = {v: k for k, v in FSR_MODES.items()}.get(g.get("upscaler_mode", ""))
+    if mode:
+        s.fsr_quality = mode
+    if g.get("frame_generation") == "off":
+        s.frame_generation = False
+    elif kind := next((k for k in FG_KINDS if (k[1], k[2]) == (g.get("frame_generator"), g.get("frame_generation"))), None):
+        s.frame_generation, s.fg_kind = True, kind[0]
+    m = ini_values(MENU_FILE)
+    if SYNCED in m:
+        # The menu takes a setting's line out at its default: windowed, both inputs, automatic icons.
+        s.fullscreen = m.get("display_mode", "windowed") == "borderless"
+        s.keyboard_mouse = m.get("controls", "auto") != "pad"
+        icons = {v: k for k, v in BUTTON_ICONS}.get(m.get("prompts", "auto"))
+        if icons:
+            s.button_icons = icons
+    c = ini_values(CONTROLS_INI)
+    try:
+        if "sensitivity" in c:
+            s.mouse_sens = mouse_range(float(c["sensitivity"]))
+    except ValueError:
+        pass
+    if c.get("invert_y") in ("0", "1"):
+        s.mouse_invert_y = c["invert_y"] == "1"
+    changed = asdict(s) != was
+    values = preset_values(s.preset)
+    if changed and values and any(getattr(s, k) != v for k, v in values.items()):
+        s.preset = "Custom"
+    return changed
 
 
 def launch_env(s: Settings) -> dict[str, str]:
@@ -526,30 +770,26 @@ def launch_env(s: Settings) -> dict[str, str]:
         "LARP_EXE": str(EXE),
         "GAME_DIR": str(s.game_path()),
         "LARP_HOME": str(STORE),
-        "LARP_RESOLUTION": s.resolution,
-        "LARP_DISPLAY_MODE": "borderless" if s.fullscreen else "windowed",
-        "LARP_FRAME_RATE": dict(FRAME_CAPS).get(s.frame_cap, "60"),
-        # The numbers in the top left (F3 shows and hides them).
-        "LARP_PERF_OVERLAY": "1" if s.stats_overlay else "0",
-        "LARP_CONTROLS": "mnk" if s.keyboard_mouse else "pad",
-        "LARP_PROMPTS": dict(BUTTON_ICONS).get(s.button_icons, "xbox"),
+        # Resolution, window mode, frame cap, input, button icons, mouse, upscaler and frame
+        # generation: the game's files (`to_game`), which its own menu changes too.
+        # The numbers in the top left (F3 shows and hides them), in the chosen look.
+        "LARP_PERF_OVERLAY": stats_style(s)[2] if s.stats_overlay else "0",
+        "LARP_PANEL_STYLE": stats_style(s)[1],
+        "LARP_PANEL_DETAIL": stats_style(s)[3],
     }
-    if s.keyboard_mouse:
-        env["LARP_MOUSE_SENS"] = f"{mouse_range(s.mouse_sens):g}"
-        env["LARP_MOUSE_INVERT_Y"] = "1" if s.mouse_invert_y else "0"
     # AMD FSR (4 on RX 9000 cards, else 3.1 by itself) and its frame generation; without AMD's
     # DLLs the title's own upscaler.
-    if s.upscaler == "fsr" and fsr_there():
-        env["LARP_UPSCALER"] = "fsr"
-        env["LARP_UPSCALER_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
-        if not s.fsr4:
-            # FSR 3.1 where FSR 4 would be taken (RX 9000 cards).
+    # (Asked whatever the upscaler now: the game's menu can turn FSR on for the next start.)
+    if fsr_there():
+        if s.fsr4 and can_fsr4():
+            # Proton's amdxc64.dll offers AMD's FSR 4 (its amdxcffx64.dll in the prefix) only
+            # when asked; the runtime then takes the newest it is offered.
+            env["FSR4_UPGRADE"] = "1"
+        else:
+            # FSR 3.1: by choice, or on a card before the RX 9000.
             env["LARP_FSR_VERSION"] = "3"
-        kind = next((k for k in FG_KINDS if k[0] == s.fg_kind), FG_KINDS[0])
-        env["LARP_FRAME_GENERATION"] = kind[2] if s.frame_generation else "off"
-        if s.frame_generation:
-            env["LARP_FRAME_GENERATOR"] = kind[1]
     else:
+        # No AMD FSR here: the game's own upscaler, whatever the files say.
         env["LARP_UPSCALER"] = "off"
         env["LARP_FRAME_GENERATION"] = "off"
     return env
@@ -656,6 +896,8 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
                         break
         except (OSError, subprocess.SubprocessError):
             pass
+    if "AMD" in gpu or "ATI" in gpu:
+        gpu = card_display_name() or gpu
     memory = card_memory_gb()
     rows.append(("Graphics card", gpu + (f", {memory:.0f} GB" if memory else "")
                  + (" (8 GB is the least: the picture is black for the most part with less)" if 0 < memory < 7 else ""),
@@ -671,7 +913,7 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
     rows.append(("Game files", fault or (str(folder) if game else f"no executable in {folder}"), game is not None and not fault))
     bar, ok = resizable_bar()
     rows.append(("Resizable BAR", bar, ok))
-    rows.append(("larp build", "found" if EXE.exists() else "missing (linux/setup-build.sh)", EXE.exists()))
+    rows.append(("The program", "found" if EXE.exists() else "missing (linux/setup-build.sh)", EXE.exists()))
     compiler, ok = shader_compiler()
     rows.append(("Microsoft's shader compiler", compiler, ok))
     fsr = fsr_there()
@@ -1028,6 +1270,7 @@ def run_window() -> int:
             self.timer.timeout.connect(self.tick)
             self.timer.start(2000)
             self.tick()
+            self.check_for_update()
 
         # Pages.
         def go(self, i: int) -> None:
@@ -1093,6 +1336,17 @@ def run_window() -> int:
             v.addLayout(row)
             self.checks_line = label("", "rowdesc", True)
             v.addWidget(self.checks_line)
+            upd = QHBoxLayout()
+            self.update_line = label("", "rowdesc", True)
+            upd.addWidget(self.update_line)
+            self.update_here = QPushButton("Update now")
+            self.update_here.setObjectName("ghost")
+            self.update_here.clicked.connect(self.update_now)
+            upd.addWidget(self.update_here)
+            upd.addStretch(1)
+            v.addLayout(upd)
+            self.update_line.hide()
+            self.update_here.hide()
             self.summary_labels = {}
             self.stack.addWidget(hero)
 
@@ -1119,14 +1373,16 @@ def run_window() -> int:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
             rows.add("FSR quality", "The share of the output the game renders before upscaling: Quality 67%, Balanced 59%, Performance 50%, Native AA 100%.", self.fsr_quality)
             self.fsr4 = Toggle()
-            rows.add("FSR 4", "Machine-learning upscaling on Radeon RX 9000 cards, where AMD's DLL offers it; off: FSR 3.1. Elsewhere FSR 3.1 is used by itself.", self.fsr4)
+            rows.add("FSR 4", "AMD's machine-learning upscaling, on Radeon RX 9000 cards. Off, or on other cards: FSR 3.1."
+                     + ("" if can_fsr4() else " This card has no FSR 4."), self.fsr4)
             self.frame_generation = Toggle()
-            rows.add("Frame generation", "Generated frames between the real ones (needs AMD FSR as the upscaler).",
+            rows.add("Frame generation", "Generated frames between the real ones (needs AMD FSR as the upscaler). "
+                     "Fast-moving things can leave a ghost behind them; turn it off if that bothers you.",
                      self.frame_generation)
             self.fg_kind = QComboBox()
             for name, _, _ in FG_KINDS:
                 self.fg_kind.addItem(name, name)
-            rows.add("Frame generation type", "FSR 2x: AMD's, one generated to each real frame. MVFG 3x and 4x: larp's own, two or three.",
+            rows.add("Frame generation type", "FSR 2x: AMD's, one generated to each real frame. MVFG 3x and 4x: built in, two or three.",
                      self.fg_kind)
             # (larp lights the game with its ray tracing: no stand-in light, no switch.)
             v.addStretch(1)
@@ -1137,8 +1393,15 @@ def run_window() -> int:
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
             rows.add("Stats overlay", "The box in the top left: the real and the shown frame rate, the frame's "
-                     "times, the CPU, the GPU and memory. F3 shows and hides it.",
+                     "times, the CPU, the GPU and memory. F3, F4 and F5 show and hide it while playing.",
                      self.stats_overlay)
+            self.stats_style = QComboBox()
+            for name, *_ in STATS_STYLES:
+                self.stats_style.addItem(name, name)
+            rows.add("Stats box style", "SlaktarnVI: the full box. Compact: the rates, frame time, 30 seconds' average, "
+                     "CPU and GPU. Detailed: the full box with a graph of the last frames' times. While playing "
+                     "F3, F4 and F5 show, switch or hide them.",
+                     self.stats_style)
             self.hw_log = Toggle()
             rows.add("Hardware log", "GPU and CPU once a second, beside the game's log.", self.hw_log)
             v.addStretch(1)
@@ -1164,8 +1427,8 @@ def run_window() -> int:
                      "Valhalla ships without any game files.", cell)
             rows = group(v, "Launcher music")
             self.music = Toggle()
-            rows.add("Launcher music", "Plays a music file of your own while this window is open. It stops while the "
-                     "game runs and goes on when it ends. None comes with Valhalla." if self.player is not None else
+            rows.add("Launcher music", "Plays while this window is open: the built-in track, Valhalla nights, or a "
+                     "file of your own. It stops while the game runs and goes on when it ends." if self.player is not None else
                      "Needs Qt Multimedia, which this PySide6 does not have.", self.music)
             self.music_file_label = label("", "rowdesc")
             cell = QWidget()
@@ -1176,7 +1439,11 @@ def run_window() -> int:
             self.music_choose.setObjectName("ghost")
             self.music_choose.clicked.connect(self.choose_music)
             ch.addWidget(self.music_choose)
-            rows.add("Music file", "MP3, OGG, Opus, FLAC, WAV or M4A, on this PC.", cell)
+            self.music_builtin = QPushButton("Built-in")
+            self.music_builtin.setObjectName("ghost")
+            self.music_builtin.clicked.connect(self.builtin_music)
+            ch.addWidget(self.music_builtin)
+            rows.add("Music file", "The built-in track, or MP3, OGG, Opus, FLAC, WAV or M4A of your own on this PC.", cell)
 
             def bar(low: int, high: int) -> tuple[QWidget, QSlider, QLabel]:
                 cell = QWidget()
@@ -1228,7 +1495,7 @@ def run_window() -> int:
             self.clear_button = QPushButton("Clear caches")
             self.clear_button.setObjectName("ghost")
             self.clear_button.clicked.connect(self.clear_caches)
-            rows.add("Clear caches", "For when something looks wrong after an update: deletes larp's pipelines and "
+            rows.add("Clear caches", "For when something looks wrong after an update: deletes the game's pipelines and "
                      "streamed files and the driver's caches (asks first). Your saves and settings are kept. The next "
                      "start makes the pipelines again at the menu (some minutes).", self.clear_button)
             rows = group(v, "Files")
@@ -1288,7 +1555,7 @@ def run_window() -> int:
             keys = QPushButton("Edit my keys")
             keys.setObjectName("ghost")
             keys.clicked.connect(self.edit_keys)
-            rows.add("Your own keys", f"Every key and mouse button, in {private(str(CONTROLS_INI))} (made from larp's "
+            rows.add("Your own keys", f"Every key and mouse button, in {private(str(CONTROLS_INI))} (made from the built-in "
                      "example the first time). Read at the next start.", keys)
             v.addStretch(1)
             self.stack.addWidget(area)
@@ -1300,7 +1567,8 @@ def run_window() -> int:
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.fg_kind, self.button_icons):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.fg_kind, self.button_icons,
+                      self.stats_style):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
@@ -1319,6 +1587,7 @@ def run_window() -> int:
             self.frame_generation.setChecked(s.frame_generation)
             self.fg_kind.setCurrentIndex(max(0, self.fg_kind.findData(s.fg_kind)))
             self.stats_overlay.setChecked(s.stats_overlay)
+            self.stats_style.setCurrentIndex(max(0, self.stats_style.findData(stats_style(s)[0])))
             self.hw_log.setChecked(s.hw_log)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
             self.button_icons.setCurrentIndex(max(0, self.button_icons.findData(s.button_icons)))
@@ -1343,6 +1612,7 @@ def run_window() -> int:
             s.frame_generation = self.frame_generation.isChecked()
             s.fg_kind = self.fg_kind.currentData()
             s.stats_overlay = self.stats_overlay.isChecked()
+            s.stats_style = self.stats_style.currentData()
             s.hw_log = self.hw_log.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
             s.button_icons = self.button_icons.currentData()
@@ -1357,13 +1627,17 @@ def run_window() -> int:
             fsr = self.upscaler.currentData() == "fsr" and fsr_there()
             for w in (self.fsr_quality, self.fsr4, self.frame_generation, self.fg_kind):
                 w.setEnabled(fsr)
+            self.fsr4.setEnabled(fsr and can_fsr4())
+            self.stats_style.setEnabled(self.stats_overlay.isChecked())
             self.mouse_sens_label.setText(f"{self.mouse_sens.value() / 100:.2f}")
             for w in (self.mouse_sens, self.mouse_invert_y):
                 w.setEnabled(self.keyboard_mouse.isChecked())
             self.music.setEnabled(self.player is not None)
             for w in (self.music_choose, self.music_start, self.music_volume):
                 w.setEnabled(self.player is not None and self.music.isChecked())
-            self.music_file_label.setText(Path(s.music_file).name if s.music_file else "None chosen")
+            self.music_start.setEnabled(self.music_start.isEnabled() and bool(s.music_file))  # (the built-in starts at 0)
+            self.music_file_label.setText(Path(s.music_file).name if s.music_file else "Valhalla nights (built-in)")
+            self.music_builtin.setEnabled(self.player is not None and self.music.isChecked() and bool(s.music_file))
             self.music_start_label.setText(clock(self.music_start.value()))
             self.music_volume_label.setText(f"{self.music_volume.value()}%")
             # (Which FSR runs is AMD's DLL's to say: the version is in the game's log and the stats box.)
@@ -1413,7 +1687,7 @@ def run_window() -> int:
                 QMessageBox.information(self, "Valhalla", "The game is running already.")
                 return
             missing = [f"{what}: {found}" for what, found, ok in system_info() if not ok and what in
-                       ("Proton", "Game files", "larp build", "Launch script", "Resizable BAR",
+                       ("Proton", "Game files", "The program", "Launch script", "Resizable BAR",
                         "Microsoft's shader compiler")]
             if any(m.startswith("Game files") for m in missing) and self.find_game(ask_first=True):
                 missing = [m for m in missing if not m.startswith("Game files")]
@@ -1425,6 +1699,8 @@ def run_window() -> int:
             self.s.save()
             # (larp makes its own pipelines at the menu, the first time: no preparation here.)
             env = dict(os.environ)
+            # The shared settings into the game's files first: what it starts with.
+            to_game(self.s)
             own = launch_env(self.s)
             env.update(own)
             if not self.s.hw_log:
@@ -1454,6 +1730,12 @@ def run_window() -> int:
             """The game's script ended: said in the log, and to the user when nobody asked for it."""
             secs = int(time.time() - self.started_at)
             log(f"the game ended after {secs} s, code {code}" + (" (stopped here)" if self.stopping else ""))
+            # What was changed in the game's own menu shows here too, and is the next game's.
+            if from_game(self.s):
+                self.s.save()
+                self.show_settings()
+                self.refresh()
+                log("  settings changed in the game's menu: shown here")
             if code == 0 or self.stopping:
                 self.last_session_text = None
                 return
@@ -1627,6 +1909,34 @@ def run_window() -> int:
             self.refresh()
             return True
 
+        def check_for_update(self) -> None:
+            """Asks GitHub, once a start and in the background, whether a newer version is out."""
+            if not (ROOT / ".git").is_dir() or not shutil.which("git"):
+                return
+            proc = QProcess(self)
+            penv = QProcessEnvironment.systemEnvironment()
+            penv.insert("GIT_TERMINAL_PROMPT", "0")
+            proc.setProcessEnvironment(penv)
+
+            def fetched(code: int, *_: object) -> None:
+                if code != 0 or self.closing:
+                    return
+                try:
+                    out = subprocess.run(["git", "-C", str(ROOT), "rev-list", "--count", "HEAD..@{u}"],
+                                         capture_output=True, text=True, timeout=10).stdout
+                except (OSError, subprocess.SubprocessError):
+                    return
+                note = update_note(out)
+                if note:
+                    log("update: " + note)
+                    self.update_line.setText(note)
+                    self.update_line.show()
+                    self.update_here.show()
+            proc.finished.connect(fetched)
+            proc.start("git", ["-C", str(ROOT), "fetch", "--quiet", "origin"])
+            QTimer.singleShot(30_000, lambda: proc.state() != QProcess.NotRunning and proc.kill())
+            self.update_check = proc
+
         def update_now(self) -> None:
             if self.tool is not None:
                 return
@@ -1664,7 +1974,7 @@ def run_window() -> int:
                 return
             gb = sum(folder_bytes(p) for p in there) / (1 << 30)
             if QMessageBox.question(self, "Valhalla", f"Delete {gb:.1f} GB of caches?\n\n" + "\n".join(private(str(p)) for p in there)
-                                    + "\n\nYour saves and settings are kept. The next start makes larp's pipelines again "
+                                    + "\n\nYour saves and settings are kept. The next start makes the pipelines again "
                                     "at the menu (some minutes). This cannot be undone.") != QMessageBox.Yes:
                 return
             for p in there:
@@ -1724,10 +2034,10 @@ def run_window() -> int:
             from PySide6.QtMultimedia import QMediaPlayer
             if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia) and self.music_seek:
                 self.music_seek = False
-                self.player.setPosition(music_start_ms(self.s.music_start, self.player.duration()))
+                self.player.setPosition(music_start_ms(music_start_s(self.s), self.player.duration()))
                 self.update_music()
             elif status == QMediaPlayer.EndOfMedia:
-                self.player.setPosition(music_start_ms(self.s.music_start, self.player.duration()))
+                self.player.setPosition(music_start_ms(music_start_s(self.s), self.player.duration()))
                 self.update_music()
             elif status == QMediaPlayer.InvalidMedia:
                 log(f"launcher music: cannot play {self.s.music_file}: {self.player.errorString()}")
@@ -1735,7 +2045,8 @@ def run_window() -> int:
 
         def seek_music(self) -> None:
             if self.player is not None and self.music_loaded is not None and not self.music_seek:
-                self.player.setPosition(music_start_ms(self.music_start.value(), self.player.duration()))
+                self.player.setPosition(music_start_ms(self.music_start.value() if self.s.music_file else 0,
+                                                       self.player.duration()))
 
         def mute_music(self) -> None:
             self.s.music_muted = not self.s.music_muted
@@ -1750,6 +2061,14 @@ def run_window() -> int:
             if not chosen:
                 return
             self.s.music_file = chosen
+            self.s.music_muted = False
+            self.s.save()
+            self.refresh()
+            self.update_music()
+
+        def builtin_music(self) -> None:
+            """Back to the built-in track."""
+            self.s.music_file = ""
             self.s.music_muted = False
             self.s.save()
             self.refresh()
@@ -1788,26 +2107,33 @@ def run_window() -> int:
 
 def selftest() -> int:
     """Checks the launcher without a window and without the game: python3 launcher/valhalla.py --selftest."""
+    global can_fsr4, GAME_SETTINGS, MENU_FILE, CONTROLS_INI
     for script in ("run.sh", "proton-run.sh", "setup-build.sh", "setup-dlls.sh", "hw-log.py"):
         assert (BASE / script).exists(), f"{script} in linux/"
     s = apply_preset(Settings(), "Smooth")
     env = launch_env(s)
-    assert env["LARP_RESOLUTION"] == s.resolution and env["LARP_FRAME_RATE"] in dict(FRAME_CAPS).values()
+    # The shared settings are the game's files', not pinned by the environment (but no FSR here).
+    for pinned in ("LARP_RESOLUTION", "LARP_FRAME_RATE", "LARP_DISPLAY_MODE", "LARP_CONTROLS", "LARP_PROMPTS",
+                   "LARP_MOUSE_SENS", "LARP_MOUSE_INVERT_Y", "LARP_UPSCALER_SCALE", "LARP_FRAME_GENERATOR"):
+        assert pinned not in env, pinned
     assert env["LARP_PERF_OVERLAY"] == ("1" if s.stats_overlay else "0")
-    assert env["LARP_UPSCALER"] in ("off", "fsr") and env["LARP_FRAME_GENERATION"] in ("off", "2x")
+    if fsr_there():
+        assert "LARP_UPSCALER" not in env and "LARP_FRAME_GENERATION" not in env
+    else:
+        assert env["LARP_UPSCALER"] == "off" and env["LARP_FRAME_GENERATION"] == "off"
+    shared = lambda s: {k: v for _, values, _ in game_values(s) for k, v in values.items()}
+    assert shared(s)["resolution"] == s.resolution and shared(s)["frame_rate"] in dict(FRAME_CAPS).values()
     assert env["LARP_EXE"].endswith("larp.exe") and env["LARP_HOME"] == str(STORE)
     s.upscaler, s.frame_generation = "fsr", True
     for name, generator, count in FG_KINDS:
         s.fg_kind = name
-        env = launch_env(s)
-        if fsr_there():
-            assert env["LARP_FRAME_GENERATOR"] == generator and env["LARP_FRAME_GENERATION"] == count
+        assert (shared(s)["frame_generator"], shared(s)["frame_generation"]) == (generator, count)
     assert apply_preset(Settings(), "Smooth").frame_generation and Settings().preset == "Smooth"
     for name, prompts in BUTTON_ICONS:
         s.button_icons = name
-        assert launch_env(s)["LARP_PROMPTS"] == prompts
+        assert shared(s)["prompts"] == prompts
     s.keyboard_mouse, s.button_icons = True, Settings().button_icons
-    assert launch_env(s)["LARP_PROMPTS"] == "xbox" and launch_env(s)["LARP_CONTROLS"] == "mnk"
+    assert shared(s)["prompts"] == "xbox" and shared(s)["controls"] == "mnk"
     # Every preset names only settings there are, with choices there are.
     known = {f.name for f in fields(Settings)}
     for name, values in PRESETS.items():
@@ -1821,18 +2147,106 @@ def selftest() -> int:
     s.fsr4 = True
     assert "LARP_FSR_VERSION" not in launch_env(s)
     s.fg_kind = FG_KINDS[0][0]
-    env = launch_env(s)
-    if fsr_there():
-        assert env["LARP_UPSCALER"] == "fsr" and env["LARP_FRAME_GENERATION"] == "2x" and env["LARP_FRAME_GENERATOR"] == "fsr"
-        assert 0.3 < float(env["LARP_UPSCALER_SCALE"]) <= 1.0
-    else:
-        assert env["LARP_UPSCALER"] == "off" and env["LARP_FRAME_GENERATION"] == "off"
+    assert (shared(s)["upscaler"], shared(s)["frame_generation"], shared(s)["frame_generator"]) == ("fsr", "2x", "fsr")
+    assert all(name in FSR_MODES for name, _ in FSR_QUALITY), "every FSR quality has the game's name"
     for cap, rate in FRAME_CAPS:
         s.frame_cap = cap
-        assert launch_env(s)["LARP_FRAME_RATE"] == rate
+        assert shared(s)["frame_rate"] == rate
+    # Written into the game's files, changed by the game's menu as it writes, read back.
+    import tempfile
+    real = (GAME_SETTINGS, MENU_FILE, CONTROLS_INI)
+    with tempfile.TemporaryDirectory() as d:
+        GAME_SETTINGS, MENU_FILE, CONTROLS_INI = Path(d) / "settings.ini", Path(d) / "menu_style.ini", Path(d) / "controls.ini"
+        GAME_SETTINGS.write_text("; the game's file\n[picture]\nresolution = default\nframe_rate = default ; cap\n[untested]\ntexture_quality = low\n")
+        CONTROLS_INI.write_text("move_up = W\nsensitivity = 1\n")
+        a = apply_preset(Settings(), "Smooth")
+        a.mouse_sens = 1.5
+        to_game(a)
+        text = GAME_SETTINGS.read_text()
+        assert "resolution = 2560x1440" in text and "frame_rate = 60" in text and "texture_quality = low" in text, text
+        assert text.index("upscaler_mode = quality") < text.index("[untested]"), "new keys in [picture]"
+        assert "move_up = W" in CONTROLS_INI.read_text() and ini_values(CONTROLS_INI)["sensitivity"] == "1.5"
+        b = apply_preset(Settings(), "Smooth")
+        b.mouse_sens = 1.5
+        assert not from_game(b) and b.preset == "Smooth", "as written: nothing changed"
+        # The game's menu: a 30 fps cap, windowed (the menu takes the line out), FSR Balanced.
+        set_ini_values(GAME_SETTINGS, {"frame_rate": "30", "upscaler_mode": "balanced"})
+        MENU_FILE.write_text("".join(f"{k} = {v}\n" for k, v in ini_values(MENU_FILE).items() if k != "display_mode"))
+        c = apply_preset(Settings(), "Smooth")
+        assert from_game(c)
+        assert (c.frame_cap, c.fullscreen, c.fsr_quality, c.mouse_sens, c.preset) == ("30 fps", False, "Balanced", 1.5, "Custom"), c
+        # A value the launcher does not offer (the game's ultra quality) leaves the launcher's.
+        set_ini_values(GAME_SETTINGS, {"upscaler_mode": "ultra quality"})
+        assert not from_game(c) and c.fsr_quality == "Balanced"
+    GAME_SETTINGS, MENU_FILE, CONTROLS_INI = real
     tail = "2026-12-06T00:33:16Z  INFO larp_gpu::host: 55.6 fps, 18.0 ms/frame (4.7 ms preparing: copies 0.0 ms), 6745 draws/frame"
     assert last_fps_of(tail) == "55.6 fps real · 18.0 ms a frame · 6745 draws", last_fps_of(tail)
     assert why_it_ended("a\nlarp-linux: no dll\nexit 1") == "no dll"
+    # FSR 4 only on an RX 9000 card, asked of Proton with FSR4_UPGRADE; FSR 3.1 elsewhere or by choice.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        def card(name: str, vendor: str, device: str, revision: str = "0xc0") -> None:
+            dev = Path(d) / name / "device"
+            dev.mkdir(parents=True)
+            (dev / "vendor").write_text(vendor + "\n")
+            (dev / "device").write_text(device + "\n")
+            (dev / "revision").write_text(revision + "\n")
+        assert can_fsr4(d)  # no card to read: the setting stands
+        card("card0", "0x1002", "0x744c")  # RX 7900
+        assert not can_fsr4(d) and amd_card_ids(d) == (0x744C, 0xC0)
+        card("card1", "0x1002", "0x7550")  # RX 9070 XT
+        assert can_fsr4(d)
+        # Beside a processor's built-in graphics (less video memory): the card's name, not its.
+        (Path(d) / "card0" / "device" / "mem_info_vram_total").write_text(str(512 << 20))
+        (Path(d) / "card1" / "device" / "mem_info_vram_total").write_text(str(16 << 30))
+        assert amd_card_ids(d) == (0x7550, 0xC0)
+    real_can, can_fsr4 = can_fsr4, lambda: True
+    fsr = launch_env(Settings(upscaler="fsr", fsr4=True))
+    if fsr_there():
+        assert fsr["FSR4_UPGRADE"] == "1" and "LARP_FSR_VERSION" not in fsr, fsr
+        assert "FSR4_UPGRADE" not in launch_env(Settings(upscaler="fsr", fsr4=False))
+    can_fsr4 = lambda: False
+    older = launch_env(Settings(upscaler="fsr", fsr4=True))
+    if fsr_there():
+        assert older["LARP_FSR_VERSION"] == "3" and "FSR4_UPGRADE" not in older, older
+    assert "FSR4_UPGRADE" not in launch_env(Settings(upscaler="game", fsr4=False))
+    can_fsr4 = real_can
+    # The card's sold name from libdrm's list, by device and revision.
+    ids = "# comment\n7550,\tC0,\tAMD Radeon RX 9070 XT\n7550,\tC3,\tAMD Radeon RX 9070\n"
+    assert marketing_name(ids, 0x7550, 0xC0) == "AMD Radeon RX 9070 XT"
+    assert marketing_name(ids, 0x7550, 0xC3) == "AMD Radeon RX 9070"
+    assert marketing_name(ids, 0x7550, 0xC1) is None and marketing_name("", 1, 2) is None
+    # The update line: only when the branch is behind.
+    assert update_note("0\n") == "" and update_note("") == "" and update_note("x") == ""
+    assert update_note("1\n").startswith("A new version is out (1 change)")
+    assert "(12 changes)" in update_note("12")
+    # The stats box's look: SlaktarnVI's by default, the panel in two sizes, nothing when off.
+    plain = launch_env(Settings())
+    assert plain["LARP_PANEL_STYLE"] == "slaktarn" and plain["LARP_PERF_OVERLAY"] == "1", plain
+    compact = launch_env(Settings(stats_style="Compact"))
+    assert compact["LARP_PANEL_STYLE"] == "slaktarn" and compact["LARP_PERF_OVERLAY"] == "small"
+    detailed = launch_env(Settings(stats_style="Detailed"))
+    assert detailed["LARP_PANEL_STYLE"] == "slaktarn" and detailed["LARP_PERF_OVERLAY"] == "1" and detailed["LARP_PANEL_DETAIL"] == "1"
+    assert plain["LARP_PANEL_DETAIL"] == "0" and compact["LARP_PANEL_DETAIL"] == "0"
+    assert all(style[1] == "slaktarn" for style in STATS_STYLES), "every size in SlaktarnVI's look"
+    assert launch_env(Settings(stats_overlay=False))["LARP_PERF_OVERLAY"] == "0"
+    assert launch_env(Settings(stats_style="gone"))["LARP_PANEL_STYLE"] == "slaktarn"
+    for name in PRESETS:  # a preset leaves the look alone
+        assert apply_preset(Settings(stats_style="Compact"), name).stats_style == "Compact"
+    # Launcher music: on by default with the built-in track (from the start), a file of your own
+    # from its chosen second, nothing when off or when the chosen file is gone.
+    assert BUILTIN_MUSIC.is_file() and BUILTIN_MUSIC.stat().st_size < 4_000_000, BUILTIN_MUSIC
+    assert Settings().music and music_source(Settings()) == BUILTIN_MUSIC
+    assert music_source(Settings(music=False)) is None
+    assert music_start_s(Settings()) == 0 and music_start_s(Settings(music_file="/x.ogg", music_start=20)) == 20
+    with tempfile.TemporaryDirectory() as d:
+        own = Path(d) / "mine.ogg"
+        own.write_bytes(b"x")
+        assert music_source(Settings(music_file=str(own))) == own
+        assert music_source(Settings(music_file=str(Path(d) / "gone.ogg"))) is None
+        assert music_source(Settings(music_file=str(Path(d) / "mine.txt"))) is None
+    # No other project's name in what the launcher says.
+    assert not any("larp" in what.lower() for what, _ in KEY_LIST)
     print("selftest ok")
     return 0
 
