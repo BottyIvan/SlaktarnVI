@@ -64,7 +64,7 @@ def game_pid():
                     cmd = f.read()
             except OSError:
                 continue
-            if (b"valhalla.exe" in cmd or b"seger.exe" in cmd or b"laurel.exe" in cmd or b"victory.exe" in cmd) and b"run" in cmd and read(f"/proc/{p}/comm") == "main":
+            if (b"valhalla.exe" in cmd or b"seger.exe" in cmd or b"laurel.exe" in cmd or b"victory.exe" in cmd or b"larp.exe" in cmd) and b"run" in cmd and read(f"/proc/{p}/comm") == "main":
                 return int(p)
     return None
 

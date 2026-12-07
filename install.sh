@@ -5,16 +5,16 @@
 #
 # or ./install.sh in a clone. It checks the PC first (an AMD Radeon with resizable BAR, Steam's
 # Proton Experimental), offers to install what the system lacks (it asks first; sudo asks for your
-# password), then: the source in ~/SlaktarnVI (cloned, or brought up to date), the program, the
-# Windows DLLs, this project's driver and Proton copy, your game's folder and its shaders, and an
-# entry in your applications menu. Steps already done are skipped or quick.
+# password), then: the source in ~/SlaktarnVI (cloned, or brought up to date), the program (larp,
+# built here from its source), the Windows DLLs, your game's folder, and an entry in your
+# applications menu. Steps already done are skipped or quick.
 #
 # Options:
 #   --game <folder>   your copy of the game (else it asks, or you choose it in the launcher)
 #   --dir <folder>    where the source goes (default ~/SlaktarnVI)
-#   --yes             yes to every question (installs packages, prepares shaders)
+#   --yes             yes to every question (installs packages)
 #   --check           says what is there and what is missing, changes nothing
-#   --no-fsr --no-proton --no-prepare --no-menu --no-launch
+#   --no-fsr --no-menu --no-launch
 set -euo pipefail
 
 # (All of it in one function, called on the last line: piped from curl, bash has read the whole
@@ -27,7 +27,7 @@ main() {
     (( EUID != 0 )) || fail "start this as yourself, not as root or with sudo: it asks for sudo itself where needed"
     [[ "$(uname -sm)" == "Linux x86_64" ]] || fail "this is for Linux on a 64-bit PC only"
 
-    DIR="" GAME="" FSR=1 PROTON=1 PREPARE=1 MENU=1 LAUNCH=1 CHECK=0 YES=0
+    DIR="" GAME="" FSR=1 MENU=1 LAUNCH=1 CHECK=0 YES=0
     while (( $# )); do
         case "$1" in
             --dir) DIR="${2:?--dir needs a folder}"; shift ;;
@@ -35,8 +35,6 @@ main() {
             --yes|-y) YES=1 ;;
             --check) CHECK=1 ;;
             --no-fsr) FSR=0 ;;
-            --no-proton) PROTON=0 ;;
-            --no-prepare) PREPARE=0 ;;
             --no-menu) MENU=0 ;;
             --no-launch) LAUNCH=0 ;;
             -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed -E 's/^# ?//' || echo "see $REPO"; exit 0 ;;
@@ -46,7 +44,7 @@ main() {
     done
     here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || true)"
     if [[ -z "$DIR" ]]; then
-        if [[ -n "$here" && -f "$here/.victory-root" && -f "$here/linux/run-xmem.sh" ]]; then DIR="$here"; else DIR="$HOME/SlaktarnVI"; fi
+        if [[ -n "$here" && -f "$here/.larp-root" && -f "$here/linux/run.sh" ]]; then DIR="$here"; else DIR="$HOME/SlaktarnVI"; fi
     fi
     # Questions go to the terminal, not to the pipe from curl; without one, every answer is no.
     tty=/dev/null
@@ -60,10 +58,10 @@ main() {
     }
 
     printf '%s\n' "SlaktarnVI installer: from nothing to PLAY. Steps already done are skipped." \
-                  "The first time takes 20 to 40 minutes and roughly 1 to 2 GB of downloads (the driver and Proton are built from source)."
+                  "The first time takes 10 to 20 minutes and roughly 1.5 GB of downloads (Rust, Microsoft's Windows SDK for the build, the DLLs)."
 
     # 1. What no download can mend: the card, and Steam's Proton.
-    say "Step 1 of 9: this PC"
+    say "Step 1 of 6: this PC"
     card="" most=0 seen=0
     for dev in /sys/class/drm/card*/device; do
         [[ "$(cat "$dev/vendor" 2>/dev/null || true)" == 0x1002 ]] || continue
@@ -83,38 +81,31 @@ main() {
             [[ -x "$lib/steamapps/common/Proton - Experimental/files/bin/wineserver" ]] && { proton="$lib/steamapps/common/Proton - Experimental"; break 2; }
         done < <(printf '%s\n' "$steam"; sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"$/\1/p' "$steam/steamapps/libraryfolders.vdf" 2>/dev/null)
     done
-    [[ -n "$proton" || -n "${PROTON_DIR:-}" ]] || fail "Steam's Proton Experimental was not found.
+    [[ -n "$proton" || -n "${PROTON:-}" ]] || fail "Steam's Proton Experimental was not found.
    Install Steam, then in Steam: Library, search \"Proton Experimental\", Install. Then run this again."
-    note "Proton Experimental: ${proton:-$PROTON_DIR}"
+    note "Proton Experimental: ${proton:-$PROTON}"
 
     # 2. What the system lacks, all of it at once; installed if you say so.
-    say "Step 2 of 9: tools and libraries"
+    say "Step 2 of 6: tools"
     distro="$(. /etc/os-release 2>/dev/null; printf '%s %s' "${ID:-}" "${ID_LIKE:-}")"
     find_missing() {
         missing=()
-        local tool lib
-        for tool in git curl unzip make flex bison autoconf ninja glslangValidator pkg-config python3 sha256sum; do
+        local tool
+        # (clang, lld and llvm: cargo-xwin's linker and tools for the Windows build.)
+        for tool in git curl unzip tar python3 sha256sum clang lld-link llvm-lib; do
             command -v "$tool" >/dev/null || missing+=("$tool")
         done
-        command -v gcc >/dev/null || command -v clang >/dev/null || missing+=(gcc)
-        command -v g++ >/dev/null || command -v clang++ >/dev/null || missing+=(g++)
         if command -v python3 >/dev/null && ! python3 -c 'import venv, ensurepip' 2>/dev/null; then missing+=(python3-venv); fi
-        if command -v pkg-config >/dev/null; then
-            for lib in libdrm_amdgpu zlib libzstd libelf expat libudev wayland-client wayland-scanner x11 xcb xcb-randr xcb-keysyms \
-                       x11-xcb xcb-dri3 xcb-present xcb-shm xcb-sync xcb-xfixes xshmfence xrandr SPIRV-Tools; do
-                pkg-config --exists "$lib" || missing+=("$lib")
-            done
-        fi
         return 0
     }
     install_cmd=""
     case " $distro " in
         *" arch "*|*" cachyos "*|*" manjaro "*|*" endeavouros "*)
-            install_cmd="sudo pacman -S --needed base-devel git curl unzip python ninja glslang flex bison autoconf libdrm zlib zstd libelf expat systemd-libs wayland libx11 libxcb xcb-util-keysyms libxshmfence libxrandr spirv-tools" ;;
+            install_cmd="sudo pacman -S --needed git curl unzip tar python clang lld llvm" ;;
         *" fedora "*|*" rhel "*)
-            install_cmd="sudo dnf install git curl unzip python3 gcc gcc-c++ make ninja-build glslang flex bison autoconf pkgconf libdrm-devel zlib-devel libzstd-devel elfutils-libelf-devel expat-devel systemd-devel wayland-devel libX11-devel libxcb-devel xcb-util-keysyms-devel libxshmfence-devel libXrandr-devel spirv-tools-devel" ;;
+            install_cmd="sudo dnf install git curl unzip tar python3 clang lld llvm" ;;
         *" debian "*|*" ubuntu "*)
-            install_cmd="sudo apt install git curl unzip build-essential ninja-build glslang-tools flex bison autoconf pkg-config python3-venv libdrm-dev zlib1g-dev libzstd-dev libelf-dev libexpat1-dev libudev-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-keysyms1-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev spirv-tools-dev" ;;
+            install_cmd="sudo apt install git curl unzip tar python3-venv clang lld llvm" ;;
     esac
     find_missing
     if (( ${#missing[@]} )); then
@@ -149,7 +140,7 @@ main() {
     note "rustup: $(rustup --version 2>/dev/null | head -1)"
 
     # 3. The source.
-    say "Step 3 of 9: the source"
+    say "Step 3 of 6: the source"
     if [[ -d "$DIR/.git" ]]; then
         if (( CHECK )); then
             note "$DIR ($(git -C "$DIR" log -1 --format='%h, %cs'))"
@@ -166,8 +157,6 @@ main() {
                 [[ -n "$GAME" ]] && args+=(--game "$GAME")
                 (( YES )) && args+=(--yes)
                 (( FSR )) || args+=(--no-fsr)
-                (( PROTON )) || args+=(--no-proton)
-                (( PREPARE )) || args+=(--no-prepare)
                 (( MENU )) || args+=(--no-menu)
                 (( LAUNCH )) || args+=(--no-launch)
                 VALHALLA_INSTALL_AGAIN=1 exec bash "$DIR/install.sh" "${args[@]}"
@@ -189,15 +178,13 @@ main() {
 
     if (( CHECK )); then
         say "the rest"
+        bash $L/setup-build.sh --check || true
         bash $L/setup-dlls.sh --check $( (( FSR )) || echo --no-fsr ) || true
-        bash $L/setup-driver.sh --check || true
-        (( PROTON )) && { bash $L/setup-proton.sh --check || true; }
-        [[ -f target/x86_64-pc-windows-msvc/release/victory.exe ]] && note "the program: built" || note "the program: not built yet"
         exit 0
     fi
 
     # 4. The launcher's Python library, in a folder of its own unless the system has it.
-    say "Step 4 of 9: the launcher"
+    say "Step 4 of 6: the launcher"
     py=python3
     if python3 -c 'import PySide6' 2>/dev/null; then
         note "PySide6: the system's"
@@ -209,17 +196,12 @@ main() {
         note "PySide6: in linux/.venv"
     fi
 
-    say "Step 5 of 9: the program (Rust and the build)"
+    say "Step 5 of 6: the program (Rust, the build, Microsoft's shader compiler$( (( FSR )) && echo ' and AMD FSR'))"
     bash $L/setup-build.sh <"$tty"
-    say "Step 6 of 9: Microsoft's shader compiler$( (( FSR )) && echo ' and AMD FSR')"
     bash $L/setup-dlls.sh $( (( FSR )) || echo --no-fsr )
-    say "Step 7 of 9: this project's driver"
-    bash $L/setup-driver.sh
-    say "Step 8 of 9: Proton"
-    if (( PROTON )); then bash $L/setup-proton.sh; else note "Steam's, as it is (--no-proton)"; fi
 
-    # 9. Your game, its shaders, the menu entry.
-    say "Step 9 of 9: your game"
+    # 6. Your game and the menu entry.
+    say "Step 6 of 6: your game"
     saved="$("$py" -I -c 'import sys; sys.path.insert(0, "linux/launcher"); import valhalla as v; print(v.Settings.load().game_dir)' 2>/dev/null || true)"
     if [[ -z "$GAME" && -z "$saved" && "$tty" != /dev/null ]]; then
         read -r -p "   Where is your copy of the game? (its folder; Enter: choose it in the launcher later) " GAME <"$tty" || GAME=""
@@ -240,21 +222,11 @@ s = v.Settings.load()
 s.game_dir = str(folder)
 s.save()
 PY
-        saved="$GAME"
         note "the game: $GAME (kept for the launcher)"
     elif [[ -n "$saved" ]]; then
         note "the game: $saved (chosen before)"
     else
         note "the game: choose it in the launcher (SYSTEM, Game folder, Change)"
-    fi
-    cache="${VALHALLA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/valhalla-xmem}/victory-data/cache/pipelines"
-    if [[ -n "$saved" ]] && (( PREPARE )) && [[ -z "$(ls -A "$cache" 2>/dev/null)" ]]; then
-        if ask "Prepare the game's shaders and pipelines now (several minutes, about 6 GB of cache)?"; then
-            GAME_DIR="$saved" bash $L/run-xmem.sh shaders && GAME_DIR="$saved" bash $L/run-xmem.sh warm ||
-                note "preparing stopped; do it later in the launcher (TOOLS, Shaders and pipelines, Prepare)"
-        else
-            note "later: in the launcher, TOOLS, Shaders and pipelines, Prepare"
-        fi
     fi
     if (( MENU )); then
         apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -267,7 +239,7 @@ PY
 
     say "Ready"
     note "Start it:   your applications menu, SlaktarnVI (or $DIR/linux/valhalla.sh)"
-    note "Play:       choose a preset (S70), then PLAY"
+    note "Play:       choose a preset (Smooth), then PLAY. The first start makes the pipelines at the menu (some minutes)."
     note "Update:     the same command you used now (or $DIR/install.sh)"
     note "Problems:   TOOLS, Copy a report, in the launcher; and $REPO/issues"
     if (( LAUNCH )) && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then

@@ -4,7 +4,7 @@
 # setup.sh):
 #   keep/ms-d3d/d3dcompiler_47.dll  Microsoft's shader compiler, a Windows 10 SDK build (mozilla/fxc2)
 #   keep/ms-d3d/dxil.dll            Microsoft's DXIL signer (DirectX Shader Compiler v1.9.2609)
-#   keep/fidelityfx/                AMD FSR and frame generation (FidelityFX SDK 2.4), unless --no-fsr
+#   keep/fidelityfx/                AMD FSR, frame generation and their loader (FidelityFX SDK 2.4), unless --no-fsr
 # A DLL already there is kept (one you put there yourself too), unless it is damaged, the old
 # 6.3.9600 shader compiler, or --force is given. Nothing is installed anywhere else and no rights
 # are asked for; delete the files to undo it.
@@ -20,18 +20,18 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MS="$HERE/keep/ms-d3d"
 FX="$HERE/keep/fidelityfx"
-WORK="${SETUP_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/valhalla/dlls}"
+WORK="${SETUP_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/larp-linux/dlls}"
 CHECK=0 FSR=1 FORCE=0
 for a in "$@"; do
     case "$a" in
         --check) CHECK=1 ;;
         --no-fsr) FSR=0 ;;
         --force) FORCE=1 ;;
-        *) printf 'VALHALLA: %s\n' "unknown option $a (--check, --no-fsr, --force)" >&2; exit 2 ;;
+        *) printf 'larp-linux: %s\n' "unknown option $a (--check, --no-fsr, --force)" >&2; exit 2 ;;
     esac
 done
 say() { printf '%s\n' "== $*"; }
-fail() { printf 'VALHALLA: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'larp-linux: %s\n' "$*" >&2; exit 1; }
 (( EUID != 0 )) || fail "start this as yourself, not as root: nothing here needs it"
 
 D3DCOMPILER_URL=https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e0e3eb455f4d00f3b5946/dll/d3dcompiler_47.dll
@@ -41,6 +41,8 @@ DXC_SUM=ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
 FSR_BASE=https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin
 FSR_UP_SUM=aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace
 FSR_FG_SUM=e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6
+# (The loader larp opens FSR through: amd_fidelityfx_loader_dx12.dll of the same release.)
+FSR_LOADER_SUM=e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb
 
 # What is wrong with the DLL at $1 (empty: nothing): not there, not a 64-bit Windows DLL, or
 # (for the shader compiler) the old 6.3.9600 one, which knows no shader model 5.1.
@@ -87,10 +89,11 @@ for tool in curl sha256sum unzip od; do command -v "$tool" >/dev/null || need+=(
 todo=0
 wanted "$MS/d3dcompiler_47.dll" && todo=1 && do_d3d=1 || do_d3d=0
 wanted "$MS/dxil.dll" && todo=1 && do_dxil=1 || do_dxil=0
-do_up=0 do_fg=0
+do_up=0 do_fg=0 do_loader=0
 if (( FSR )); then
     wanted "$FX/amd_fidelityfx_upscaler_dx12.dll" && todo=1 && do_up=1 || true
     wanted "$FX/amd_fidelityfx_framegeneration_dx12.dll" && todo=1 && do_fg=1 || true
+    wanted "$FX/amd_fidelityfx_loader_dx12.dll" && todo=1 && do_loader=1 || true
 fi
 if (( CHECK )); then
     (( todo )) && say "to fetch: run ./setup-dlls.sh" || say "all there"
@@ -112,6 +115,7 @@ if (( do_dxil )); then
 fi
 if (( do_up )); then fetch "$FSR_BASE/amd_fidelityfx_upscaler_dx12.dll" "$FSR_UP_SUM" "$FX/amd_fidelityfx_upscaler_dx12.dll"; fi
 if (( do_fg )); then fetch "$FSR_BASE/amd_fidelityfx_framegeneration_dx12.dll" "$FSR_FG_SUM" "$FX/amd_fidelityfx_framegeneration_dx12.dll"; fi
+if (( do_loader )); then fetch "$FSR_BASE/amd_fidelityfx_loader_dx12.dll" "$FSR_LOADER_SUM" "$FX/amd_fidelityfx_loader_dx12.dll"; fi
 
 # What was kept is what the program will find.
 bad=0

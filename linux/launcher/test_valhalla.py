@@ -13,18 +13,18 @@ class ToolStepsTest(unittest.TestCase):
         g = launcher["run_window"].__globals__
         def exercise(app):
             w = next(w for w in app.topLevelWidgets() if hasattr(w, "run_steps"))
-            def run(steps, play=False):
-                w.console_out.clear(); w.play_after_prepare = play
+            def run(steps):
+                w.console_out.clear()
                 w.run_steps(steps, dict(os.environ))
                 loop = QEventLoop(); t = QTimer()
                 t.timeout.connect(lambda: loop.quit() if w.tool is None else None); t.start(10)
                 QTimer.singleShot(3000, loop.quit); loop.exec(); t.stop()
                 self.assertIsNone(w.tool, "tool did not finish")
                 return w.console_out.toPlainText()
-            text = run([["bash", "-c", "exit 7"], ["bash", "-c", "echo SECOND_WAS_STARTED"]], True)
+            text = run([["bash", "-c", "exit 7"], ["bash", "-c", "echo SECOND_WAS_STARTED"]])
             self.assertIn("Failed: bash ended with code 7", text); self.assertNotIn("SECOND_WAS_STARTED", text)
-            self.assertNotIn("Done.", text); self.assertFalse(w.play_after_prepare)
-            self.assertTrue(w.prepare_button.isEnabled()); self.assertTrue(w.setup_button.isEnabled())
+            self.assertNotIn("Done.", text)
+            self.assertTrue(w.dlls_button.isEnabled()); self.assertTrue(w.clear_button.isEnabled())
             text = run([["/nonexistent/valhalla-test-command"]])
             self.assertIn("Failed: could not start", text); self.assertNotIn("Done.", text)
             text = run([["bash", "-c", "kill -s TERM $$"], ["bash", "-c", "echo SECOND_WAS_STARTED"]])

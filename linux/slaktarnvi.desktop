@@ -2,7 +2,7 @@
 Type=Application
 Name=SlaktarnVI
 GenericName=Valhalla launcher
-Comment=Xbox Series compatibility layer for Linux and AMD Radeon
+Comment=larp on Linux and AMD Radeon: Xbox Series games under Proton
 Exec=valhalla.sh
 Icon=applications-games
 Terminal=false
