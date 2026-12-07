@@ -35,7 +35,7 @@ stats box and its own keys.
 
 ## Requirements
 
-| | |
+| Part | What you need |
 |---|---|
 | **System** | Linux: Arch or CachyOS, Fedora, Debian or Ubuntu |
 | **Graphics** | AMD Radeon, RDNA 3 or RDNA 4 recommended, 16 GB for 1440p, resizable BAR on |
@@ -101,7 +101,7 @@ Experimental with the launcher's settings, given as `LARP_*` variables by `linux
 ## Performance
 
 <p align="center">
-  <img src="docs/assets/performance-larp.svg" alt="Frames per second on the tested PC: Smooth preset 46.2 real and 93.4 shown; uncapped about 67 real; previous base 43.1 real with ray tracing off." width="100%">
+  <img src="docs/assets/fps-2026-12-07.svg" alt="Frames per second on the tested PC: Smooth preset 46.2 real and 93.4 shown; uncapped about 67 real; previous base 43.1 real with ray tracing off." width="100%">
 </p>
 
 | Settings, 2560x1440, open world | Real frames a second | Shown |
