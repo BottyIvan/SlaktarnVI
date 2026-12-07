@@ -563,6 +563,26 @@ def card_memory_gb(cards: str = "/sys/class/drm") -> float:
     return most / 1024**3
 
 
+def shared_card_memory_gb(cards: str = "/sys/class/drm") -> float:
+    """Built-in graphics (an APU such as a Ryzen AI MAX's Radeon 8060S): the memory the card shares
+    with the PC (GTT), when the card with the most memory of its own has under 8 GB of it; 0 for a
+    card with its own memory, or not known."""
+    best: tuple[int, int] | None = None
+    for dev in Path(cards).glob("card[0-9]*/device"):
+        if "-" in dev.parent.name:
+            continue
+        try:
+            own = int((dev / "mem_info_vram_total").read_text())
+            shared = int((dev / "mem_info_gtt_total").read_text())
+        except (OSError, ValueError):
+            continue
+        if best is None or own > best[0]:
+            best = (own, shared)
+    if best is None or best[0] >= 8 * 1024**3:
+        return 0.0
+    return best[1] / 1024**3
+
+
 def preset_values(name: str) -> dict:
     """A preset as it is on this PC: on cards of 8 GB and less the picture is 1080p (1440p's and
     4K's render targets leave the world's textures no room there), and 4K is for cards of 16 GB:
@@ -948,9 +968,16 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
     if "AMD" in gpu or "ATI" in gpu:
         gpu = card_display_name() or gpu
     memory = card_memory_gb()
-    rows.append(("Graphics card", gpu + (f", {memory:.0f} GB" if memory else "")
-                 + (" (8 GB is the least: the picture is black for the most part with less)" if 0 < memory < 7 else ""),
-                 gpu != "?" and not 0 < memory < 7))
+    # Built-in graphics with the PC's memory to share (issues 58, 59: a Ryzen AI MAX with 121 GB was
+    # told 4 GB was missing): both figures, not "missing", but untested here.
+    shared = shared_card_memory_gb()
+    if 0 < memory < 7 and shared >= 16:
+        rows.append(("Graphics card", gpu + f", {memory:.0f} GB of its own and {shared:.0f} GB shared with the PC's "
+                     "memory (built-in graphics: not tested here)", gpu != "?"))
+    else:
+        rows.append(("Graphics card", gpu + (f", {memory:.0f} GB" if memory else "")
+                     + (" (8 GB is the least: the picture is black for the most part with less)" if 0 < memory < 7 else ""),
+                     gpu != "?" and not 0 < memory < 7))
     proton = proton_dir()
     rows.append(("Proton", str(proton) if proton else "missing (Proton Experimental from Steam, or PROTON=)", proton is not None))
     if proton:
@@ -2271,6 +2298,18 @@ def selftest() -> int:
         (Path(d) / "card0" / "device" / "mem_info_vram_total").write_text(str(512 << 20))
         (Path(d) / "card1" / "device" / "mem_info_vram_total").write_text(str(16 << 30))
         assert amd_card_ids(d) == (0x7550, 0xC0)
+        # A card with its own memory beside built-in graphics: no shared figure (this PC's case).
+        for card_name, own, shared in (("card0", 512 << 20, 15 << 30), ("card1", 16 << 30, 15 << 30)):
+            (Path(d) / card_name / "device" / "mem_info_vram_total").write_text(str(own))
+            (Path(d) / card_name / "device" / "mem_info_gtt_total").write_text(str(shared))
+        assert shared_card_memory_gb(d) == 0
+    with tempfile.TemporaryDirectory() as d:
+        # Built-in graphics alone (a Ryzen AI MAX): 4 GB of its own, 60 GB shared.
+        dev = Path(d) / "card0" / "device"
+        dev.mkdir(parents=True)
+        (dev / "mem_info_vram_total").write_text(str(4 << 30))
+        (dev / "mem_info_gtt_total").write_text(str(60 << 30))
+        assert shared_card_memory_gb(d) == 60
     real_can, can_fsr4 = can_fsr4, lambda: True
     fsr = launch_env(Settings(upscaler="fsr", fsr4=True))
     if fsr_there():

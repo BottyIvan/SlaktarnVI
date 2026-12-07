@@ -180,6 +180,11 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
   width, and full-screen videos keep their 16:9 shape with black at the sides (videos on screens in the world
   stay as they are). Normal resolutions are as before.
 - The launcher and the settings menu offer only resolutions your monitor can show.
+- Cards with 10 to 14 GB (RX 6700 XT and others with 12 GB) get a streaming budget of 3000 MB, so the game no
+  longer runs out of the card's memory after a few minutes; the log warns when a card's use passes its budget.
+- The settings menu's Console choice now counts; the previous run's hardware log is kept.
+- Built-in graphics with memory shared with the PC (such as a Ryzen AI MAX) are no longer reported as missing
+  memory (they are not tested here).
 
 **2026-12-07.3**
 

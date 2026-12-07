@@ -181,11 +181,21 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    if physical == 0 || physical >= (14 << 30) {
         return 0;
+    }
+    // SlaktarnVI: a 12 GB card (10 to 14 GiB) gets the setup guide's 3000 MB for Series X. Without
+    // one, an RX 6700 XT went past its budget at four minutes on the Smooth settings and its device
+    // was removed at ten (SlaktarnVI issue 12, 2026-12-07).
+    if physical >= (10 << 30) {
+        return TWELVE_GB_STREAM_BUDGET;
     }
     (process_budget.min(physical) / 3) & !0xFFFF
 }
+
+/// The stream budget of a card with 10 to 14 GiB of its own ([`auto_stream_budget`]): the setup
+/// guide's for a 12 GB card on Series X.
+const TWELVE_GB_STREAM_BUDGET: u64 = 3000 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -207,7 +217,8 @@ fn budget_from(from: u8) -> &'static str {
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// process's card budget is asked for instead, and 3000 MB for a card of 10
+/// to 14 GiB ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -1277,9 +1288,11 @@ mod tests {
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+        // A 12 GB card (10 to 14 GiB): the setup guide's 3000 MB.
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 3000 * MIB);
+        assert_eq!(auto_stream_budget(0, 11 << 30, 12 << 30), 3000 * MIB);
+        // At and above 14 GiB, and with either figure unknown, nothing is asked for.
+        assert_eq!(auto_stream_budget(0, 14 << 30, 14 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);

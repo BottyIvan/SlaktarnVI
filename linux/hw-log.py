@@ -15,6 +15,11 @@ import os
 import sys
 import time
 
+# The last run's figures are kept beside it, as larp.log's are in larp-previous.log (issue 12: the
+# next run wrote over them).
+if os.path.isfile(sys.argv[1]) and os.path.getsize(sys.argv[1]) > 0:
+    root, ext = os.path.splitext(sys.argv[1])
+    os.replace(sys.argv[1], f"{root}-previous{ext}")
 out = open(sys.argv[1], "w", buffering=1)
 wait = float(sys.argv[2]) if len(sys.argv) > 2 else 120
 

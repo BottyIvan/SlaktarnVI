@@ -61,7 +61,9 @@ export VICTORY_EXE="$exe" PATCHED=0 PREFIX="${PREFIX:-$STORE/prefix}"
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$STORE/mesa-cache}" VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$STORE/vkd3d-cache}"
 mkdir -p "$MESA_SHADER_CACHE_DIR" "$VKD3D_SHADER_CACHE_PATH"
 
-run=(bash "$HERE/proton-run.sh" run "$game" --execute --console "${CONSOLE:-series-x}")
+# The console: CONSOLE when set, else the settings menu's choice (System tab), else Series X (larp's
+# own default). Passed always, it fixed the menu's row (issue 12).
+run=(bash "$HERE/proton-run.sh" run "$game" --execute ${CONSOLE:+--console "$CONSOLE"})
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
 if command -v systemd-run >/dev/null && systemctl --user is-active -q default.target 2>/dev/null; then
     run=(systemd-run --user --scope --collect -q -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- "${run[@]}")
