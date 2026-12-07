@@ -180,8 +180,12 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
   RX 9000 cards, shaders that older Protons can read, a faster first build, and fixes in loading, audio, input
   and the shader cache.
 - The log's first line names SlaktarnVI and its version, so a log in an issue says which build it came from.
-- Tested here for 15 minutes in the world on an RX 7900 XTX at 3440x1440: no crash, the game's own frames 47 per
+- Tested here for 15 minutes in the world on an RX 9070 XT at 3440x1440: no crash, the game's own frames 47 per
   second median (frame generation on).
+- Added the same evening, by lyricalfrog3 (pull request 61): the launcher asks for FSR 4 on every card, not only
+  the RX 9000 series. AMD's runtime runs FSR 4 where the card's driver takes it (an RX 6700 XT ran FSR 4.1.1 for
+  an hour) and FSR 3.1 elsewhere. If FSR 4 costs your card too much, turn it off on the GRAPHICS page: that gives
+  FSR 3.1 as before.
 
 **2026-12-07.4**
 
@@ -288,9 +292,11 @@ owner's review.
 
 GPL-3.0-or-later ([LICENSE](LICENSE)).
 
-- **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its AMD branch,
-  the v1.2.1 batch); its README is in [docs/README-larp.md](docs/README-larp.md). The car-flip freeze fix is its
-  pull request 553 by dot-mike.
+- **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its Linux
+  release v1.2.4-linux), on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
+  The car-flip freeze fix is its pull request 553 by dot-mike.
+- **Contributors to SlaktarnVI:** [lyricalfrog3](https://github.com/lyricalfrog3): FSR 4 on every card (pull
+  request 61), and the RX 6700 XT measurements behind the 12 GB stream budget (issue 12).
 - **Earlier releases** were built on [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its
   contributors, on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, with the forks
   and authors credited in this repository's history.
