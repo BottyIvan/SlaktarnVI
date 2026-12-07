@@ -3,15 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-2f3542?style=flat-square"></a>
-  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-2f3542?style=flat-square">
-  <img alt="GPU: AMD Radeon" src="https://img.shields.io/badge/GPU-AMD%20Radeon-e5484d?style=flat-square">
-  <a href="https://github.com/larpcity/larp"><img alt="Base: larp" src="https://img.shields.io/badge/base-larp-2f3542?style=flat-square"></a>
-</p>
-
-<p align="center">
   <a href="#install">Install</a> &nbsp;&middot;&nbsp;
-  <a href="#how-it-works">How it works</a> &nbsp;&middot;&nbsp;
+  <a href="#features">Features</a> &nbsp;&middot;&nbsp;
   <a href="#performance">Performance</a> &nbsp;&middot;&nbsp;
   <a href="#presets">Presets</a> &nbsp;&middot;&nbsp;
   <a href="#keys">Keys</a> &nbsp;&middot;&nbsp;
@@ -23,10 +16,9 @@
   <img src="docs/assets/glance.svg" alt="At a glance: runs on Linux with an AMD Radeon card; about 46 real frames a second, 93 shown, on an RX 9070 XT at 1440p; one command installs and updates it; no game files included, version 1.0.2.1 needed." width="100%">
 </p>
 
-**SlaktarnVI** runs [larp](https://github.com/larpcity/larp) on Linux. larp plays your own copy of an Xbox
-Series title on a PC: it runs the title, translates its shaders and lights it with the title's own ray
-tracing. SlaktarnVI sets it up under Steam's Proton for AMD Radeon cards and adds the Valhalla launcher, a
-stats box and its own keys.
+**SlaktarnVI** plays your own copy of an Xbox Series title on Linux with an AMD Radeon card. It runs the title
+under Steam's Proton with its own ray tracing, AMD FSR and frame generation, and comes with the Valhalla
+launcher: presets, setup, updates and logs in one window.
 
 > [!IMPORTANT]
 > No game files, code or assets are in this repository, and no binaries built from them. You need your own
@@ -43,10 +35,8 @@ stats box and its own keys.
 | **Proton** | Proton Experimental, installed from Steam (Library, search "Proton Experimental") |
 | **Game** | Your own copy, version 1.0.2.1: the folder with its executable and its `.rpf` files |
 
-Windows, or an NVIDIA or Intel card: use [larp](https://github.com/larpcity/larp) itself. SlaktarnVI's setup is
-made for Linux and AMD only.
-
-Resizable BAR is in the BIOS as "Above 4G Decoding" and "Re-Size BAR" (or "Smart Access Memory").
+Windows and NVIDIA or Intel cards are not supported. Resizable BAR is in the BIOS as "Above 4G Decoding" and
+"Re-Size BAR" (or "Smart Access Memory").
 
 ## Install
 
@@ -56,17 +46,17 @@ Open a terminal and paste:
 curl -fsSL https://raw.githubusercontent.com/Slaktarn700/SlaktarnVI/main/install.sh | bash
 ```
 
-It checks your PC and asks before it installs anything. Then it:
+It checks your PC first and asks before it installs anything. Then it:
 
 1. installs the build tools your system lacks: git, curl, clang, lld, llvm and Python
 2. clones this repository into `~/SlaktarnVI`
-3. installs Rust in your home folder and builds larp from its source
-4. fetches Microsoft's shader compiler and AMD FSR from their makers' releases, each checked by its SHA-256
+3. installs Rust in your home folder and builds the program from source
+4. fetches Microsoft's shader compiler and AMD FSR, each checked by its SHA-256
 5. asks where your game is and adds SlaktarnVI to your applications menu
 
-The first install takes 10 to 20 minutes. Nothing else is downloaded by hand, and nothing is installed
-system-wide except the packages you agree to. The same command updates it later, as does the launcher's
-**TOOLS, Update SlaktarnVI**.
+The first install takes 10 to 20 minutes, and
+nothing is installed system-wide except the packages you agree to. The same command updates it later, as does
+the launcher's **TOOLS, Update SlaktarnVI**.
 
 <details>
 <summary>Installer options</summary>
@@ -74,9 +64,9 @@ system-wide except the packages you agree to. The same command updates it later,
 | Option | Does |
 |---|---|
 | `--game <folder>` | Your game's folder, without the question |
-| `--dir <folder>` | Clone somewhere else than `~/SlaktarnVI` |
+| `--dir <folder>` | Where the source goes (default `~/SlaktarnVI`) |
 | `--yes` | Yes to every question |
-| `--check` | Checks your PC and changes nothing |
+| `--check` | Says what is there and what is missing, changes nothing |
 | `--no-fsr` | Leaves AMD FSR out |
 | `--no-menu`, `--no-launch` | No menu entry; do not start the launcher at the end |
 
@@ -89,19 +79,31 @@ Start **SlaktarnVI** from your applications menu, keep the **Smooth** preset and
 The first start builds the game's pipelines before the menu. A box in the middle of the screen shows how far
 it is. This happens once, and again after an update; later starts are quick.
 
+## Features
+
+| Feature | |
+|---|---|
+| **Ray tracing** | The title's own, always on |
+| **Upscaling** | AMD FSR 3.1, or the title's own upscaler |
+| **Frame generation** | AMD FSR: about twice the frames on screen |
+| **Keyboard and mouse** | Built in, with your own key file |
+| **Controller** | Xbox and PlayStation pads |
+| **Launcher** | Presets, setup, updates, logs and a bug report in one window |
+| **Stats** | Real and shown frame rate, frame time, 30 seconds' high, low and average, CPU, GPU, RAM, VRAM |
+
 ## How it works
 
 <p align="center">
-  <img src="docs/assets/how-it-works.svg" alt="The Valhalla launcher sets up and starts larp. larp runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
+  <img src="docs/assets/how-it-works-2.svg" alt="The Valhalla launcher sets up and starts the runtime. The runtime runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
 </p>
 
-SlaktarnVI builds larp's Windows program on Linux (Rust with `cargo-xwin`) and starts it under Proton
-Experimental with the launcher's settings, given as `LARP_*` variables by `linux/run.sh`.
+The program is built on your PC from source (Rust with `cargo-xwin`) and started under Proton Experimental with
+the launcher's settings, given as `LARP_*` variables by `linux/run.sh`.
 
 ## Performance
 
 <p align="center">
-  <img src="docs/assets/fps-2026-12-07.svg" alt="Frames per second on the tested PC: Smooth preset 46.2 real and 93.4 shown; uncapped about 67 real; previous base 43.1 real with ray tracing off." width="100%">
+  <img src="docs/assets/fps-2026-12-07b.svg" alt="Frames per second on the tested PC: Smooth preset 46.2 real and 93.4 shown; uncapped about 67 real; the previous release 43.1 real with ray tracing off." width="100%">
 </p>
 
 | Settings, 2560x1440, open world | Real frames a second | Shown |
@@ -109,7 +111,7 @@ Experimental with the launcher's settings, given as `LARP_*` variables by `linux
 | **Smooth**: FSR Quality, FSR frame generation 2x, cap 60 (2026-12-07) | median 46.2, slowest tenth 39.7 | median 93.4 |
 | The title's own upscaler, cap 60 (2026-12-06) | about 59, held by the cap | the same |
 | **Uncapped**: the title's own upscaler, no cap (2026-12-06) | about 67 (53 to 73) | the same |
-| Previous base, VIctory-xmem, ray tracing off (2026-12-02) | median 43.1 | the same |
+| Previous release, ray tracing off (2026-12-02) | median 43.1 | the same |
 
 Measured on one PC (see Tested system under [Help](#help)), with ray tracing on unless said.
 
@@ -133,14 +135,14 @@ Proton Experimental does not offer FSR 4 yet.
 |---|---|
 | **F1** | The settings menu at its Controls tab; F1 again closes it |
 | **F2** | Holds or frees the mouse |
-| **F3** | Shows or hides the stats box: real and shown frame rate, frame time, 30 s high, low and average, CPU, GPU, RAM and VRAM |
+| **F3** | Shows or hides the stats box |
 | **Page Up**, **Page Down** | Mouse sensitivity, more or less |
 | **Alt+Enter** | Full screen |
 
-larp's own keys work as well: **F10** its menu, **F6** the mouse, **F9** the stats box's sizes, **[** and **]**
-the mouse sensitivity. The game's controls are in [docs/controls-and-input.md](docs/controls-and-input.md). The
-launcher's CONTROLS page picks the buttons the game shows (Xbox, PlayStation or keys) and opens your own key
-file.
+F10 opens the full settings menu, F6 holds or frees the mouse, F9 changes the stats box's size, and **[** and
+**]** change the sensitivity too. The game's controls are in
+[docs/controls-and-input.md](docs/controls-and-input.md). The launcher's CONTROLS page picks the buttons the
+game shows (Xbox, PlayStation or keys) and opens your own key file.
 
 ## The launcher
 
@@ -157,18 +159,18 @@ file.
 
 **2026-12-07**
 
-- The base is **larp** (its AMD branch, the v1.2.1 batch) instead of VIctory-xmem, with ray tracing on.
+- A new runtime with the title's own ray tracing always on.
 - A simpler setup: no driver or Proton to build.
 - Settings start fresh in `~/.local/share/larp-linux`, so the game's folder is asked for once more.
-- SlaktarnVI's keys as before: F1, F2, F3, Page Up and Page Down.
+- The keys as before: F1, F2, F3, Page Up and Page Down.
 - The pipeline box in the middle of the screen, with "Be patient please." under it.
-- A freeze when flipping a car is fixed (larp pull request 553 by dot-mike).
+- A freeze when flipping a car is fixed.
 
 **Known problems**
 
 - Frame generation leaves a ghost behind fast-moving things, such as the car while driving. A fix is being
   looked at; frame generation can be turned off on the GRAPHICS page.
-- The previous base's `VICTORY_*` switches no longer apply. larp's are `LARP_*`
+- The previous release's `VICTORY_*` switches no longer apply; the settings are now `LARP_*`
   ([docs/environment-variables.md](docs/environment-variables.md)).
 
 ## Help
@@ -209,24 +211,25 @@ files, screenshots of the game, or links to them.
 <summary><b>For developers</b></summary>
 
 ```bash
-./linux/setup-build.sh                                   # larp.exe, release build
-LARP_HOME=~/larp-test GAME_DIR=<game folder> ./linux/run.sh   # start it without the launcher
+./linux/setup-build.sh                                       # the program, release build
+LARP_HOME=~/slaktarnvi-test GAME_DIR=<game folder> ./linux/run.sh   # start it without the launcher
 ```
 
 Tests are Windows programs too (`cargo xwin test --no-run`) and run under Proton's Wine. Pull requests go
 through the checks in `.github/workflows`; one that changes files able to run code at build time waits for the
-owner's review. larp's own README is in [docs/README-larp.md](docs/README-larp.md).
+owner's review.
 
 </details>
 
 ## Credits and license
 
-GPL-3.0-or-later, as larp ([LICENSE](LICENSE)).
+GPL-3.0-or-later ([LICENSE](LICENSE)).
 
-- **Base:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors, on its AMD branch.
-  Its pull request 553 by dot-mike is taken in.
-- **Earlier bases:** [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its contributors, on
-  [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, with the forks and authors
-  credited in this repository's history.
+- **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its AMD branch,
+  the v1.2.1 batch); its README is in [docs/README-larp.md](docs/README-larp.md). The car-flip freeze fix is its
+  pull request 553 by dot-mike.
+- **Earlier releases** were built on [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and its
+  contributors, on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, with the forks
+  and authors credited in this repository's history.
 
 Thank you to everyone who reports, measures and sends patches.

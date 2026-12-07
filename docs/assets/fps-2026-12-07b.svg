@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="t d">
   <title id="t">Frames per second on the tested PC</title>
-  <desc id="d">With the Smooth preset (FSR Quality, FSR frame generation 2x, cap 60) and ray tracing on: a median of 46.2 real frames a second and 93.4 shown. The title's own upscaler without a cap: about 67 real. The previous base, with ray tracing off: a median of 43.1.</desc>
+  <desc id="d">With the Smooth preset (FSR Quality, FSR frame generation 2x, cap 60) and ray tracing on: a median of 46.2 real frames a second and 93.4 shown. The title's own upscaler without a cap: about 67 real. The previous release, with ray tracing off: a median of 43.1.</desc>
   <rect width="1280" height="360" fill="#0e1116"/>
   <rect x="0.5" y="0.5" width="1279" height="359" fill="#161b22" stroke="#262d36"/>
   <g font-family="Inter, Segoe UI, Helvetica Neue, Arial, sans-serif">
@@ -33,8 +33,8 @@
       <rect x="400" y="232" width="536" height="26" fill="#4b5563"/>
       <text x="946" y="251" fill="#cdd2da" font-weight="600">about 67</text>
 
-      <text x="40" y="291" fill="#cdd2da" font-weight="600">Previous base, real</text>
-      <text x="40" y="310" font-size="13" fill="#6b7585">VIctory-xmem, ray tracing off</text>
+      <text x="40" y="291" fill="#cdd2da" font-weight="600">Previous release, real</text>
+      <text x="40" y="310" font-size="13" fill="#6b7585">2026-12-05 release, ray tracing off</text>
       <rect x="400" y="278" width="345" height="26" fill="#4b5563"/>
       <text x="755" y="297" fill="#cdd2da" font-weight="600">43.1</text>
     </g>

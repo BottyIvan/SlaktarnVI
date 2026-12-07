@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="236" viewBox="0 0 1280 236" role="img" aria-labelledby="t d">
   <title id="t">How SlaktarnVI runs the game</title>
-  <desc id="d">The Valhalla launcher sets things up and starts larp. larp runs your copy of the title and translates its shaders. Proton Experimental runs it on Linux, with vkd3d-proton for Direct3D 12. AMD's Linux driver, RADV, draws it on your Radeon.</desc>
+  <desc id="d">The Valhalla launcher sets things up and starts the runtime. The runtime runs your copy of the title and translates its shaders. Proton Experimental runs it on Linux, with vkd3d-proton for Direct3D 12. AMD's Linux driver, RADV, draws it on your Radeon.</desc>
   <rect width="1280" height="236" fill="#0e1116"/>
   <g font-family="Inter, Segoe UI, Helvetica Neue, Arial, sans-serif">
     <!-- Four steps, 272 wide, 24 apart, from x 40. -->
@@ -15,7 +15,7 @@
       <text x="64" y="76">SLAKTARNVI</text>
     </g>
     <g font-size="12" font-weight="600" fill="#6b7585" letter-spacing="2">
-      <text x="376" y="76">LARP</text>
+      <text x="376" y="76">RUNTIME</text>
       <text x="688" y="76">PROTON</text>
       <text x="1000" y="76">DRIVER</text>
     </g>
