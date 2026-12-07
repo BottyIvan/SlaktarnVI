@@ -355,6 +355,53 @@ const HIDDEN_VALUES: &[(&str, &str)] = &[
     ("frame_generation", "6x"),
 ];
 
+/// The primary monitor's mode now (width, height), as Windows (Wine) has it; none where unknown.
+fn monitor() -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+        // SAFETY: plain data the call fills in, its size set first.
+        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        // SAFETY: the current mode of the primary display (no device name), into `mode`.
+        let read = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0;
+        read.then_some((mode.dmPelsWidth, mode.dmPelsHeight)).filter(|&(w, h)| w > 0 && h > 0)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Whether a resolution (`"WxH"`) can be shown on a monitor of `monitor`'s size: not wider or
+/// taller than it, and an ultrawide one (wider than 16:9) only on a monitor at least as wide in
+/// shape. A 16:9 one shows on an ultrawide monitor with bars. With the monitor unknown, every 16:9
+/// one and no ultrawide one.
+pub(super) fn resolution_fits(text: &str, monitor: Option<(u32, u32)>) -> bool {
+    let Some((w, h)) = text.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) else {
+        return true;
+    };
+    let wide = f64::from(w) / f64::from(h) > 16.0 / 9.0 + 0.05;
+    match monitor {
+        None => !wide,
+        Some((mw, mh)) => {
+            w <= mw && h <= mh && (!wide || f64::from(mw) / f64::from(mh) >= f64::from(w) / f64::from(h) - 0.05)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_resolutions_the_monitor_can_show_are_offered() {
+    let ultrawide = Some((3440, 1440));
+    let normal = Some((2560, 1440));
+    assert!(resolution_fits("3440x1440", ultrawide) && resolution_fits("2560x1440", ultrawide), "16:9 with bars");
+    assert!(!resolution_fits("5120x1440", ultrawide), "32:9 is wider than the monitor");
+    assert!(!resolution_fits("3440x1440", normal) && !resolution_fits("3840x2160", normal));
+    assert!(resolution_fits("1920x1080", normal) && resolution_fits("2560x1440", normal));
+    assert!(resolution_fits("5120x1440", Some((5120, 1440))) && resolution_fits("3440x1440", Some((5120, 1440))));
+    assert!(!resolution_fits("3440x1440", None) && resolution_fits("2560x1440", None), "unknown: no ultrawide");
+    assert!(!resolution_fits("3440x1440", Some((3840, 2160))), "a 16:9 monitor too high but not as wide in shape");
+}
+
 /// The values option `o` offers, as picks in the order shown: the default, then its choices but
 /// [`HIDDEN_VALUES`] (one the file has is still shown, so that it can be seen and changed).
 fn picks(s: &State, o: usize) -> Vec<super::Pick> {
@@ -362,7 +409,12 @@ fn picks(s: &State, o: usize) -> Vec<super::Pick> {
     std::iter::once(None)
         .chain((0..opt.def.choices.len()).map(Some))
         .filter(|&p| match p {
-            Some(i) => p == opt.wanted || !hidden_value(opt.def.key, opt.def.choices[i].text),
+            Some(i) => {
+                let text = opt.def.choices[i].text;
+                p == opt.wanted
+                    || (!hidden_value(opt.def.key, text)
+                        && (opt.def.key != "resolution" || resolution_fits(text, monitor())))
+            }
             None => true,
         })
         .collect()

@@ -334,7 +334,7 @@
         "setting.reflection_quality.label": "Reflections",
         "setting.reflex.about": "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "The size of the picture the game makes, in pixels.",
+        "setting.resolution.about": "The size of the picture the game makes, in pixels. 3440x1440 and 5120x1440 fill an ultrawide screen, with the interface across its whole width and the movies kept 16:9.",
         "setting.resolution.label": "Resolution",
         "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun.",
         "setting.rt_directional_shadows.label": "Ray-traced sun shadows",

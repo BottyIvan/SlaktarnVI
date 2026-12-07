@@ -96,6 +96,22 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
+    // SlaktarnVI: a native ultrawide resolution (3440x1440, 5120x1440) is played as ultrawide is
+    // meant to be, with nothing to switch: the game lays out its interface across the whole width
+    // (larp's virtual HUD, at the screen's edges) and its movies keep their 16:9 shape with black at
+    // the sides. Decided here, before the imports are bound (the movies' Bink calls) and the settings
+    // are read (the HUD's placement); a variable set by hand goes first.
+    if larp_hle::settings::ultrawide_chosen(&larp_hle::runtime::title().settings_file()) {
+        for (var, value) in [("LARP_EXPERIMENTAL_VIRTUAL_HUD", "1"), ("LARP_HUD_PLACEMENT", "screen edges")] {
+            if std::env::var_os(var).is_none() {
+                // SAFETY: at the start, before any thread of ours reads the environment.
+                unsafe { std::env::set_var(var, value) };
+                larp_hle::settings::set_by_menu(var);
+            }
+        }
+        larp_hle::modules::bink::keep_movies_in_shape();
+        println!("resolution     ultrawide: the interface across the whole width, movies kept 16:9");
+    }
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -194,8 +210,12 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+            // (SlaktarnVI: the ultrawide HUD with the Series S profile is the centred one, said in
+            // the log, instead of no start; the virtual HUD needs the Series X profile.)
+            if larp_hle::modules::d3d12x::virtual_hud() && series_s {
+                println!("resolution     ultrawide HUD: needs the Series X console profile; the interface stays centred");
+            }
+            let legacy = if larp_hle::modules::d3d12x::virtual_hud() && !series_s {
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
@@ -242,6 +262,7 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
+        && crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)

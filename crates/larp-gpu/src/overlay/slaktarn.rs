@@ -70,7 +70,7 @@ const BOX_OPACITY: u8 = 140;
 /// (`SLAKTARN_VERSION` at build time, else the release's date).
 const VERSION_NAME: &str = match option_env!("SLAKTARN_VERSION") {
     Some(v) => v,
-    None => "SLAKTARNVI 2026-12-07.3",
+    None => "SLAKTARNVI 2026-12-07.4",
 };
 
 /// The names by the two large rates.

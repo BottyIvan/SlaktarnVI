@@ -374,7 +374,56 @@ def clock(secs: int) -> str:
 def key_art(game_dir: Path) -> list[Path]:
     return [game_dir / "xbs_splash.png", game_dir / "xbs_logo_480.png"]
 
-RESOLUTIONS = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"]
+# 3440x1440 (21:9) and 5120x1440 (32:9): larp's native ultrawide output (game build 1.0.2.1), the
+# picture as wide as the screen, the interface across its width and the movies kept 16:9 (`larp run`).
+RESOLUTIONS = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3440x1440", "5120x1440", "3840x2160"]
+ULTRAWIDE = ("3440x1440", "5120x1440")
+
+
+def monitor_size() -> tuple[int, int] | None:
+    """The primary monitor's size in pixels: Qt's screen once the window's app is up, else xrandr's
+    primary output; None where neither answers."""
+    try:
+        from PySide6.QtGui import QGuiApplication
+        screen = QGuiApplication.primaryScreen() if QGuiApplication.instance() else None
+        if screen is not None:
+            ratio, size = screen.devicePixelRatio(), screen.size()
+            if size.width() > 0 and size.height() > 0:
+                return round(size.width() * ratio), round(size.height() * ratio)
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r" connected primary (\d+)x(\d+)", out) or re.search(r" connected (\d+)x(\d+)", out)
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+def resolution_fits(res: str, monitor: tuple[int, int] | None) -> bool:
+    """Whether a resolution can be shown on the monitor: not wider or taller than it, an ultrawide one
+    only on a monitor at least as wide in shape (a 16:9 one shows on an ultrawide with bars). With the
+    monitor unknown: every 16:9 one, no ultrawide one. The game's menu has the same rule."""
+    w, h = (int(n) for n in res.split("x"))
+    wide = w / h > 16 / 9 + 0.05
+    if monitor is None:
+        return not wide
+    mw, mh = monitor
+    return w <= mw and h <= mh and (not wide or mw / mh >= w / h - 0.05)
+
+
+def available_resolutions(monitor: tuple[int, int] | None) -> list[str]:
+    """The resolutions the launcher offers on this monitor (at least the smallest)."""
+    return [r for r in RESOLUTIONS if resolution_fits(r, monitor)] or [RESOLUTIONS[0]]
+
+
+def fitted_resolution(res: str, monitor: tuple[int, int] | None) -> str:
+    """`res` if the monitor can show it, else the largest 16:9 one it can (a preset's 4K on a 1440p
+    monitor is 1440p there)."""
+    if res in RESOLUTIONS and resolution_fits(res, monitor):
+        return res
+    fits = [r for r in available_resolutions(monitor) if r not in ULTRAWIDE]
+    return fits[-1] if fits else RESOLUTIONS[0]
 # Name, render scale (of the output) for AMD FSR.
 FSR_QUALITY = [
     ("Native AA", 1.0),
@@ -1354,11 +1403,13 @@ def run_window() -> int:
             area, v = page("Graphics", "Picture and AMD FidelityFX. Changes apply the next time the game starts.")
             rows = group(v, "Display")
             self.resolution = QComboBox()
-            self.resolution.addItems(RESOLUTIONS)
+            self.monitor = monitor_size()
+            self.resolution.addItems(available_resolutions(self.monitor))
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
             self.fullscreen = Toggle()
             rows.add("Fullscreen", "Borderless fullscreen on the primary display; applies on the next launch. "
-                     "On a screen of another shape (ultrawide) the picture keeps its own, with black beside it.",
+                     "On an ultrawide screen, 3440x1440 or 5120x1440 fill it: the interface across the whole "
+                     "width and the movies kept 16:9.",
                      self.fullscreen)
             self.frame_cap = QComboBox()
             self.frame_cap.addItems([n for n, _ in FRAME_CAPS])
@@ -1578,6 +1629,7 @@ def run_window() -> int:
         def show_settings(self) -> None:
             s = self.s
             self.loading = True
+            s.resolution = fitted_resolution(s.resolution, self.monitor)
             self.resolution.setCurrentText(s.resolution)
             self.fullscreen.setChecked(s.fullscreen)
             self.frame_cap.setCurrentText(s.frame_cap)
@@ -1699,7 +1751,9 @@ def run_window() -> int:
             self.s.save()
             # (larp makes its own pipelines at the menu, the first time: no preparation here.)
             env = dict(os.environ)
-            # The shared settings into the game's files first: what it starts with.
+            # The shared settings into the game's files first: what it starts with (a resolution this
+            # monitor cannot show made one it can).
+            self.s.resolution = fitted_resolution(self.s.resolution, self.monitor)
             to_game(self.s)
             own = launch_env(self.s)
             env.update(own)
@@ -2152,6 +2206,13 @@ def selftest() -> int:
     for cap, rate in FRAME_CAPS:
         s.frame_cap = cap
         assert shared(s)["frame_rate"] == rate
+    # Only resolutions the monitor can show: ultrawide on an ultrawide monitor, 16:9 there with bars.
+    assert resolution_fits("3440x1440", (3440, 1440)) and resolution_fits("2560x1440", (3440, 1440))
+    assert not resolution_fits("5120x1440", (3440, 1440)) and not resolution_fits("3440x1440", (2560, 1440))
+    assert not resolution_fits("3840x2160", (2560, 1440)) and not resolution_fits("3440x1440", None)
+    assert "3440x1440" not in available_resolutions((2560, 1440)) and "3440x1440" in available_resolutions((3440, 1440))
+    assert fitted_resolution("3840x2160", (2560, 1440)) == "2560x1440" and fitted_resolution("3440x1440", (1920, 1080)) == "1920x1080"
+    assert fitted_resolution("3440x1440", (3440, 1440)) == "3440x1440"
     # Written into the game's files, changed by the game's menu as it writes, read back.
     import tempfile
     real = (GAME_SETTINGS, MENU_FILE, CONTROLS_INI)
@@ -2166,6 +2227,16 @@ def selftest() -> int:
         assert "resolution = 2560x1440" in text and "frame_rate = 60" in text and "texture_quality = low" in text, text
         assert text.index("upscaler_mode = quality") < text.index("[untested]"), "new keys in [picture]"
         assert "move_up = W" in CONTROLS_INI.read_text() and ini_values(CONTROLS_INI)["sensitivity"] == "1.5"
+        # Native ultrawide: offered, written, and read back from the game's menu.
+        assert set(ULTRAWIDE) <= set(RESOLUTIONS)
+        u = apply_preset(Settings(), "Smooth")
+        u.resolution = "3440x1440"
+        to_game(u)
+        assert ini_values(GAME_SETTINGS)["resolution"] == "3440x1440"
+        back = apply_preset(Settings(), "Smooth")
+        from_game(back)
+        assert (back.resolution, back.preset) == ("3440x1440", "Custom"), back
+        to_game(a)
         b = apply_preset(Settings(), "Smooth")
         b.mouse_sens = 1.5
         assert not from_game(b) and b.preset == "Smooth", "as written: nothing changed"

@@ -6404,13 +6404,14 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let movie = if hud.is_none() && frontend.is_none() { self.movie_in_shape(list) } else { None };
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if hud.is_some() { scissors(list, &self.scissors); }
-            if frontend.is_some() {
+            if frontend.is_some() || movie.is_some() {
                 viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -6509,6 +6510,67 @@ impl State {
             self.hud_radar_group = 2;
         }
         crate::hud_layout::viewport(*viewport, minimap || radar_group)
+    }
+
+    /// SlaktarnVI: a Bink movie's picture drawn over a whole native ultrawide target
+    /// (`crate::movies`) is drawn into the 16:9 part in the middle, the sides cleared to black
+    /// first, instead of stretched across the width. The viewport it was drawn with, which the
+    /// caller puts back after the draw; `None` for every other draw.
+    fn movie_in_shape(&self, list: &HostList) -> Option<D3D12_VIEWPORT> {
+        larp_core::NATIVE_OUTPUT.get()?;
+        crate::movies::note_draw(crate::frame::current(), DRAWN.load(Ordering::Relaxed));
+        let movie = crate::movies::now()?;
+        // Over the world (a movie on a screen in a room plays meanwhile): left alone. Only a frame
+        // of the movie's own (few draws) is one where it fills the output.
+        if !crate::movies::quiet_frame() {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let (width, height) = (desc.Width as f32, desc.Height as f32);
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width, height) {
+            return None;
+        }
+        let (left, inner) = crate::movies::centred_16_9((width, height))?;
+        // The movie's picture among the draw's views (its tables' first eight entries).
+        let shows_movie = self.roots_ref(false).iter().any(|root| {
+            let Root::Table(table) = *root else { return false };
+            (0..8u64).any(|k| {
+                let Some(View::Shader(source, _)) = table.checked_add(32 * k).and_then(crate::descriptor::view) else {
+                    return false;
+                };
+                crate::resource::host_copy_made(source as This).is_some_and(|copy| {
+                    // SAFETY: the shared host copy remains live for this query.
+                    let d = unsafe { copy.texture.GetDesc() };
+                    crate::movies::texture_is_movie((d.Width as u32, d.Height), movie)
+                })
+            })
+        });
+        if !shows_movie {
+            return None;
+        }
+        let rtv = *self.scratch.rtvs.first()?;
+        let right = left + inner;
+        let sides = [
+            RECT { left: 0, top: 0, right: left as i32, bottom: height as i32 },
+            RECT { left: right as i32, top: 0, right: width as i32, bottom: height as i32 },
+        ];
+        // SAFETY: an open list; the target's view was made when it was bound.
+        unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&sides)) };
+        let shown = D3D12_VIEWPORT { TopLeftX: left, Width: inner, ..*viewport };
+        viewports(list, &[shown]);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                movie = format_args!("{}x{}", movie.0, movie.1),
+                target = format_args!("{width}x{height}"),
+                "ultrawide: a Bink movie drawn 16:9 in the middle, black at the sides"
+            );
+        });
+        Some(shown)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -6687,6 +6749,7 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let movie = if hud.is_none() { self.movie_in_shape(list) } else { None };
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6694,6 +6757,8 @@ impl State {
             };
             if hud.is_some() {
                 scissors(list, &self.scissors);
+            }
+            if hud.is_some() || movie.is_some() {
                 viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]

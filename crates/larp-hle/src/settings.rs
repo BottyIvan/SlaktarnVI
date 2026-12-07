@@ -669,6 +669,44 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// Whether this run's output is a native ultrawide one (3440x1440 or 5120x1440): the variables
+/// that fix it first (`LARP_NATIVE_OUTPUT`, `LARP_NATIVE_SIZE`, `LARP_RESOLUTION`), else the
+/// settings file's `resolution`. Read before the settings are loaded.
+pub fn ultrawide_chosen(settings: &Path) -> bool {
+    let given = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()));
+    let text = given.or_else(|| {
+        let file = file::File::parse(&std::fs::read_to_string(settings).ok()?);
+        file.entries().find(|e| e.key == "resolution").map(|e| e.value.to_owned())
+    });
+    text.is_some_and(|t| is_ultrawide(&t))
+}
+
+/// Whether a resolution's text is one of the native ultrawide ones.
+fn is_ultrawide(text: &str) -> bool {
+    matches!(text.trim().to_ascii_lowercase().as_str(), "3440x1440" | "5120x1440")
+}
+
+#[cfg(test)]
+#[test]
+fn the_ultrawide_resolutions_are_known_by_their_text() {
+    assert!(is_ultrawide("3440x1440") && is_ultrawide(" 5120X1440 "));
+    assert!(!is_ultrawide("2560x1440") && !is_ultrawide("default") && !is_ultrawide(""));
+    let dir = std::env::temp_dir().join(format!("larp-uw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let path = dir.join("settings.ini");
+    std::fs::write(&path, "[picture]\nresolution = 3440x1440\n").expect("written");
+    let wide = ultrawide_chosen(&path);
+    std::fs::write(&path, "[picture]\nresolution = 2560x1440\n").expect("written");
+    let normal = ultrawide_chosen(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    // (Unless the test's environment fixes a resolution of its own.)
+    if std::env::var_os("LARP_RESOLUTION").is_none() && std::env::var_os("LARP_NATIVE_OUTPUT").is_none() {
+        assert!(wide && !normal);
+    }
+}
+
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;

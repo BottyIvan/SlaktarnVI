@@ -104,6 +104,7 @@ mod queues;
 pub mod reflex;
 pub mod regions;
 mod resetlog;
+pub mod movies;
 mod residency;
 pub mod resource;
 pub mod root;

@@ -112,6 +112,16 @@ const WRAPPERS: [Export; 9] = [
 
 /// The DLL's own address of each wrapped export (0 until bound).
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+/// SlaktarnVI: a native ultrawide output (`larp run`, before the imports are bound). The wrappers
+/// are bound even with no movie skipped, to tell the GPU side which movie plays
+/// (`larp_gpu::movies`): its picture is then kept 16:9 with black at the sides.
+static IN_SHAPE: AtomicBool = AtomicBool::new(false);
+
+/// Movies are kept in their own shape on this run's output (a native ultrawide one).
+pub fn keep_movies_in_shape() {
+    IN_SHAPE.store(true, Ordering::Relaxed);
+}
+
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
@@ -138,7 +148,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
     let is_bink = dll
         .get(..4)
         .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
-    if mode == Mode::Off || !is_bink || address == 0 {
+    if (mode == Mode::Off && !IN_SHAPE.load(Ordering::Relaxed)) || !is_bink || address == 0 {
         return address;
     }
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
@@ -182,7 +192,10 @@ fn skipped(movie: *mut Movie) -> bool {
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
         let mode = MODE.load(Ordering::Relaxed);
-        let wanted = if mode == Mode::Intro as u8 {
+        let wanted = if mode == Mode::Off as u8 {
+            // (Bound only to tell which movie plays: none is skipped.)
+            false
+        } else if mode == Mode::Intro as u8 {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
             first && (m.width, m.height, m.frames) == INTRO
         } else {
@@ -225,6 +238,11 @@ macro_rules! wrapper {
         extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
             if skipped(movie) {
                 return $skipped;
+            }
+            if IN_SHAPE.load(Ordering::Relaxed) && !movie.is_null() {
+                // SAFETY: the title's open movie, as in `skipped`.
+                let m = unsafe { &*movie };
+                larp_gpu::movies::playing(m.width, m.height);
             }
             forward($i, movie, a, b, c)
         }

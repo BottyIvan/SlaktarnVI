@@ -90,6 +90,7 @@ it is. This happens once, and again after an update; later starts are quick.
 | **Controller** | Xbox and PlayStation pads |
 | **Launcher** | Presets, setup, updates, logs and a bug report in one window |
 | **Settings menu** | In the game on F1, with the mouse or the keys; it saves to the same files as the launcher |
+| **Ultrawide** | 3440x1440 and 5120x1440: the whole screen, the interface across its width, videos kept 16:9 |
 | **Stats** | Three boxes: compact (frame rate and frame time), full, and detailed with the 1% and 0.1% lows, clocks, temperatures, power and fan |
 
 ## How it works
@@ -172,6 +173,14 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**2026-12-07.4**
+
+- Ultrawide: 3440x1440 (21:9) and 5120x1440 (32:9) in the launcher and the settings menu, offered only on a
+  monitor that can show them. The picture fills the screen, the game lays out its interface across the whole
+  width, and full-screen videos keep their 16:9 shape with black at the sides (videos on screens in the world
+  stay as they are). Normal resolutions are as before.
+- The launcher and the settings menu offer only resolutions your monitor can show.
+
 **2026-12-07.3**
 
 - The latest larp runtime: faster shader translation and pipeline loading, a faster memory allocator, and many
@@ -207,6 +216,8 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
   [The settings menu](#the-settings-menu)).
 - In testing, the game froze once about half a minute after the frame generator was switched while playing.
   If it happens to you, please report it with the log.
+- In testing at 3440x1440, the game stopped once about 12 seconds into the world (the graphics card was lost),
+  and not in the runs after it. If it happens to you, please report it with the log.
 - The previous release's `VICTORY_*` switches no longer apply; the settings are now `LARP_*`
   ([docs/environment-variables.md](docs/environment-variables.md)).
 
