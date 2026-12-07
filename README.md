@@ -172,6 +172,14 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**2026-12-07.3**
+
+- The latest larp runtime: faster shader translation and pipeline loading, a faster memory allocator, and many
+  stability fixes (from larp's own changes).
+- DualSense and DualShock 4: the touchpad, and the light bar, trigger strength and haptics on the Controls tab.
+- A mouse freed with F2 stays free when the settings menu closes.
+- A Russian translation, and the Polish one brought up to date.
+
 **2026-12-07.2**
 
 - The settings menu on F1, redone: mouse, tabs, presets, plain explanations, Apply and Discard.
