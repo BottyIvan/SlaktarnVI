@@ -26,8 +26,8 @@
       <text x="1000" y="110">RADV</text>
     </g>
     <g font-size="14" fill="#9aa1ad">
-      <text x="64" y="138">Presets, setup, updates,</text>
-      <text x="64" y="158">logs and the stats box</text>
+      <text x="64" y="138">Presets, setup,</text>
+      <text x="64" y="158">updates and logs</text>
       <text x="376" y="138">Translates its shaders and</text>
       <text x="376" y="158">lights it with ray tracing</text>
       <text x="688" y="138">Wine and vkd3d-proton,</text>
@@ -41,6 +41,6 @@
       <path d="M630 110 H656"/><path d="M650 104 L656 110 L650 116"/>
       <path d="M942 110 H968"/><path d="M962 104 L968 110 L962 116"/>
     </g>
-    <text x="40" y="214" font-size="13" fill="#6b7585">Your game folder is only read. Caches, settings and logs stay in ~/.local/share/larp-linux.</text>
+    <text x="40" y="214" font-size="13" fill="#6b7585">Caches, settings and logs are kept in ~/.local/share/larp-linux.</text>
   </g>
 </svg>

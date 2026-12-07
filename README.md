@@ -13,11 +13,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/glance.svg" alt="At a glance: runs on Linux with an AMD Radeon card; about 46 real frames a second, 93 shown, on an RX 9070 XT at 1440p; one command installs and updates it; no game files included, version 1.0.2.1 needed." width="100%">
+  <img src="docs/assets/glance-2.svg" alt="At a glance: runs on Linux with an AMD Radeon card; about 46 real frames a second, 93 shown, on an RX 9070 XT at 1440p; one command installs and updates it; no game files included, made for version 1.0.2.1." width="100%">
 </p>
 
 **SlaktarnVI** plays your own copy of an Xbox Series title on Linux with an AMD Radeon card. It runs the title
-under Steam's Proton with its own ray tracing, AMD FSR and frame generation, and comes with the Valhalla
+under Steam's Proton with the title's own ray tracing, AMD FSR and frame generation, and comes with the Valhalla
 launcher: presets, setup, updates and logs in one window.
 
 > [!IMPORTANT]
@@ -30,10 +30,10 @@ launcher: presets, setup, updates and logs in one window.
 | Part | What you need |
 |---|---|
 | **System** | Linux: Arch or CachyOS, Fedora, Debian or Ubuntu |
-| **Graphics** | AMD Radeon, RDNA 3 or RDNA 4 recommended, 16 GB for 1440p, resizable BAR on |
-| **Memory** | 32 GB of RAM recommended; about 12 GB must be free when the game starts |
+| **Graphics** | AMD Radeon with resizable BAR on; tested on an RX 9070 XT (RDNA 4, 16 GB) |
+| **Memory** | About 12 GB of RAM free when the game starts; tested with 32 GB |
 | **Proton** | Proton Experimental, installed from Steam (Library, search "Proton Experimental") |
-| **Game** | Your own copy, version 1.0.2.1: the folder with its executable and its `.rpf` files |
+| **Game** | Your own copy, version 1.0.2.1 (the build it is made for): the folder with its executable and its `.rpf` files |
 
 Windows and NVIDIA or Intel cards are not supported. Resizable BAR is in the BIOS as "Above 4G Decoding" and
 "Re-Size BAR" (or "Smart Access Memory").
@@ -54,8 +54,8 @@ It checks your PC first and asks before it installs anything. Then it:
 4. fetches Microsoft's shader compiler and AMD FSR, each checked by its SHA-256
 5. asks where your game is and adds SlaktarnVI to your applications menu
 
-The first install takes 10 to 20 minutes, and
-nothing is installed system-wide except the packages you agree to. The same command updates it later, as does
+The first install builds the program, which
+takes a while. Nothing is installed system-wide except the packages you agree to. The same command updates it later, as does
 the launcher's **TOOLS, Update SlaktarnVI**.
 
 <details>
@@ -83,7 +83,7 @@ it is. This happens once, and again after an update; later starts are quick.
 
 | Feature | |
 |---|---|
-| **Ray tracing** | The title's own, always on |
+| **Ray tracing** | The title's own |
 | **Upscaling** | AMD FSR 3.1, or the title's own upscaler |
 | **Frame generation** | AMD FSR: about twice the frames on screen |
 | **Keyboard and mouse** | Built in, with your own key file |
@@ -94,7 +94,7 @@ it is. This happens once, and again after an update; later starts are quick.
 ## How it works
 
 <p align="center">
-  <img src="docs/assets/how-it-works-2.svg" alt="The Valhalla launcher sets up and starts the runtime. The runtime runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
+  <img src="docs/assets/how-it-works-3.svg" alt="The Valhalla launcher sets up and starts the runtime. The runtime runs the title and translates its shaders. Proton Experimental runs it on Linux with vkd3d-proton for Direct3D 12. RADV, AMD's Linux driver, draws it." width="100%">
 </p>
 
 The program is built on your PC from source (Rust with `cargo-xwin`) and started under Proton Experimental with
@@ -109,8 +109,7 @@ the launcher's settings, given as `LARP_*` variables by `linux/run.sh`.
 | Settings, 2560x1440, open world | Real frames a second | Shown |
 |---|---|---|
 | **Smooth**: FSR Quality, FSR frame generation 2x, cap 60 (2026-12-07) | median 46.2, slowest tenth 39.7 | median 93.4 |
-| The title's own upscaler, cap 60 (2026-12-06) | about 59, held by the cap | the same |
-| **Uncapped**: the title's own upscaler, no cap (2026-12-06) | about 67 (53 to 73) | the same |
+| **Uncapped**: the title's own upscaler, no cap (2026-12-06) | median 66.8, slowest tenth 53.4 | the same |
 | Previous release, ray tracing off (2026-12-02) | median 43.1 | the same |
 
 Measured on one PC (see Tested system under [Help](#help)), with ray tracing on unless said.
@@ -159,7 +158,7 @@ game shows (Xbox, PlayStation or keys) and opens your own key file.
 
 **2026-12-07**
 
-- A new runtime with the title's own ray tracing always on.
+- A new runtime, with the title's own ray tracing.
 - A simpler setup: no driver or Proton to build.
 - Settings start fresh in `~/.local/share/larp-linux`, so the game's folder is asked for once more.
 - The keys as before: F1, F2, F3, Page Up and Page Down.
@@ -178,7 +177,7 @@ game shows (Xbox, PlayStation or keys) and opens your own key file.
 | What you see | What to do |
 |---|---|
 | The installer stops at the tools | Install what it names, then run it again |
-| `clang-cl` or `lld-link` not found while building | Install clang, lld and llvm, then run the installer again |
+| `clang`, `lld-link` or `llvm-lib` missing | Install clang, lld and llvm, then run the installer again |
 | "not enough free memory" | Close other programs: about 12 GB of RAM must be free |
 | The first start waits at the menu | The pipelines are being built; the box in the middle shows how far |
 | Something looks wrong after an update | TOOLS, **Clear caches** |
