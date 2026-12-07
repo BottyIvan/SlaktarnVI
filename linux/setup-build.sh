@@ -1,78 +1,69 @@
 #!/usr/bin/env bash
-# Builds the program in target/: the Rust toolchain rust-toolchain.toml names (through rustup, with
-# the Windows target), cargo-xwin, and the Windows program itself, made here on Linux.
+# Builds larp.exe on Linux: Rust (the version rust-toolchain.toml pins) through rustup, cargo-xwin
+# (Microsoft's Windows SDK and C runtime for the cross build; it asks you to accept their license),
+# and Microsoft's DirectX Shader Compiler for the replacement shaders, from its own GitHub release,
+# checked against its SHA-256. Everything goes in your home folder (rustup, cargo) and in
+# linux/keep/dxc; nothing is installed system-wide and no rights are asked for.
 #
-#   ./setup-build.sh            the release build (what the launcher starts)
-#   ./setup-build.sh --diag     the build with diagnostics, for reports and development
-#
-# Needs rustup (https://rustup.rs, or your distribution's rustup package) and a C compiler. A
-# distribution's own Rust package ("rust", "cargo") is not enough: it does not read
-# rust-toolchain.toml and has no Windows target, so builds made with it fail. rustup is used for
-# everything here, whichever cargo comes first in your PATH.
-#
-# cargo-xwin downloads Microsoft's C runtime and Windows SDK headers and libraries on first use.
-# They come under Microsoft's license: read it and set XWIN_ACCEPT_LICENSE=1, or answer the question
-# this script asks. No rights are asked for and nothing outside your home folder is changed.
+#   ./setup-build.sh          build (release)
+#   ./setup-build.sh --check  say what there is, change nothing
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-source "$ROOT/linux/isolated-env.sh"
-cd "$ROOT"
-PROFILE=release
-for a in "$@"; do
-    case "$a" in
-        --diag) PROFILE=diag ;;
-        *) printf 'VALHALLA: %s\n' "unknown option $a (--diag)" >&2; exit 2 ;;
-    esac
-done
-say() { printf '%s\n' "== $*"; }
-fail() { printf 'VALHALLA: %s\n' "$*" >&2; exit 1; }
-(( EUID != 0 )) || fail "start this as yourself, not as root: nothing here needs it"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+source "$HERE/isolated-env.sh"
+fail() { printf 'larp-linux: %s\n' "$*" >&2; exit 1; }
+CHECK=0
+[[ "${1:-}" == --check ]] && CHECK=1
 
-# rustup's own folder first: its cargo, not a distribution's.
-CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
-export PATH="$CARGO_BIN:$PATH"
-RUSTUP="$(command -v rustup || true)"
-[[ -n "$RUSTUP" ]] || fail "rustup is not installed. Install it (https://rustup.rs, or the distribution's \"rustup\" package; not \"rust\" or \"cargo\"), then start this again"
-command -v cc >/dev/null || command -v gcc >/dev/null || command -v clang >/dev/null ||
-    fail "a C compiler is needed (gcc or clang; for example the base-devel or build-essential package)"
+DXC_URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz"
+DXC_SHA="71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005"
+DXC_DIR="${DXC_DIR:-$HERE/keep/dxc}"
+target="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$target" == /* ]] || target="$ROOT/$target"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
-TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-[[ -n "$TOOLCHAIN" ]] || fail "no channel in rust-toolchain.toml"
-say "Rust $TOOLCHAIN with the Windows target (rust-toolchain.toml)"
+if (( CHECK )); then
+    command -v rustup >/dev/null && echo "ok      rustup" || echo "missing rustup"
+    command -v cargo-xwin >/dev/null && echo "ok      cargo-xwin" || echo "missing cargo-xwin"
+    [[ -x "$DXC_DIR/bin/dxc" ]] && echo "ok      DXC" || echo "missing DXC"
+    [[ -f "$target/x86_64-pc-windows-msvc/release/larp.exe" ]] && echo "ok      larp.exe" || echo "missing larp.exe"
+    exit 0
+fi
+
+# 1. Rust through rustup (its own installer, in your home folder).
+if ! command -v rustup >/dev/null; then
+    command -v curl >/dev/null || fail "curl is needed"
+    echo "Installing Rust through rustup (https://rustup.rs) in your home folder"
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+fi
+toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
+[[ -n "$toolchain" ]] || fail "no channel in rust-toolchain.toml"
 rustup_args=()
 [[ -z "${SLAKTARNVI_ENV:-}" ]] || rustup_args+=(--no-self-update)
-"$RUSTUP" toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy \
-    --target x86_64-pc-windows-msvc "${rustup_args[@]}" || fail "rustup could not install Rust $TOOLCHAIN"
-cargo() { "$RUSTUP" run "$TOOLCHAIN" cargo "$@"; }
+rustup toolchain install "$toolchain" --profile minimal --target x86_64-pc-windows-msvc "${rustup_args[@]}"
 
-if ! cargo xwin --version >/dev/null 2>&1; then
-    say "cargo-xwin (from crates.io, as its lock file pins it)"
-    cargo install --locked cargo-xwin || fail "cargo-xwin could not be built (see above)"
-fi
-say "$(cargo xwin --version 2>/dev/null | head -1)"
+# 2. cargo-xwin, and the LLVM tools it uses (clang-cl, lld-link).
+command -v cargo-xwin >/dev/null || cargo install --locked cargo-xwin
+for tool in clang lld; do
+    command -v "$tool" >/dev/null || command -v "ld.$tool" >/dev/null || echo "note: $tool not found; install your distribution's clang and lld if the build asks for them"
+done
 
-# (Once accepted, remembered: an update from the launcher has no terminal to ask in.)
-ACCEPTED="${XDG_CACHE_HOME:-$HOME/.cache}/valhalla/xwin-license-accepted"
-[[ -f "$ACCEPTED" ]] && XWIN_ACCEPT_LICENSE=1
-if [[ "${XWIN_ACCEPT_LICENSE:-}" != 1 ]]; then
-    if [[ -t 0 ]]; then
-        echo "cargo-xwin downloads Microsoft's C runtime and Windows SDK, which come under Microsoft's license:"
-        echo "  https://go.microsoft.com/fwlink/?LinkId=2086102"
-        read -r -p "Do you accept it? [y/N] " answer
-        [[ "$answer" == [yY]* ]] || fail "not accepted: nothing was built"
-    else
-        fail "set XWIN_ACCEPT_LICENSE=1 once you have read Microsoft's license (https://go.microsoft.com/fwlink/?LinkId=2086102)"
-    fi
+# 3. Microsoft's DirectX Shader Compiler (DXC), for the replacement shaders.
+if [[ ! -x "$DXC_DIR/bin/dxc" ]]; then
+    mkdir -p "$DXC_DIR"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    echo "Fetching Microsoft's DXC: $DXC_URL"
+    curl -fsSL -o "$tmp/dxc.tar.gz" "$DXC_URL"
+    echo "$DXC_SHA  $tmp/dxc.tar.gz" | sha256sum -c --quiet - || fail "DXC's download does not match its SHA-256; nothing was kept"
+    tar -xzf "$tmp/dxc.tar.gz" -C "$DXC_DIR"
 fi
-export XWIN_ACCEPT_LICENSE=1
-mkdir -p "$(dirname "$ACCEPTED")" && date -u +%F > "$ACCEPTED"
+export DXC="$DXC_DIR/bin/dxc" LD_LIBRARY_PATH="$DXC_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+"$DXC" --version >/dev/null 2>&1 || fail "DXC does not start: $DXC"
 
-say "the program ($PROFILE)"
-if [[ "$PROFILE" == diag ]]; then
-    cargo xwin build --locked --profile diag -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
-else
-    cargo xwin build --locked --release -p victory --bins --target x86_64-pc-windows-msvc
-fi
-exe="${CARGO_TARGET_DIR:-$ROOT/target}/x86_64-pc-windows-msvc/$PROFILE/victory.exe"
-[[ -f "$exe" ]] || fail "the build ended without $exe"
-say "done: $exe"
+# 4. The build.
+cd "$ROOT"
+cargo xwin build --locked --release -p larp --target x86_64-pc-windows-msvc
+[[ -f "$target/x86_64-pc-windows-msvc/release/larp.exe" ]] || fail "the build made no larp.exe"
+[[ -d "$target/shader-replace" ]] || fail "the build made no replacement shaders ($target/shader-replace)"
+echo "built: $target/x86_64-pc-windows-msvc/release/larp.exe"
