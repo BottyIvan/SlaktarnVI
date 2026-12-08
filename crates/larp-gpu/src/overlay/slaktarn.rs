@@ -70,7 +70,7 @@ const BOX_OPACITY: u8 = 140;
 /// (`SLAKTARN_VERSION` at build time, else the release's date); also the log's first line.
 pub(crate) const VERSION_NAME: &str = match option_env!("SLAKTARN_VERSION") {
     Some(v) => v,
-    None => "SLAKTARNVI 2026-12-07.5",
+    None => "SLAKTARNVI 2026-12-08",
 };
 
 /// The names by the two large rates.

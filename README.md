@@ -173,6 +173,20 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**2026-12-08**
+
+- Fewer GPU faults: copies and sparse memory are ordered correctly, invalid barriers are corrected, a memory
+  layout error and a race in reading results back are fixed, and the memory allocator no longer frees a block it
+  still uses (from larp v1.2.5).
+- Less work per frame: empty command lists are no longer sent to the card, repeated draw-state calls are
+  skipped, and presenting a frame takes a shorter path.
+- Mouse capture belongs to the window that took it, and Raw Input follows the window the game draws in. The F1
+  menu, the hidden cursor and F2 work as before.
+- A card without features the game needs is refused at the start with a message, instead of a crash later.
+- Audio and loading fixes. The shader cache is kept: no rebuild after the update.
+- Tested here for 13 minutes in the world on an RX 9070 XT at 3440x1440: no crash, the game's own frames 45 per
+  second median (frame generation on).
+
 **2026-12-07.5**
 
 - larp's newest Linux release (v1.2.4-linux): a fix for flickering bands on glass with AMD's Linux driver,
@@ -292,8 +306,8 @@ owner's review.
 
 GPL-3.0-or-later ([LICENSE](LICENSE)).
 
-- **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its Linux
-  release v1.2.4-linux), on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
+- **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its
+  v1.2.5, with its Linux release v1.2.4-linux), on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
   The car-flip freeze fix is its pull request 553 by dot-mike.
 - **Contributors to SlaktarnVI:** [lyricalfrog3](https://github.com/lyricalfrog3): FSR 4 on every card (pull
   request 61), and the RX 6700 XT measurements behind the 12 GB stream budget (issue 12).
