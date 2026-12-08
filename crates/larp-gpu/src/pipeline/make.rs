@@ -1639,12 +1639,14 @@ fn finished() {
 
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// the batch since the queue was last empty (while the title is held at its
+/// start, while it builds its render phases, and later only for a batch of
+/// [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
+    /// After the start and the render phases (some 23,500 pipelines), a batch smaller than this is
+    /// made without the box: the few made in play (a new area, a new effect) showed it in the middle
+    /// of a scene (SlaktarnVI, 2026-12-08: shown only for the big loads).
+    const SHOWN_FROM: u64 = 2000;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1730,7 +1732,8 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            let big_load = hold || AT_PHASES.load(Ordering::Relaxed) || of >= SHOWN_FROM;
+            if big_load && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 if crate::overlay::slaktarn::wanted() {
                     let key = if loading_cache {

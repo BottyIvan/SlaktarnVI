@@ -190,6 +190,17 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**2026-12-08.4**
+
+- The stats box is off until you turn it on (in the launcher, or F3, F4 and F5 in the game); presets no longer
+  switch it on.
+- The shader box shows only at the start and for big loads (the world's first batch of about 23,000 shaders),
+  not in the middle of a scene for a few new ones.
+- Launcher: the background appears as soon as the game folder is chosen on a first start; the settings pages'
+  soft background is smooth in the AppImage too; "Your own keys" opens the full keys file with every key and its
+  comments; the AppImage says only when a newer release is out.
+- Tested here: the AppImage, 8 minutes in the game with FSR 4 frame generation, no errors.
+
 **2026-12-08.3**
 
 - **SlaktarnVI.AppImage:** download one file and run it; nothing to build. See Download above.

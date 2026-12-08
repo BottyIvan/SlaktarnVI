@@ -490,7 +490,7 @@ class Settings:
     frame_generation: bool = True
     fg_kind: str = FG_KINDS[0][0]
     frame_cap: str = "60 fps"
-    stats_overlay: bool = True
+    stats_overlay: bool = False  # the stats box: off until the player turns it on (F3 in the game too)
     stats_style: str = STATS_STYLES[0][0]  # the box's look (STATS_STYLES)
     hw_log: bool = True
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
@@ -536,32 +536,33 @@ class Settings:
         to_game(self)
 
 
+# (The stats box is not a preset's: the player's own choice, kept when the preset changes.)
 PRESETS: dict[str, dict] = {
     # larp lights the game with its ray tracing in every preset (it has no switch for it).
     # Smooth, the default: 1440p, AMD FSR Quality and FSR's frame generation, the game capped at 60.
     # Measured on an RX 9070 XT (2026-12-06): about 51 real frames a second, 103 shown.
     "Smooth": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                    frame_generation=True, fg_kind="FSR 2x", frame_cap="60 fps",
-                   stats_overlay=True, fullscreen=True),
+                   fullscreen=True),
     # Uncapped: 1440p, the game's own upscaler, no frame generation and no cap: every frame real.
     # Measured on the same card: about 67 a second (53 to 73), the card 95 % busy.
     "Uncapped": dict(resolution="2560x1440", upscaler="game", fsr_quality="Quality", fsr4=True,
                      frame_generation=False, fg_kind="FSR 2x", frame_cap="No limit",
-                     stats_overlay=True, fullscreen=True),
+                     fullscreen=True),
     # Low, Medium, High and Ultra: by the card's memory (recommended_preset). Low: 1080p, FSR
     # Performance, 30 fps, for weaker cards; Ultra: 4K output rendered at 1440p.
     "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=True,
                 frame_generation=False, fg_kind="FSR 2x", frame_cap="30 fps",
-                stats_overlay=True, fullscreen=True),
+                fullscreen=True),
     "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                    frame_generation=True, fg_kind="FSR 2x", frame_cap="60 fps",
-                   stats_overlay=True, fullscreen=True),
+                   fullscreen=True),
     "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                  frame_generation=False, fg_kind="FSR 2x", frame_cap="60 fps",
-                 stats_overlay=True, fullscreen=True),
+                 fullscreen=True),
     "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                   frame_generation=True, fg_kind="FSR 2x", frame_cap="60 fps",
-                  stats_overlay=True, fullscreen=True),
+                  fullscreen=True),
 }
 
 
@@ -705,9 +706,17 @@ def bundled_version() -> str:
         return ""
 
 
+def release_order(tag: str) -> tuple[int, ...] | None:
+    """A release's place in time: "2026-12-08.3" is (2026, 12, 8, 3), "2026-12-08" (2026, 12, 8, 0)."""
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})(?:\.(\d+))?", tag.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)) if m else None
+
+
 def release_note(latest: str, have: str) -> str:
-    """What the PLAY page says when GitHub's newest release is `latest` and this AppImage is `have`."""
-    if not latest or not have or latest == have:
+    """What the PLAY page says when GitHub's newest release is `latest` and this AppImage is `have`:
+    something only when `latest` is newer (not for an older one marked latest)."""
+    new, old = release_order(latest), release_order(have)
+    if new is None or old is None or new <= old:
         return ""
     return f"SlaktarnVI {latest} is out (this is {have}). Download the new SlaktarnVI.AppImage from here or from TOOLS."
 
@@ -818,9 +827,37 @@ def game_values(s: Settings) -> list[tuple[Path, dict[str, str], str | None]]:
     return [(GAME_SETTINGS, settings, "picture"), (MENU_FILE, menu, None), (CONTROLS_INI, controls, None)]
 
 
+# The keys file's values the launcher sets itself (its mouse rows): a file with these alone is not
+# the player's own layout.
+LAUNCHER_KEYS = {"sensitivity", "invert_y"}
+
+
+def keys_file_from_example(example: Path | None = None) -> bool:
+    """Makes the keys file (CONTROLS_INI) from the built-in example, with every key and its comments,
+    when it is missing, or when it holds only the launcher's own mouse values (as earlier launchers
+    left it on a first start): those values kept in it. A player's own layout is left alone.
+    Whether the file now has the full layout."""
+    example = example or ROOT / "docs" / "controls.example.ini"
+    have = ini_values(CONTROLS_INI) if CONTROLS_INI.exists() else {}
+    if CONTROLS_INI.exists() and set(have) - LAUNCHER_KEYS:
+        return True
+    try:
+        text = example.read_text()
+        CONTROLS_INI.parent.mkdir(parents=True, exist_ok=True)
+        CONTROLS_INI.write_text(text)
+    except OSError:
+        return False
+    if have:
+        set_ini_values(CONTROLS_INI, have)
+    return True
+
+
 def to_game(s: Settings) -> None:
-    """The shared settings written into the game's files (`game_values`)."""
+    """The shared settings written into the game's files (`game_values`); the keys file made from the
+    example first, so the mouse values do not make a file of their own."""
     for path, values, section in game_values(s):
+        if path == CONTROLS_INI:
+            keys_file_from_example()
         set_ini_values(path, values, section)
 
 
@@ -1196,8 +1233,8 @@ def run_window() -> int:
 
         def __init__(self) -> None:
             super().__init__()
-            self.art = next((QPixmap(str(p)) for p in key_art(Settings.load().game_path()) if p.exists()),
-                            QPixmap())
+            self.art = QPixmap()
+            self.load_art(Settings.load().game_path())
             self.dim = 0.0
             self.front = QPixmap()
             self.back = QPixmap()
@@ -1207,6 +1244,14 @@ def run_window() -> int:
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.step)
             self.timer.start(16)
+
+        def load_art(self, game_dir: Path) -> None:
+            """The key art of the game in `game_dir`; again when the folder is chosen (the first start
+            has none until then), the layers made anew for it."""
+            self.art = next((QPixmap(str(p)) for p in key_art(game_dir) if p.exists()), QPixmap())
+            self._soft = None
+            self.size_cached = (0, 0)
+            self.update()
 
         def layers(self) -> None:
             w, h = self.width(), self.height()
@@ -1221,26 +1266,34 @@ def run_window() -> int:
                                            Qt.SmoothTransformation)
 
         def soft(self) -> "QPixmap":
-            """The art blurred (Gaussian, once), for the deep layer."""
+            """The art blurred (Gaussian, once), for the deep layer: with Qt's own blur, so it needs no
+            other library (without Pillow, as in the AppImage, the old way fell back to a blocky picture).
+            Blurred with its edges' colours carried outwards first, so it does not fade at its edges."""
             if getattr(self, "_soft", None) is not None:
                 return self._soft
+            from PySide6.QtGui import QImage
+            from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene
             pix = self.art.scaled(640, 360, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            try:
-                import io
-                from PIL import Image, ImageFilter
-                from PySide6.QtCore import QBuffer, QByteArray, QIODevice
-                data = QByteArray()
-                buf = QBuffer(data)
-                buf.open(QIODevice.WriteOnly)
-                pix.save(buf, "PNG")
-                im = Image.open(io.BytesIO(bytes(data))).convert("RGB").filter(ImageFilter.GaussianBlur(14))
-                out = io.BytesIO()
-                im.save(out, "PNG")
-                blurred = QPixmap()
-                blurred.loadFromData(out.getvalue())
-                self._soft = blurred
-            except Exception:
-                self._soft = pix.scaled(40, 22, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            radius = 28  # like the Gaussian of radius 14 at this size it replaces
+            pad, w, h = radius * 2, pix.width(), pix.height()
+            big = QImage(w + 2 * pad, h + 2 * pad, QImage.Format_ARGB32_Premultiplied)
+            painter = QPainter(big)
+            painter.drawPixmap(QRectF(0, 0, big.width(), big.height()), pix, QRectF(0, 0, w, h))
+            painter.drawPixmap(pad, pad, pix)
+            painter.end()
+            scene = QGraphicsScene()
+            item = QGraphicsPixmapItem(QPixmap.fromImage(big))
+            effect = QGraphicsBlurEffect()
+            effect.setBlurRadius(radius)
+            effect.setBlurHints(QGraphicsBlurEffect.QualityHint)
+            item.setGraphicsEffect(effect)
+            scene.addItem(item)
+            done = QImage(big.size(), QImage.Format_ARGB32_Premultiplied)
+            done.fill(0)
+            painter = QPainter(done)
+            scene.render(painter, QRectF(0, 0, big.width(), big.height()), QRectF(0, 0, big.width(), big.height()))
+            painter.end()
+            self._soft = QPixmap.fromImage(done.copy(pad, pad, w, h))
             return self._soft
 
         def step(self) -> None:
@@ -1580,7 +1633,8 @@ def run_window() -> int:
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
             rows.add("Stats overlay", "The box in the top left: the real and the shown frame rate, the frame's "
-                     "times, the CPU, the GPU and memory. F3, F4 and F5 show and hide it while playing.",
+                     "times, the CPU, the GPU and memory. Off until you turn it on here; F3, F4 and F5 show and hide it "
+                     "while playing.",
                      self.stats_overlay)
             self.stats_style = QComboBox()
             for name, *_ in STATS_STYLES:
@@ -2105,6 +2159,7 @@ def run_window() -> int:
             self.s.game_dir = chosen
             self.s.save()
             self.game_label.setText(chosen)
+            self.backdrop.load_art(self.s.game_path())
             self.refresh()
             return True
 
@@ -2190,14 +2245,12 @@ def run_window() -> int:
             self.run_steps([["bash", str(ROOT / "install.sh"), "--no-launch", "--no-menu"]], dict(os.environ))
 
         def edit_keys(self) -> None:
-            """Opens the user's controls.ini, made from larp's example the first time."""
-            if not CONTROLS_INI.exists():
-                try:
-                    CONTROLS_INI.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(ROOT / "docs" / "controls.example.ini", CONTROLS_INI)
-                except OSError as e:
-                    QMessageBox.warning(self, "Valhalla", f"The keys file could not be made: {e}")
-                    return
+            """Opens the user's controls.ini, made from larp's example the first time (with the mouse
+            values the launcher set kept)."""
+            if not keys_file_from_example():
+                QMessageBox.warning(self, "Valhalla", f"The keys file could not be made from the example in "
+                                    f"{ROOT / 'docs'}.")
+                return
             self.open_path(CONTROLS_INI)
 
         def clear_caches(self) -> None:
@@ -2328,7 +2381,7 @@ def run_window() -> int:
             self.s.game_dir = chosen
             self.s.save()
             self.game_label.setText(chosen)
-            QMessageBox.information(self, "Valhalla", "Game folder set. Restart the launcher to see its art.")
+            self.backdrop.load_art(self.s.game_path())
             self.refresh()
 
         def open_path(self, path: Path) -> None:
@@ -2441,6 +2494,20 @@ def selftest() -> int:
         # A value the launcher does not offer (the game's ultra quality) leaves the launcher's.
         set_ini_values(GAME_SETTINGS, {"upscaler_mode": "ultra quality"})
         assert not from_game(c) and c.fsr_quality == "Balanced"
+    # The keys file: made from the example on a first start, not from the mouse values alone; an
+    # earlier launcher's file of the mouse values alone made whole, its values kept; a player's own kept.
+    with tempfile.TemporaryDirectory() as d:
+        example = Path(d) / "example.ini"
+        example.write_text("; every key\nmove_up = W\nsensitivity = 1.0\ninvert_y = 0\n")
+        CONTROLS_INI = Path(d) / "controls.ini"
+        assert keys_file_from_example(example) and "; every key" in CONTROLS_INI.read_text()
+        CONTROLS_INI.write_text("sensitivity = 1.5\ninvert_y = 1\n")
+        assert keys_file_from_example(example)
+        kept = ini_values(CONTROLS_INI)
+        assert kept["move_up"] == "W" and kept["sensitivity"] == "1.5" and kept["invert_y"] == "1", kept
+        assert "; every key" in CONTROLS_INI.read_text()
+        CONTROLS_INI.write_text("move_up = I\n")
+        assert keys_file_from_example(example) and CONTROLS_INI.read_text() == "move_up = I\n"
     GAME_SETTINGS, MENU_FILE, CONTROLS_INI = real
     tail = "2026-12-06T00:33:16Z  INFO larp_gpu::host: 55.6 fps, 18.0 ms/frame (4.7 ms preparing: copies 0.0 ms), 6745 draws/frame"
     assert last_fps_of(tail) == "55.6 fps real · 18.0 ms a frame · 6745 draws", last_fps_of(tail)
@@ -2448,6 +2515,9 @@ def selftest() -> int:
     # The AppImage's update note: only for another release than its own.
     assert release_note("2026-12-09", "2026-12-08.3").startswith("SlaktarnVI 2026-12-09 is out")
     assert release_note("2026-12-08.3", "2026-12-08.3") == "" and release_note("", "x") == "" and release_note("x", "") == ""
+    assert release_note("2026-12-08.2", "2026-12-08.3") == "", "an older release marked latest says nothing"
+    assert release_note("2026-12-08.10", "2026-12-08.9").startswith("SlaktarnVI 2026-12-08.10")
+    assert release_note("2026-12-09", "2026-12-08.3") and release_order("2026-12-08") == (2026, 12, 8, 0)
     # FSR 4 asked of Proton with FSR4_UPGRADE on every card (the runtime takes 3.1 itself where the
     # card's driver does not run 4); FSR 3.1 forced only by choice.
     import tempfile
@@ -2546,16 +2616,20 @@ def selftest() -> int:
     assert update_note("0\n") == "" and update_note("") == "" and update_note("x") == ""
     assert update_note("1\n").startswith("A new version is out (1 change)")
     assert "(12 changes)" in update_note("12")
-    # The stats box's look: SlaktarnVI's by default, the panel in two sizes, nothing when off.
-    plain = launch_env(Settings())
+    # The stats box's look, when it is on: SlaktarnVI's by default, the panel in two sizes, nothing when off.
+    plain = launch_env(Settings(stats_overlay=True))
     assert plain["LARP_PANEL_STYLE"] == "slaktarn" and plain["LARP_PERF_OVERLAY"] == "1", plain
-    compact = launch_env(Settings(stats_style="Compact"))
+    compact = launch_env(Settings(stats_overlay=True, stats_style="Compact"))
     assert compact["LARP_PANEL_STYLE"] == "slaktarn" and compact["LARP_PERF_OVERLAY"] == "small"
-    detailed = launch_env(Settings(stats_style="Detailed"))
+    detailed = launch_env(Settings(stats_overlay=True, stats_style="Detailed"))
     assert detailed["LARP_PANEL_STYLE"] == "slaktarn" and detailed["LARP_PERF_OVERLAY"] == "1" and detailed["LARP_PANEL_DETAIL"] == "1"
     assert plain["LARP_PANEL_DETAIL"] == "0" and compact["LARP_PANEL_DETAIL"] == "0"
     assert all(style[1] == "slaktarn" for style in STATS_STYLES), "every size in SlaktarnVI's look"
     assert launch_env(Settings(stats_overlay=False))["LARP_PERF_OVERLAY"] == "0"
+    # The stats box is off for a new player, and no preset turns it on or off.
+    assert Settings().stats_overlay is False and launch_env(Settings())["LARP_PERF_OVERLAY"] == "0"
+    assert all("stats_overlay" not in p for p in PRESETS.values())
+    assert apply_preset(Settings(stats_overlay=True), "Smooth").stats_overlay is True
     assert launch_env(Settings(stats_style="gone"))["LARP_PANEL_STYLE"] == "slaktarn"
     for name in PRESETS:  # a preset leaves the look alone
         assert apply_preset(Settings(stats_style="Compact"), name).stats_style == "Compact"

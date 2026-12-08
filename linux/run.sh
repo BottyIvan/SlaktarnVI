@@ -9,7 +9,7 @@
 #   LARP_UPSCALER=off|fsr          off: the title's own; fsr: AMD FSR (4 on RDNA 4, else 3.1)
 #   LARP_UPSCALER_SCALE=0.667      render size with FSR (native 1, quality 0.667, performance 0.5)
 #   LARP_FRAME_GENERATION=off|2x   FSR frame generation (needs LARP_UPSCALER=fsr)
-#   LARP_PERF_OVERLAY=1            the numbers in the top left (default on; F9 shows and hides it)
+#   LARP_PERF_OVERLAY=1            the numbers in the top left (default off; F3 shows and hides it)
 #   LARP_PANEL_STYLE=slaktarn|larp SlaktarnVI's box (default) or larp's own panel
 #   LARP_DISPLAY_MODE=windowed|borderless|fullscreen
 #   SECS=<seconds>                 stop after that long (tests)
@@ -47,7 +47,7 @@ export LARP_SHADER_REPLACE="$(win "$replace")"
 # The window mode, the input and the button icons are the game's own files' (its settings menu and
 # the launcher write them there), so they are not set here: a variable would fix them.
 export LARP_AGILITY="${LARP_AGILITY:-0}"
-export LARP_PERF_OVERLAY="${LARP_PERF_OVERLAY:-1}" LARP_NO_ADVISOR="${LARP_NO_ADVISOR:-1}"
+export LARP_PERF_OVERLAY="${LARP_PERF_OVERLAY:-0}" LARP_NO_ADVISOR="${LARP_NO_ADVISOR:-1}"
 # SlaktarnVI's numbers box in the top left (LARP_PANEL_STYLE=larp: larp's own panel).
 export LARP_PANEL_STYLE="${LARP_PANEL_STYLE:-slaktarn}"
 # A freeze the title's watchdog ends (no frame for 30 s) prints every thread's stack in the log:
