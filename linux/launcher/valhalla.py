@@ -380,24 +380,32 @@ RESOLUTIONS = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3440x1440", "5
 ULTRAWIDE = ("3440x1440", "5120x1440")
 
 
-def monitor_size() -> tuple[int, int] | None:
-    """The primary monitor's size in pixels: Qt's screen once the window's app is up, else xrandr's
-    primary output; None where neither answers."""
+def monitor_sizes() -> list[tuple[int, int]]:
+    """Every connected monitor's size in pixels: Qt's screens once the window's app is up, else
+    xrandr's connected outputs; empty where neither answers. (Not the primary one alone: a PC with
+    a 1440p monitor beside 1080p ones may have a 1080p one as primary, issue #62.)"""
     try:
         from PySide6.QtGui import QGuiApplication
-        screen = QGuiApplication.primaryScreen() if QGuiApplication.instance() else None
-        if screen is not None:
-            ratio, size = screen.devicePixelRatio(), screen.size()
-            if size.width() > 0 and size.height() > 0:
-                return round(size.width() * ratio), round(size.height() * ratio)
+        if QGuiApplication.instance():
+            sizes = []
+            for screen in QGuiApplication.screens():
+                ratio, size = screen.devicePixelRatio(), screen.size()
+                if size.width() > 0 and size.height() > 0:
+                    sizes.append((round(size.width() * ratio), round(size.height() * ratio)))
+            if sizes:
+                return sizes
     except Exception:
         pass
     try:
         out = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=3).stdout
     except (OSError, subprocess.SubprocessError):
-        return None
-    found = re.search(r" connected primary (\d+)x(\d+)", out) or re.search(r" connected (\d+)x(\d+)", out)
-    return (int(found.group(1)), int(found.group(2))) if found else None
+        return []
+    return xrandr_sizes(out)
+
+
+def xrandr_sizes(out: str) -> list[tuple[int, int]]:
+    """The sizes of the connected outputs in `xrandr --current`'s text."""
+    return [(int(w), int(h)) for w, h in re.findall(r" connected (?:primary )?(\d+)x(\d+)\+", out)]
 
 
 def resolution_fits(res: str, monitor: tuple[int, int] | None) -> bool:
@@ -412,17 +420,22 @@ def resolution_fits(res: str, monitor: tuple[int, int] | None) -> bool:
     return w <= mw and h <= mh and (not wide or mw / mh >= w / h - 0.05)
 
 
-def available_resolutions(monitor: tuple[int, int] | None) -> list[str]:
-    """The resolutions the launcher offers on this monitor (at least the smallest)."""
-    return [r for r in RESOLUTIONS if resolution_fits(r, monitor)] or [RESOLUTIONS[0]]
+def fits_a_monitor(res: str, monitors: list[tuple[int, int]]) -> bool:
+    """Whether one of the monitors can show the resolution (with none known: as for an unknown one)."""
+    return any(resolution_fits(res, m) for m in monitors) if monitors else resolution_fits(res, None)
 
 
-def fitted_resolution(res: str, monitor: tuple[int, int] | None) -> str:
-    """`res` if the monitor can show it, else the largest 16:9 one it can (a preset's 4K on a 1440p
+def available_resolutions(monitors: list[tuple[int, int]]) -> list[str]:
+    """The resolutions the launcher offers on these monitors (at least the smallest)."""
+    return [r for r in RESOLUTIONS if fits_a_monitor(r, monitors)] or [RESOLUTIONS[0]]
+
+
+def fitted_resolution(res: str, monitors: list[tuple[int, int]]) -> str:
+    """`res` if a monitor can show it, else the largest 16:9 one one can (a preset's 4K on a 1440p
     monitor is 1440p there)."""
-    if res in RESOLUTIONS and resolution_fits(res, monitor):
+    if res in RESOLUTIONS and fits_a_monitor(res, monitors):
         return res
-    fits = [r for r in available_resolutions(monitor) if r not in ULTRAWIDE]
+    fits = [r for r in available_resolutions(monitors) if r not in ULTRAWIDE]
     return fits[-1] if fits else RESOLUTIONS[0]
 # Name, render scale (of the output) for AMD FSR.
 FSR_QUALITY = [
@@ -1433,7 +1446,7 @@ def run_window() -> int:
             area, v = page("Graphics", "Picture and AMD FidelityFX. Changes apply the next time the game starts.")
             rows = group(v, "Display")
             self.resolution = QComboBox()
-            self.monitor = monitor_size()
+            self.monitor = monitor_sizes()
             self.resolution.addItems(available_resolutions(self.monitor))
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
             self.fullscreen = Toggle()
@@ -2240,9 +2253,16 @@ def selftest() -> int:
     assert resolution_fits("3440x1440", (3440, 1440)) and resolution_fits("2560x1440", (3440, 1440))
     assert not resolution_fits("5120x1440", (3440, 1440)) and not resolution_fits("3440x1440", (2560, 1440))
     assert not resolution_fits("3840x2160", (2560, 1440)) and not resolution_fits("3440x1440", None)
-    assert "3440x1440" not in available_resolutions((2560, 1440)) and "3440x1440" in available_resolutions((3440, 1440))
-    assert fitted_resolution("3840x2160", (2560, 1440)) == "2560x1440" and fitted_resolution("3440x1440", (1920, 1080)) == "1920x1080"
-    assert fitted_resolution("3440x1440", (3440, 1440)) == "3440x1440"
+    assert "3440x1440" not in available_resolutions([(2560, 1440)]) and "3440x1440" in available_resolutions([(3440, 1440)])
+    assert fitted_resolution("3840x2160", [(2560, 1440)]) == "2560x1440" and fitted_resolution("3440x1440", [(1920, 1080)]) == "1920x1080"
+    assert fitted_resolution("3440x1440", [(3440, 1440)]) == "3440x1440"
+    # A 1440p monitor beside two 1080p ones, a 1080p one primary (issue #62): 1440p is offered and kept.
+    three = [(1920, 1080), (2560, 1440), (1920, 1080)]
+    assert "2560x1440" in available_resolutions(three) and "3840x2160" not in available_resolutions(three)
+    assert fitted_resolution("2560x1440", three) == "2560x1440"
+    assert "1280x720" in available_resolutions([]) and "3440x1440" not in available_resolutions([])
+    assert xrandr_sizes("DP-1 connected primary 1920x1080+0+0 (normal) 527mm\nDP-2 connected 2560x1440+1920+0\n"
+                        "HDMI-1 disconnected (normal)\nHDMI-2 connected (normal)\n") == [(1920, 1080), (2560, 1440)]
     # Written into the game's files, changed by the game's menu as it writes, read back.
     import tempfile
     real = (GAME_SETTINGS, MENU_FILE, CONTROLS_INI)

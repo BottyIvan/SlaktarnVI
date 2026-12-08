@@ -173,6 +173,19 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**2026-12-08.2**
+
+- Resolutions for every connected monitor: with several monitors, the launcher and the settings menu offer a
+  resolution if one of them can show it, not only the primary one (a 1440p monitor beside 1080p ones had no
+  2560x1440, issue 62).
+- larp's newest Linux test build (v1.2.6-linux-rc.2): the game's samplers are made in a fixed order under Wine,
+  so cached pipelines are found again on later starts; a queue fence kept alive while it is waited for; ray
+  tracing's index buffers sized from every block; flight controls and IJKL apart from throttle and camera;
+  spatial audio falls back to a working output.
+- The first start after the update rebuilds the pipeline cache once (here: ready 23 seconds after start).
+- Opt-in, Linux only: `LARP_TITLE_TEXTURES_IN_HEAPS=1` keeps the game's textures in long-lived memory, against
+  GPU faults when the game reads a texture it already released. Off by default.
+
 **2026-12-08**
 
 - Fewer GPU faults: copies and sparse memory are ordered correctly, invalid barriers are corrected, a memory
@@ -307,7 +320,7 @@ owner's review.
 GPL-3.0-or-later ([LICENSE](LICENSE)).
 
 - **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its
-  v1.2.5, with its Linux release v1.2.4-linux), on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
+  Linux test release v1.2.6-linux-rc.2), on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
   The car-flip freeze fix is its pull request 553 by dot-mike.
 - **Contributors to SlaktarnVI:** [lyricalfrog3](https://github.com/lyricalfrog3): FSR 4 on every card (pull
   request 61), and the RX 6700 XT measurements behind the 12 GB stream budget (issue 12).

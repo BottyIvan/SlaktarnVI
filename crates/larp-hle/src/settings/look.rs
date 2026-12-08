@@ -355,20 +355,56 @@ const HIDDEN_VALUES: &[(&str, &str)] = &[
     ("frame_generation", "6x"),
 ];
 
-/// The primary monitor's mode now (width, height), as Windows (Wine) has it; none where unknown.
-fn monitor() -> Option<(u32, u32)> {
+/// The current size of every monitor attached to the desktop (the game shows on one of them), the
+/// primary one's alone if none is told; empty where none can be read. Not the primary one alone: a
+/// 1440p monitor beside 1080p ones may have a 1080p one as primary (issue #62).
+fn monitors() -> Vec<(u32, u32)> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-        // SAFETY: plain data the call fills in, its size set first.
-        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
-        mode.dmSize = size_of::<DEVMODEW>() as u16;
-        // SAFETY: the current mode of the primary display (no device name), into `mode`.
-        let read = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0;
-        read.then_some((mode.dmPelsWidth, mode.dmPelsHeight)).filter(|&(w, h)| w > 0 && h > 0)
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
+            EnumDisplayDevicesW, EnumDisplaySettingsW,
+        };
+        let current = |name: *const u16| {
+            // SAFETY: plain data the call fills in, its size set first.
+            let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+            mode.dmSize = size_of::<DEVMODEW>() as u16;
+            // SAFETY: the current mode of the display named (null: the primary one), into `mode`.
+            let read = unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) } != 0;
+            read.then_some((mode.dmPelsWidth, mode.dmPelsHeight)).filter(|&(w, h)| w > 0 && h > 0)
+        };
+        let mut sizes = Vec::new();
+        for index in 0..16 {
+            // SAFETY: plain data the call fills in, its size set first.
+            let mut device: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            // SAFETY: the display adapter at `index`, into `device`; zero past the last one.
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) } == 0 {
+                break;
+            }
+            if device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0
+                && let Some(size) = current(device.DeviceName.as_ptr())
+            {
+                sizes.push(size);
+            }
+        }
+        if sizes.is_empty() {
+            sizes.extend(current(std::ptr::null()));
+        }
+        sizes
     }
     #[cfg(not(windows))]
-    None
+    Vec::new()
+}
+
+/// Whether one of `monitors` can show the resolution ([`resolution_fits`]); with none known, as
+/// for an unknown monitor.
+pub(super) fn fits_a_monitor(text: &str, monitors: &[(u32, u32)]) -> bool {
+    if monitors.is_empty() {
+        resolution_fits(text, None)
+    } else {
+        monitors.iter().any(|&m| resolution_fits(text, Some(m)))
+    }
 }
 
 /// Whether a resolution (`"WxH"`) can be shown on a monitor of `monitor`'s size: not wider or
@@ -402,10 +438,29 @@ fn only_resolutions_the_monitor_can_show_are_offered() {
     assert!(!resolution_fits("3440x1440", Some((3840, 2160))), "a 16:9 monitor too high but not as wide in shape");
 }
 
+#[test]
+#[ignore = "reads this PC's monitors: run by hand"]
+fn the_monitors_here_are_read() {
+    let found = monitors();
+    println!("monitors: {found:?}");
+    assert!(!found.is_empty(), "no monitor read");
+}
+
+#[test]
+fn a_resolution_one_monitor_can_show_is_offered() {
+    // A 1440p monitor beside two 1080p ones, a 1080p one primary (issue #62).
+    let three = [(1920, 1080), (2560, 1440), (1920, 1080)];
+    assert!(fits_a_monitor("2560x1440", &three) && fits_a_monitor("1920x1080", &three));
+    assert!(!fits_a_monitor("3840x2160", &three) && !fits_a_monitor("3440x1440", &three));
+    // None known: as for an unknown monitor (16:9 ones, no ultrawide).
+    assert!(fits_a_monitor("2560x1440", &[]) && !fits_a_monitor("3440x1440", &[]));
+}
+
 /// The values option `o` offers, as picks in the order shown: the default, then its choices but
 /// [`HIDDEN_VALUES`] (one the file has is still shown, so that it can be seen and changed).
 fn picks(s: &State, o: usize) -> Vec<super::Pick> {
     let opt = &s.opts[o];
+    let shown_on = if opt.def.key == "resolution" { monitors() } else { Vec::new() };
     std::iter::once(None)
         .chain((0..opt.def.choices.len()).map(Some))
         .filter(|&p| match p {
@@ -413,7 +468,7 @@ fn picks(s: &State, o: usize) -> Vec<super::Pick> {
                 let text = opt.def.choices[i].text;
                 p == opt.wanted
                     || (!hidden_value(opt.def.key, text)
-                        && (opt.def.key != "resolution" || resolution_fits(text, monitor())))
+                        && (opt.def.key != "resolution" || fits_a_monitor(text, &shown_on)))
             }
             None => true,
         })
