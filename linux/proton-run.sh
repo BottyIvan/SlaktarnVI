@@ -74,6 +74,17 @@ fi
     fail "Proton's folder is not complete (no system.reg or d3d12core.dll in it): move it away and start again: $PREFIX (what Proton said: first-start.log in it)"
 
 export WINEPREFIX="$PREFIX/pfx"
+# FSR 4's frame generation (the launcher sets LARP_WINE_WIN11=1 for it): AMD runs it only where the
+# program is told it runs on Windows 11. Wine's version for larp.exe alone, in this folder, once; the
+# rest of the folder keeps its own.
+if [[ "${LARP_WINE_WIN11:-0}" == 1 ]]; then
+    exe_name="$(basename "${VICTORY_EXE:-larp.exe}")"
+    if ! grep -A3 -F "[Software\\\\Wine\\\\AppDefaults\\\\$exe_name]" "$WINEPREFIX/user.reg" 2>/dev/null | grep -q '"Version"="win11"'; then
+        WINEDEBUG=-all timeout 120 "$PROTON/files/bin/wine" reg add "HKCU\\Software\\Wine\\AppDefaults\\$exe_name" \
+            /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1 || echo "larp-linux: could not tell Wine that $exe_name runs on Windows 11 (FSR 4's frame generation then falls back)" >&2
+        WINEDEBUG=-all timeout 60 "$PROTON/files/bin/wineserver" -w 2>/dev/null || true
+    fi
+fi
 export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEFSYNC=1

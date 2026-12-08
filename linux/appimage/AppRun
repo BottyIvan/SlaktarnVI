@@ -1,0 +1,6 @@
+#!/bin/bash
+# SlaktarnVI.AppImage: starts the Valhalla launcher with the Python and Qt inside the AppImage.
+# Settings, saves, caches and the Proton folders are kept in ~/.local/share/larp-linux (LARP_HOME
+# names another), as with a clone; Proton itself comes from Steam.
+here="$(dirname "$(readlink -f "$0")")"
+exec "$here/usr/python/bin/python3" -I "$here/app/linux/launcher/valhalla.py" "$@"

@@ -21,7 +21,7 @@ under Steam's Proton with the title's own ray tracing, AMD FSR and frame generat
 launcher: presets, setup, updates and logs in one window.
 
 > [!IMPORTANT]
-> No game files, code or assets are in this repository, and no binaries built from them. You need your own
+> No game files, code or assets are in this repository or its downloads. You need your own
 > legally obtained copy of the title. This project is not affiliated with or endorsed by the title's developer
 > or publisher, nor by Microsoft or AMD.
 
@@ -32,13 +32,30 @@ launcher: presets, setup, updates and logs in one window.
 | **System** | Linux: Arch or CachyOS, Fedora, Debian or Ubuntu |
 | **Graphics** | AMD Radeon with resizable BAR on; tested on an RX 9070 XT (RDNA 4, 16 GB) |
 | **Memory** | About 12 GB of RAM free when the game starts; tested with 32 GB |
-| **Proton** | Proton Experimental, installed from Steam (Library, search "Proton Experimental") |
+| **Proton** | Proton Experimental, installed from Steam (Library, search "Proton Experimental"). On an RX 9000 card, also GE-Proton 11-16 or newer for FSR 4 frame generation (install it with ProtonUp-Qt) |
 | **Game** | Your own copy, version 1.0.2.1 (the build it is made for): the folder with its executable and its `.rpf` files |
 
 Windows and NVIDIA or Intel cards are not supported. Resizable BAR is in the BIOS as "Above 4G Decoding" and
 "Re-Size BAR" (or "Smart Access Memory").
 
-## Install
+## Download
+
+The easiest way: one file, nothing to build.
+
+1. Download **`SlaktarnVI.AppImage`** from the [newest release](https://github.com/Slaktarn700/SlaktarnVI/releases/latest).
+2. Make it runnable: right-click it, Properties, "Is executable" (or `chmod +x SlaktarnVI.AppImage`).
+3. Double-click it. The launcher opens; on its first start it asks where your game is.
+
+It holds the launcher, the program, its shaders, AMD FSR and Microsoft's shader compiler (what else is in it and
+under which licenses: `THIRD-PARTY.md` in the file, and `linux/appimage/` here). Proton comes from Steam, as in
+the requirements. Your settings, saves and caches are kept in `~/.local/share/larp-linux`, so a newer AppImage in
+place of the old one keeps them; the launcher says when a newer one is out (**TOOLS, Update SlaktarnVI** opens the
+download page).
+
+If it does not start and says FUSE is missing, install your system's `fuse3` package, or start it with
+`./SlaktarnVI.AppImage --appimage-extract-and-run`. It needs a system from 2021 or later (glibc 2.34).
+
+## Install from source
 
 Open a terminal and paste:
 
@@ -172,6 +189,15 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 | **CONTROLS** | Keyboard and mouse, button icons, mouse sensitivity, your own keys |
 
 ## What is new
+
+**2026-12-08.3**
+
+- **SlaktarnVI.AppImage:** download one file and run it; nothing to build. See Download above.
+- **FSR 4 frame generation on RX 9000 cards, without the ghost:** with FSR 4 and FSR frame generation on, the
+  launcher starts the game on GE-Proton 11-16 or newer (when installed) and tells Wine that the program runs on
+  Windows 11, which AMD's machine-learning frame generation needs. The trail behind the car while driving is gone.
+  Other cards, or without such a GE-Proton, keep FSR 3.1's frame generation. Tested here on an RX 9070 XT with
+  GE-Proton 11-17.
 
 **2026-12-08.2**
 

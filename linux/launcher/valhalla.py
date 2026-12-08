@@ -690,6 +690,28 @@ def card_display_name() -> str | None:
         return None
 
 
+# Started from SlaktarnVI.AppImage (its runtime names the file): read-only, with the DLLs inside, and
+# updated by downloading the new file, not by git. VERSION in it says which release it is.
+APPIMAGE = os.environ.get("APPIMAGE") or None
+RELEASES_URL = "https://github.com/Slaktarn700/SlaktarnVI/releases/latest"
+LATEST_API = "https://api.github.com/repos/Slaktarn700/SlaktarnVI/releases/latest"
+
+
+def bundled_version() -> str:
+    """The release this AppImage is ("" outside one, or without its VERSION file)."""
+    try:
+        return (ROOT / "VERSION").read_text().strip()
+    except OSError:
+        return ""
+
+
+def release_note(latest: str, have: str) -> str:
+    """What the PLAY page says when GitHub's newest release is `latest` and this AppImage is `have`."""
+    if not latest or not have or latest == have:
+        return ""
+    return f"SlaktarnVI {latest} is out (this is {have}). Download the new SlaktarnVI.AppImage from here or from TOOLS."
+
+
 def update_note(count_text: str) -> str:
     """What the PLAY page says when `git rev-list --count HEAD..@{u}` gave `count_text`."""
     try:
@@ -870,6 +892,16 @@ def launch_env(s: Settings) -> dict[str, str]:
         # and an RX 6700 XT ran FSR 4.1.1 for an hour (SlaktarnVI issue 12, 2026-12-07).
         if s.fsr4:
             env["FSR4_UPGRADE"] = "1"
+            # FSR 4's frame generation (no ghost behind moving things, unlike FSR 3.1's) on an RX 9000
+            # card, where a GE-Proton that hands it out is installed and no Proton is named by hand:
+            # that Proton, in a folder of its own (one folder switched between two Protons is set up
+            # again each time), and larp.exe told it runs on Windows 11 (proton-run.sh).
+            ge = None if os.environ.get("PROTON") else ml_fg_proton()
+            if ge and ml_frame_generation(s):
+                env["PROTON"] = str(ge)
+                env["PREFIX"] = str(STORE / "prefix-ge")
+                env["LARP_WINE_WIN11"] = "1"
+                env["LARP_FSR_FG_VERSION"] = "4.0"
         else:
             # FSR 3.1, by the player's choice: no upgrade asked of Proton.
             env["LARP_FSR_VERSION"] = "3"
@@ -909,6 +941,10 @@ def last_fps_of(tail: str) -> str | None:
     return f"{float(fps):.1f} fps real · {float(ms):.1f} ms a frame · {float(draws):.0f} draws"
 
 
+STEAM_ROOTS = (".steam/steam", ".steam/root", ".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+               ".var/app/com.valvesoftware.Steam/data/Steam", "snap/steam/common/.local/share/Steam")
+
+
 def proton_dir() -> Path | None:
     """The Proton the scripts run: our patched copy, PROTON, or Steam's Proton Experimental."""
     if os.environ.get("PROTON"):
@@ -917,9 +953,7 @@ def proton_dir() -> Path | None:
     if os.environ.get("PATCHED", "1") == "1" and (BASE / "proton-patched" / "files" / "bin" / "wineserver").exists():
         return BASE / "proton-patched"
     home = Path.home()
-    for steam in (home / ".steam/steam", home / ".steam/root", home / ".local/share/Steam",
-                  home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
-                  home / ".var/app/com.valvesoftware.Steam/data/Steam", home / "snap/steam/common/.local/share/Steam"):
+    for steam in (home / root for root in STEAM_ROOTS):
         libraries = [steam]
         try:
             text = (steam / "steamapps" / "libraryfolders.vdf").read_text(errors="replace")
@@ -937,12 +971,65 @@ def proton_dir() -> Path | None:
 TESTED_PROTON = 20261112
 
 
+# FSR 4's frame generation (AMD's machine-learning one, 4.0.2): it needs a Proton whose amdxc64.dll
+# hands it out (`UpdateFfxApiProviderEx`: GE-Proton's, not Valve's Proton Experimental's), and the
+# program told it runs on Windows 11 (AMD's requirement; Wine's per-program version for larp.exe).
+# GE-Proton 11-11 ended the game 2 to 4 s in, with or without Windows 11; 11-17 ran 4.0.2 for 7 minutes
+# with the ghost behind the car gone (2026-12-08, RX 9070 XT); larp's testers name 11-16 and 11-17.
+ML_FG_PROTON = (11, 16)
+
+
+def ge_version(name: str) -> tuple[int, int] | None:
+    """GE-Proton's version from its folder name or version file ("GE-Proton11-17"), else None."""
+    m = re.search(r"GE-Proton(\d+)-(\d+)", name)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def hands_out_ml_fg(proton: Path) -> bool:
+    """Whether a Proton's amdxc64.dll can hand out FSR 4's frame generation."""
+    dll = proton / "files" / "lib" / "wine" / "x86_64-windows" / "amdxc64.dll"
+    try:
+        return b"UpdateFfxApiProviderEx" in dll.read_bytes()
+    except OSError:
+        return False
+
+
+def ml_fg_proton(roots: list[Path] | None = None) -> Path | None:
+    """The newest GE-Proton at least [`ML_FG_PROTON`] in Steam's compatibility tools that hands out
+    FSR 4's frame generation, else None."""
+    if roots is None:
+        roots = [Path.home() / root / "compatibilitytools.d" for root in STEAM_ROOTS]
+    found: dict[Path, tuple[int, int]] = {}
+    for root in roots:
+        try:
+            tools = list(root.iterdir())
+        except OSError:
+            continue
+        for tool in tools:
+            version = ge_version(tool.name)
+            if (version and version >= ML_FG_PROTON and (tool / "files" / "bin" / "wine").exists()
+                    and hands_out_ml_fg(tool)):
+                found.setdefault(tool.resolve(), version)
+    return max(found, key=lambda p: found[p]) if found else None
+
+
+def ml_frame_generation(s: "Settings", card_has_it: bool | None = None) -> bool:
+    """Whether this start asks for FSR 4's frame generation: AMD FSR as the upscaler with FSR 4 on, FSR's
+    frame generation, and an RX 9000 card (FSR 4's frame generation runs on those only)."""
+    kind = next((k for k in FG_KINDS if k[0] == s.fg_kind), FG_KINDS[0])
+    if not (s.upscaler == "fsr" and s.fsr4 and s.frame_generation and kind[1] == "fsr"):
+        return False
+    return can_fsr4() if card_has_it is None else card_has_it
+
+
 def proton_note(proton: Path) -> str:
     """What is to be said of a Proton ("": nothing)."""
     try:
         version = (proton / "version").read_text(errors="replace").strip()
     except OSError:
         return "no version file: is this a Proton folder?"
+    if (ge := ge_version(version)) and ge >= ML_FG_PROTON and hands_out_ml_fg(proton):
+        return ""
     if "GE-Proton" in version or "cachyos" in version.lower():
         return "not the Proton that was tested: the driver's side of some builds crashes on the game's shaders; Proton Experimental is"
     if m := re.search(r"experimental.*-(20\d{6})", version):
@@ -999,6 +1086,13 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
     if proton:
         note = proton_note(proton)
         rows.append(("Proton's version", note or "as tested", not note))
+    # FSR 4's frame generation, on the cards that run it (not needed to play: FSR 3.1's is used without).
+    if can_fsr4():
+        ge = ml_fg_proton()
+        rows.append(("FSR 4 frame generation",
+                     f"{ge.name}, used when FSR 4 and FSR frame generation are on (no ghost behind moving things)" if ge
+                     else "install GE-Proton 11-16 or newer (for example with ProtonUp-Qt) for it; until then FSR 3.1's "
+                          "frame generation is used, which leaves a ghost behind fast-moving things", ge is not None))
     folder = game_dir or Settings.load().game_path()
     game = game_exe(folder)
     fault = folder_fault(folder)
@@ -1578,11 +1672,19 @@ def run_window() -> int:
             rows.add("Microsoft's shader compiler and AMD FSR", "Needed: d3dcompiler_47.dll and dxil.dll, without which the "
                      "world is black; and FSR's two DLLs. From Microsoft's and AMD's own releases, each checked by its "
                      "SHA-256; DLLs already there are kept. Downloads about 125 MB.", self.dlls_button)
-            self.update_button = QPushButton("Update")
+            if APPIMAGE:
+                # The DLLs are inside the AppImage.
+                self.dlls_button.setText("Included")
+                self.dlls_button.setEnabled(False)
+            self.update_button = QPushButton("Download" if APPIMAGE else "Update")
             self.update_button.setObjectName("ghost")
             self.update_button.clicked.connect(self.update_now)
-            self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
-            rows.add("Update SlaktarnVI", "Brings it up to date (git pull) and builds again what changed: the program, its "
+            self.update_button.setEnabled(bool(APPIMAGE) or ((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file()))
+            rows.add("Update SlaktarnVI",
+                     f"This is SlaktarnVI {bundled_version() or '(unknown version)'}. Opens the download page of the newest "
+                     "SlaktarnVI.AppImage: put it in place of this file. Your settings, saves and caches are kept."
+                     if APPIMAGE else
+                     "Brings it up to date (git pull) and builds again what changed: the program, its "
                      "shaders and the DLLs. Restart the launcher afterwards. The same as running install.sh again.",
                      self.update_button)
             self.clear_button = QPushButton("Clear caches")
@@ -1910,10 +2012,10 @@ def run_window() -> int:
         def tools_idle(self) -> None:
             """The Tools buttons back, once no step runs."""
             self.tool = None
-            self.dlls_button.setEnabled(True)
-            self.dlls_button.setText("Get the DLLs")
-            self.update_button.setText("Update")
-            self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+            self.dlls_button.setEnabled(not APPIMAGE)
+            self.dlls_button.setText("Included" if APPIMAGE else "Get the DLLs")
+            self.update_button.setText("Download" if APPIMAGE else "Update")
+            self.update_button.setEnabled(bool(APPIMAGE) or ((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file()))
 
         def steps_failed(self, reason: str) -> None:
             """A step failed: the steps after it are not run, nothing is called done and Play does not follow
@@ -2008,6 +2110,9 @@ def run_window() -> int:
 
         def check_for_update(self) -> None:
             """Asks GitHub, once a start and in the background, whether a newer version is out."""
+            if APPIMAGE:
+                self.check_for_release()
+                return
             if not (ROOT / ".git").is_dir() or not shutil.which("git"):
                 return
             proc = QProcess(self)
@@ -2034,7 +2139,43 @@ def run_window() -> int:
             QTimer.singleShot(30_000, lambda: proc.state() != QProcess.NotRunning and proc.kill())
             self.update_check = proc
 
+        def check_for_release(self) -> None:
+            """The AppImage's check: GitHub's newest release against VERSION, in the background."""
+            from PySide6.QtCore import QUrl
+            from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+
+            have = bundled_version()
+            if not have:
+                return
+            self.net = QNetworkAccessManager(self)
+            request = QNetworkRequest(QUrl(LATEST_API))
+            request.setRawHeader(b"Accept", b"application/vnd.github+json")
+            request.setTransferTimeout(15_000)
+            reply = self.net.get(request)
+
+            def answered() -> None:
+                reply.deleteLater()
+                if self.closing or reply.error() != QNetworkReply.NetworkError.NoError:
+                    return
+                try:
+                    latest = str(json.loads(bytes(reply.readAll().data()).decode()).get("tag_name", ""))
+                except (ValueError, AttributeError):
+                    return
+                note = release_note(latest, have)
+                if note:
+                    log("update: " + note)
+                    self.update_line.setText(note)
+                    self.update_line.show()
+                    self.update_here.show()
+            reply.finished.connect(answered)
+
         def update_now(self) -> None:
+            if APPIMAGE:
+                # A new AppImage replaces this one: its download page.
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl(RELEASES_URL))
+                return
             if self.tool is not None:
                 return
             if game_pids():
@@ -2204,8 +2345,9 @@ def run_window() -> int:
 
 def selftest() -> int:
     """Checks the launcher without a window and without the game: python3 launcher/valhalla.py --selftest."""
-    global can_fsr4, GAME_SETTINGS, MENU_FILE, CONTROLS_INI
-    for script in ("run.sh", "proton-run.sh", "setup-build.sh", "setup-dlls.sh", "hw-log.py"):
+    global can_fsr4, ml_fg_proton, GAME_SETTINGS, MENU_FILE, CONTROLS_INI
+    # (The AppImage has the DLLs and the program inside: no setup scripts.)
+    for script in ("run.sh", "proton-run.sh", "hw-log.py") + (() if APPIMAGE else ("setup-build.sh", "setup-dlls.sh")):
         assert (BASE / script).exists(), f"{script} in linux/"
     s = apply_preset(Settings(), "Smooth")
     env = launch_env(s)
@@ -2303,6 +2445,9 @@ def selftest() -> int:
     tail = "2026-12-06T00:33:16Z  INFO larp_gpu::host: 55.6 fps, 18.0 ms/frame (4.7 ms preparing: copies 0.0 ms), 6745 draws/frame"
     assert last_fps_of(tail) == "55.6 fps real · 18.0 ms a frame · 6745 draws", last_fps_of(tail)
     assert why_it_ended("a\nlarp-linux: no dll\nexit 1") == "no dll"
+    # The AppImage's update note: only for another release than its own.
+    assert release_note("2026-12-09", "2026-12-08.3").startswith("SlaktarnVI 2026-12-09 is out")
+    assert release_note("2026-12-08.3", "2026-12-08.3") == "" and release_note("", "x") == "" and release_note("x", "") == ""
     # FSR 4 asked of Proton with FSR4_UPGRADE on every card (the runtime takes 3.1 itself where the
     # card's driver does not run 4); FSR 3.1 forced only by choice.
     import tempfile
@@ -2346,6 +2491,51 @@ def selftest() -> int:
     if fsr_there():
         assert older["FSR4_UPGRADE"] == "1" and "LARP_FSR_VERSION" not in older, older
     assert "FSR4_UPGRADE" not in launch_env(Settings(upscaler="game", fsr4=False))
+    # FSR 4's frame generation: a GE-Proton 11-16 or newer whose amdxc64.dll hands it out, the newest.
+    assert ge_version("GE-Proton11-17-x86_64") == (11, 17) and ge_version("1796543759 GE-Proton11-17") == (11, 17)
+    assert ge_version("experimental-11.0-20261112") is None
+    with tempfile.TemporaryDirectory() as d:
+        def tool(name: str, shim: bool) -> None:
+            lib = Path(d) / name / "files" / "lib" / "wine" / "x86_64-windows"
+            lib.mkdir(parents=True)
+            (Path(d) / name / "files" / "bin").mkdir()
+            (Path(d) / name / "files" / "bin" / "wine").write_text("")
+            (lib / "amdxc64.dll").write_bytes(b"MZ..UpdateFfxApiProviderEx.." if shim else b"MZ..")
+        assert ml_fg_proton([Path(d)]) is None
+        tool("GE-Proton11-11-x86_64", True)  # too old: it ended the game 2 to 4 s in
+        tool("GE-Proton10-34", True)
+        assert ml_fg_proton([Path(d)]) is None
+        tool("GE-Proton11-17-x86_64", True)
+        tool("GE-Proton11-20-x86_64", False)  # no shim that hands it out
+        assert ml_fg_proton([Path(d), Path(d) / "missing"]).name == "GE-Proton11-17-x86_64"
+        assert hands_out_ml_fg(Path(d) / "GE-Proton11-17-x86_64") and not hands_out_ml_fg(Path(d) / "GE-Proton11-20-x86_64")
+    on = Settings(upscaler="fsr", fsr4=True, frame_generation=True, fg_kind="FSR 2x")
+    assert ml_frame_generation(on, True) and not ml_frame_generation(on, False)
+    for off in (Settings(upscaler="fsr", fsr4=False, frame_generation=True), Settings(upscaler="game", fsr4=True),
+                Settings(upscaler="fsr", fsr4=True, frame_generation=False),
+                Settings(upscaler="fsr", fsr4=True, frame_generation=True, fg_kind="MVFG 3x")):
+        assert not ml_frame_generation(off, True), off
+    real_ge, named = ml_fg_proton, os.environ.pop("PROTON", None)
+    try:
+        ml_fg_proton = lambda roots=None: Path("/tools/GE-Proton11-17-x86_64")
+        can_fsr4 = lambda: True
+        env = launch_env(on)
+        if fsr_there():
+            assert env["PROTON"] == "/tools/GE-Proton11-17-x86_64" and env["PREFIX"].endswith("prefix-ge"), env
+            assert env["LARP_WINE_WIN11"] == "1" and env["LARP_FSR_FG_VERSION"] == "4.0", env
+        assert "PROTON" not in launch_env(Settings(upscaler="fsr", fsr4=False, frame_generation=True))
+        can_fsr4 = lambda: False  # a card before the RX 9000: FSR 3.1's frame generation, Proton as before
+        assert "PROTON" not in launch_env(on) and "LARP_FSR_FG_VERSION" not in launch_env(on)
+        ml_fg_proton, can_fsr4 = (lambda roots=None: None), (lambda: True)  # no such GE-Proton installed
+        assert "PROTON" not in launch_env(on)
+        os.environ["PROTON"] = "/my/own/proton"  # a Proton named by hand is kept
+        ml_fg_proton = lambda roots=None: Path("/tools/GE-Proton11-17-x86_64")
+        assert "PROTON" not in launch_env(on)
+    finally:
+        ml_fg_proton = real_ge
+        os.environ.pop("PROTON", None)
+        if named is not None:
+            os.environ["PROTON"] = named
     can_fsr4 = real_can
     # The card's sold name from libdrm's list, by device and revision.
     ids = "# comment\n7550,\tC0,\tAMD Radeon RX 9070 XT\n7550,\tC3,\tAMD Radeon RX 9070\n"
